@@ -12,7 +12,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 _SCRIPT = (
-    Path(__file__).parents[2] / "scripts" / "checkpoint" / "merge_lora_adapter.py"
+    Path(__file__).parents[3] / "scripts" / "checkpoint" / "merge_lora_adapter.py"
 )
 _SPEC = importlib.util.spec_from_file_location("merge_lora_adapter", _SCRIPT)
 merge_lora_adapter = importlib.util.module_from_spec(_SPEC)
