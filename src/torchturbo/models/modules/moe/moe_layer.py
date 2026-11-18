@@ -7,13 +7,14 @@
   # Modified by the TorchTurbo contributors.
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .experts import GroupedMLP, MegaMoeGMM
 from .moe_config import MoEConfig
 from .router import TopKRouter
 from .token_dispatcher import (
@@ -123,32 +124,45 @@ class MoELayer(BaseMoELayer):
         )
 
         # Initialize token dispatcher
-        if config.moe_token_dispatcher_type == "alltoall":
-            self.token_dispatcher = MoEAlltoAllTokenDispatcher(
-                self.num_local_experts,
-                self.local_expert_indices,
-                config=self.config,
-                ep_group=ep_group,
-            )
-        elif config.moe_token_dispatcher_type == "flex":
-            self.token_dispatcher = MoEFlexTokenDispatcher(
-                self.num_local_experts,
-                self.local_expert_indices,
-                config=self.config,
-                ep_group=ep_group,
-            )
-        else:
-            raise ValueError(
-                f"Unsupported token dispatcher type: {config.moe_token_dispatcher_type}"
-            )
+        if not config.mega_moe.enable:
+            if config.moe_token_dispatcher_type == "alltoall":
+                self.token_dispatcher = MoEAlltoAllTokenDispatcher(
+                    self.num_local_experts,
+                    self.local_expert_indices,
+                    config=self.config,
+                    ep_group=ep_group,
+                )
+            elif config.moe_token_dispatcher_type == "flex":
+                self.token_dispatcher = MoEFlexTokenDispatcher(
+                    self.num_local_experts,
+                    self.local_expert_indices,
+                    config=self.config,
+                    ep_group=ep_group,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported token dispatcher type: {config.moe_token_dispatcher_type}"
+                )
 
         # Initialize experts
+        expert_spec = self.submodules.experts
+        expert_kwargs = {}
+        if config.mega_moe.enable:
+            expert_type = expert_spec.module if isinstance(expert_spec, ModuleSpec) else expert_spec
+            if expert_type is not GroupedMLP:
+                raise ValueError("MegaMoE requires the GroupedMLP expert specification.")
+            if isinstance(expert_spec, ModuleSpec):
+                expert_spec = replace(expert_spec, module=MegaMoeGMM)
+            else:
+                expert_spec = MegaMoeGMM
+            expert_kwargs["ep_group"] = ep_group
         self.experts = build_module(
-            self.submodules.experts,
+            expert_spec,
             self.num_local_experts,
             self.use_te,
             self.config,
             layer_number=self.layer_number,
+            **expert_kwargs,
         )
         if config.moe_virtual_expert_load_balance:
             self.token_dispatcher._comm_manager.bind_experts(self.experts)
@@ -176,12 +190,22 @@ class MoELayer(BaseMoELayer):
         """Route tokens, compute local experts, and combine their outputs."""
         dispatcher = self.token_dispatcher
         try:
-            hidden_states = dispatcher.wrap_layer_input(hidden_states)
+            if dispatcher is not None:
+                hidden_states = dispatcher.wrap_layer_input(hidden_states)
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
             )
             logits = logits.view(-1, logits.shape[-1])
+            if dispatcher is None:
+                output, _ = self.experts(
+                    hidden_states, probs, routing_map, expert_indices=expert_indices,
+                )
+                shared_expert_output = self._forward_shared_experts(hidden_states)
+                if shared_expert_output is not None:
+                    output = output + shared_expert_output
+                return output, logits
+
             # Reuse stage variables so completed layouts are not kept alive here.
             if self.config.moe_token_dispatcher_type == "flex":
                 expert_tokens, expert_probs = dispatcher.dispatch_preprocess(
@@ -219,4 +243,5 @@ class MoELayer(BaseMoELayer):
             output = dispatcher.finalize_layer_output(output)
             return output, logits
         finally:
-            dispatcher.release_routing_state()
+            if dispatcher is not None:
+                dispatcher.release_routing_state()
