@@ -12,9 +12,7 @@ from torch.utils.checkpoint import checkpoint
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.bailing_hybrid.parallel_plan import _replace_moe_only
 from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.modules.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -159,7 +157,6 @@ def _replace():
     return _replace_moe_only(
         original, hf_config, {"sp_group": None},
         {"ep_group": object(), "ep_size": 1},
-        MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         EngineConfig(),
     )
 

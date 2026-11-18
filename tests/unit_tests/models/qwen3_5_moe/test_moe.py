@@ -11,8 +11,6 @@ from transformers import Qwen3MoeConfig
 
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.qwen3_5_moe.parallel_plan import _replace_qwen3_5_moe_only
 from torchturbo.models.qwen3_moe.parallel_plan import QWen3MoeLayerWrapper
 from torchturbo.ops import OpPolicy, get_or_create_ops
@@ -37,11 +35,13 @@ def test_qwen3_router_respects_model_normalization(normalize):
         hidden_size=4, moe_intermediate_size=3, num_experts=3, num_experts_per_tok=2,
         norm_topk_prob=normalize, torch_dtype=torch.float32,
     )
+    original = nn.Module()
+    original.shared_experts = nn.Identity()
     layer = QWen3MoeLayerWrapper(
-        nn.Module(), config, {"sp_group": None}, {"ep_group": object(), "ep_size": 1},
-        MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
+        original, config, {"sp_group": None}, {"ep_group": object(), "ep_size": 1},
         EngineConfig(),
     )
+    assert layer.shared_experts is original.shared_experts
     logits = torch.tensor([[[2.0, 1.0, 0.0]]], requires_grad=True)
     reference_logits = logits.detach().clone().requires_grad_()
     expected = reference_logits.softmax(-1)[..., :2]
@@ -67,7 +67,7 @@ def test_qwen3_5_router_preserves_normalized_probabilities(topk):
     original.gate = nn.Identity()
     layer = _replace_qwen3_5_moe_only(
         original, config, {"sp_group": None}, {"ep_group": object(), "ep_size": 1},
-        MoESubmodules(experts=ModuleSpec(module=GroupedMLP)), EngineConfig(),
+        EngineConfig(),
     )
     logits = torch.tensor([[[2.0, 1.0, 0.0]]], requires_grad=True)
     reference_logits = logits.detach().clone().requires_grad_()
@@ -101,7 +101,6 @@ def test_qwen_preserves_shared_gate_outputs_and_gradients(multimodal, checkpoint
         layer = _replace_qwen3_5_moe_only(
             original, hf_config, {"sp_group": None},
             {"ep_group": object(), "ep_size": 1},
-            MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
             EngineConfig(),
         )
         assert layer.shared_expert is original.shared_expert

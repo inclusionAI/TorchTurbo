@@ -8,12 +8,30 @@ import torch
 from torch import nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.config import ActivationCheckpointingConfig
+from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.logging import get_logger
+from torchturbo.models.modules.moe.experts import MegaMoeGMM
 from torchturbo.models.qwen4_exp.model import TurboQwen4ExpForConditionalGeneration
+from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextSparseMoeBlock
+from torchturbo.models.qwen4_exp.parallel_plan import get_parallel_plan
 
 from .test_model import _small_config
+
+
+def test_mega_moe_preserves_shared_expert_and_gate(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    config = _small_config()
+    original = Qwen4ExpTextSparseMoeBlock(config.text_config)
+    spec = get_parallel_plan().plan["model.language_model.layers.*.mlp"]
+    layer = spec.replace_module(
+        original, config, {"sp_group": None}, {"ep_group": object(), "ep_size": 2},
+        EngineConfig.from_dict({"moe": {"mega_moe": {"enable": True}}}),
+    )
+    assert isinstance(layer.experts, MegaMoeGMM)
+    assert layer.shared_expert is original.shared_expert
+    assert layer.shared_expert_gate is original.shared_expert_gate
 
 
 class _CheckpointProbe(nn.Module):

@@ -13,9 +13,6 @@ from torchturbo.adapters.msswift.trainer import TurboDPOTrainerMixin
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.core import TorchTurboEngine
 from torchturbo.engine.metrics import MetricTracker
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
 from torchturbo.models.qwen3_5_moe.model import TurboQwen3_5MoeForConditionalGeneration
@@ -71,7 +68,6 @@ def _model(engine_config, sp_info):
     layer.mlp = _replace_qwen3_5_moe_only(
         layer.mlp, config, sp_info,
         ep_info={"ep_group": dist.group.WORLD, "ep_size": 1},
-        moe_submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         engine_config=engine_config,
     )
     torch.nn.init.normal_(layer.mlp.experts.fc1_linear.weight, std=0.02)

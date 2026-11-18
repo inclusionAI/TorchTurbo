@@ -24,9 +24,7 @@ from torchturbo.models.kimi_k25.parallel_plan import _replace_kimi_moe_only
 from torchturbo.models.llada2_moe.configuration_llada2_moe import LLaDA2MoeConfig
 from torchturbo.models.llada2_moe.modeling_llada2_moe import LLaDA2MoeSparseMoeBlock
 from torchturbo.models.llada2_moe.parallel_plan import _replace_llada2_moe_only
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoESubmodules
+from torchturbo.models.modules.moe.experts import MegaMoeGMM
 from torchturbo.models.qwen3_5_moe.parallel_plan import _replace_qwen3_5_moe_only
 from torchturbo.models.qwen3_5_moe_text.parallel_plan import get_parallel_plan as get_text_moe_plan
 from torchturbo.models.qwen3_moe.parallel_plan import QWen3MoeLayerWrapper
@@ -88,14 +86,29 @@ def test_model_adapters_forward_flex_settings(monkeypatch, virtual):
     engine_config = EngineConfig.from_dict({
         "moe": {"token_dispatcher": "flex", "virtual_expert_load_balance": virtual},
     })
-    submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
     for name, config, replace, _ in _adapter_cases():
         layer = replace(
             _original_block(name, config), hf_config=config, sp_info={"sp_group": None},
-            ep_info={"ep_size": 2, "ep_group": None}, moe_submodules=submodules, engine_config=engine_config,
+            ep_info={"ep_size": 2, "ep_group": None}, engine_config=engine_config,
         )
         assert layer.config.moe_token_dispatcher_type == "flex", name
         assert layer.config.moe_virtual_expert_load_balance is virtual, name
+
+
+def test_model_adapters_select_mega_moe_without_dispatcher(monkeypatch):
+    monkeypatch.setattr(runtime_module, "_SELECTED_RUNTIME", CpuRuntime())
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    engine_config = EngineConfig.from_dict({"moe": {"mega_moe": {"enable": True}}})
+    group = object()
+    for name, config, replace, _ in _adapter_cases():
+        layer = replace(
+            _original_block(name, config), hf_config=config, sp_info={"sp_group": None},
+            ep_info={"ep_size": 2, "ep_group": group}, engine_config=engine_config,
+        )
+        assert isinstance(layer.experts, MegaMoeGMM), name
+        assert layer.experts.context.ep_group is group, name
+        assert layer.token_dispatcher is None, name
 
 
 def _reference_loss(weight, inputs, score_function, aux_coeff, z_coeff):
@@ -127,7 +140,6 @@ def _check_adapter_losses(rank: int, init_file: str) -> None:
         get_or_create_ops(device_runtime=runtime, default_policy=OpPolicy.NATIVE)
         engine_config = EngineConfig()
         backend = FSDP2Backend(engine_config, runtime)
-        submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
         inputs = torch.tensor([
             [1., 2., 3., 4.], [2., 1., 0., -1.],
             [-1., 2., 0.5, 0.], [0.5, -1., 2., 1.],
@@ -145,10 +157,7 @@ def _check_adapter_losses(rank: int, init_file: str) -> None:
                 model.config = config
                 model.mlp = _original_block(name, config)
                 plan = FSDPParallelPlan(
-                    plan={"mlp": FSDPPlanSpec(
-                        replace_module=replace,
-                        module_kwargs={"moe_submodules": submodules},
-                    )},
+                    plan={"mlp": FSDPPlanSpec(replace_module=replace)},
                     sp_size=2, ep_size=1,
                 )
                 backend._init_mesh(plan)
