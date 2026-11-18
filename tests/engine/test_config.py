@@ -116,24 +116,22 @@ def test_engine_config_round_trip_preserves_all_settings(through_json):
 def test_engine_config_dict_round_trip_restores_runtime_plan_fields():
     from torch.distributed.tensor import Shard
 
-    from torchturbo.engine.config import EngineConfig
+    from torchturbo.engine.config import EngineConfig, MegaMoEConfig
     from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
-    from torchturbo.models.modules.moe.experts import GroupedMLP
-    from torchturbo.models.modules.moe.module import ModuleSpec
-    from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+    from torchturbo.models.modules.moe.moe_config import MoEConfig
+    from torchturbo.models.modules.moe.moe_layer import MoELayer
     from torchturbo.parallel import (
         FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec,
         VisionBalanceMode, VisionBalanceSpec,
     )
 
+    moe_config = MoEConfig(hidden_size=256, num_moe_experts=8)
     original = EngineConfig(parallel_plan=FSDPParallelPlan(
         sp_size=2, ep_size=4, tp_size=2,
         plan={"model.visual": FSDPPlanSpec(
             placement=FSDPPlacementSpec(placement=Shard(0), mesh_dim="ep"),
             replace_module=MoELayer,
-            module_kwargs={"moe_submodules": MoESubmodules(
-                experts=ModuleSpec(module=GroupedMLP),
-            )},
+            module_kwargs={"config": moe_config},
             vision_balance=VisionBalanceSpec(
                 mode=VisionBalanceMode.PATCH, io=BailingVisionBalanceIO(),
             ),
@@ -151,10 +149,12 @@ def test_engine_config_dict_round_trip_restores_runtime_plan_fields():
     assert isinstance(spec.vision_balance.io, BailingVisionBalanceIO)
     assert spec.vision_balance.io is serialized["parallel_plan"]["plan"]["model.visual"]["vision_balance"]["io"]
     assert spec.replace_module is MoELayer
-    submodules = spec.module_kwargs["moe_submodules"]
-    assert isinstance(submodules, MoESubmodules)
-    assert isinstance(submodules.experts, ModuleSpec)
-    assert submodules.experts.module is GroupedMLP
+    config = spec.module_kwargs["config"]
+    assert isinstance(config, MoEConfig)
+    assert isinstance(config.mega_moe, MegaMoEConfig)
+    assert config.hidden_size == 256
+    assert config.num_moe_experts == 8
+    assert config.activation_func is moe_config.activation_func
 
 
 @pytest.mark.parametrize("plan", [

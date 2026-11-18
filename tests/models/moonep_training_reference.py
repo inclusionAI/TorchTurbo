@@ -10,9 +10,8 @@ from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.engine.model_fqn import build_model_fqn_map
-from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import DeviceRuntime
 
@@ -27,10 +26,9 @@ def _training_layers(mesh, runtime, checkpoint, reentrant):
         expert_model_parallel_size=size, moe_router_topk=2, moe_router_dtype="fp32",
         gated_linear_unit=True, activation_func=torch.nn.functional.silu,
     )
-    submodules = MoESubmodules(experts=GroupedMLP)
-    reference = MoELayer(config, group, submodules=submodules).to(runtime.device)
+    reference = MoELayer(config, group).to(runtime.device)
     moon_config = replace(config, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True)
-    moon = MoELayer(moon_config, group, submodules=submodules).to(runtime.device)
+    moon = MoELayer(moon_config, group).to(runtime.device)
     with torch.no_grad():
         for parameter in reference.experts.parameters():
             parameter.normal_(std=0.2)

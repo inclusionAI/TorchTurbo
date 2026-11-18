@@ -18,10 +18,8 @@ from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.prefetch import FSDPPrefetchManager
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.peft.lora import GroupedMLPLoRA
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
@@ -44,9 +42,8 @@ def _check_moe(
         moe_router_score_function="sigmoid" if on_input else "softmax",
         moe_router_dtype="fp32", moe_apply_probs_on_input=on_input,
     )
-    submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
-    reference = MoELayer(config, ep_group, submodules=submodules)
-    candidate = MoELayer(config, ep_group, submodules=submodules)
+    reference = MoELayer(config, ep_group)
+    candidate = MoELayer(config, ep_group)
     if use_lora:
         for layer in (reference, candidate):
             layer.experts.requires_grad_(False)

@@ -8,12 +8,13 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Optional
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .experts import GroupedMLP, MegaMoeGMM
 from .moe_config import MoEConfig
 from .router import TopKRouter
 from .token_dispatcher import (
@@ -21,15 +22,6 @@ from .token_dispatcher import (
     MoEFlexTokenDispatcher,
     MoETokenDispatcher,
 )
-from .module import ModuleSpec, build_module
-
-
-@dataclass
-class MoESubmodules:
-    """MoE Layer Submodule spec"""
-
-    experts: Union[ModuleSpec, type] = None
-    shared_experts: Union[ModuleSpec, type] = None
 
 
 @dataclass
@@ -64,10 +56,6 @@ class BaseMoELayer(torch.nn.Module, ABC):
             self.config.num_moe_experts // self.expert_parallel_size
         )
         local_expert_indices_offset = ep_rank * self.num_local_experts
-
-        self.use_shared_expert = (
-            self.config.moe_shared_expert_intermediate_size is not None
-        )
 
         self.local_expert_indices = [
             local_expert_indices_offset + i for i in range(self.num_local_experts)
@@ -104,13 +92,11 @@ class MoELayer(BaseMoELayer):
         self,
         config: MoEConfig,
         ep_group: dist.ProcessGroup,
-        submodules: Optional[MoESubmodules] = None,
+        *,
         use_te: bool = False,
         layer_number: Optional[int] = None,
         sp_group: dist.ProcessGroup | None = None,
     ) -> None:
-        self.use_te = use_te
-        self.submodules = submodules
         super(MoELayer, self).__init__(
             config=config, ep_group=ep_group, layer_number=layer_number
         )
@@ -121,6 +107,12 @@ class MoELayer(BaseMoELayer):
             layer_number=self.layer_number,
             sp_group=sp_group,
         )
+
+        if config.mega_moe.enable:
+            self.experts = MegaMoeGMM(
+                self.num_local_experts, config, layer_number, ep_group=ep_group,
+            )
+            return
 
         # Initialize token dispatcher
         if config.moe_token_dispatcher_type == "alltoall":
@@ -143,21 +135,9 @@ class MoELayer(BaseMoELayer):
             )
 
         # Initialize experts
-        self.experts = build_module(
-            self.submodules.experts,
-            self.num_local_experts,
-            self.use_te,
-            self.config,
-            layer_number=self.layer_number,
-        )
+        self.experts = GroupedMLP(self.num_local_experts, use_te, config, layer_number)
         if config.moe_virtual_expert_load_balance:
             self.token_dispatcher._comm_manager.bind_experts(self.experts)
-
-        # Initialize shared experts
-        if self.use_shared_expert:
-            self.shared_experts = build_module(
-                self.submodules.shared_experts, config=self.config
-            )
 
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Compute optional shared-expert outputs on the original hidden layout."""
@@ -176,12 +156,22 @@ class MoELayer(BaseMoELayer):
         """Route tokens, compute local experts, and combine their outputs."""
         dispatcher = self.token_dispatcher
         try:
-            hidden_states = dispatcher.wrap_layer_input(hidden_states)
+            if dispatcher is not None:
+                hidden_states = dispatcher.wrap_layer_input(hidden_states)
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
             )
             logits = logits.view(-1, logits.shape[-1])
+            if dispatcher is None:
+                output, _ = self.experts(
+                    hidden_states, probs, expert_indices,
+                )
+                shared_expert_output = self._forward_shared_experts(hidden_states)
+                if shared_expert_output is not None:
+                    output = output + shared_expert_output
+                return output, logits
+
             # Reuse stage variables so completed layouts are not kept alive here.
             if self.config.moe_token_dispatcher_type == "flex":
                 expert_tokens, expert_probs = dispatcher.dispatch_preprocess(
@@ -219,4 +209,5 @@ class MoELayer(BaseMoELayer):
             output = dispatcher.finalize_layer_output(output)
             return output, logits
         finally:
-            dispatcher.release_routing_state()
+            if dispatcher is not None:
+                dispatcher.release_routing_state()

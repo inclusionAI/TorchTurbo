@@ -17,9 +17,7 @@ from torchturbo.models.deepseek_v4 import mtp as dspark_mtp
 from torchturbo.models.deepseek_v4.mtp import DeepseekV4MultiTokenPredictor
 from torchturbo.models.deepseek_v4.parallel_plan import _replace_moe_only
 from torchturbo.engine.config import EngineConfig
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -402,7 +400,6 @@ def test_dspark_placeholder_blocks_do_not_train_router(
         model.mtp[0].ffn = _replace_moe_only(
             model.mtp[0].ffn, model.config,
             {"sp_group": None}, {"ep_group": dist.group.WORLD, "ep_size": 1},
-            MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
             EngineConfig.from_dict({"moe": {
                 "aux_loss_coeff": aux_coeff, "z_loss_coeff": z_coeff,
             }}),
