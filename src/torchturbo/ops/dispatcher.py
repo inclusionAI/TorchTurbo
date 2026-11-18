@@ -12,7 +12,7 @@ from torchturbo.logging import get_logger
 from torchturbo.runtime import DeviceRuntime, TurboDevice
 
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
-from .moe import MoEPermutation, get_expert_indices
+from .moe import MegaMoEContext, MoEPermutation, get_expert_indices
 from .packed_params import get_packed_params
 from .providers import iter_provider_modules
 from .registry import OpRegistry
@@ -525,6 +525,18 @@ class OpDispatcher:
     ):
         return self._dispatch(
             "lightning_indexer_metadata", *args, impl=impl, **kwargs
+        )
+
+    def mega_moe(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor, *,
+        expert_weights: tuple[torch.Tensor, torch.Tensor], context: MegaMoEContext,
+        expert_indices: torch.Tensor | None = None, training: bool = True,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Compute routed expert outputs from live weights and execution settings."""
+        return self._dispatch(
+            "mega_moe", hidden_states, probs, routing_map, expert_weights=expert_weights,
+            context=context, expert_indices=expert_indices, training=training, impl=impl,
         )
 
     def moe_permutation(
