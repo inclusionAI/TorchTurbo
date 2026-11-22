@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
@@ -35,7 +36,28 @@ class OpDispatcher:
         registry: OpRegistry,
         default_policy: OpPolicy = OpPolicy.AUTO,
         overrides: Mapping[str, str] | None = None,
+        extra_impl_sources: Mapping[str, type[OpImpl]] | None = None,
     ) -> None:
+        """Initialize operator selection for a device.
+
+        Args:
+            device_runtime: Runtime used to select compatible implementations.
+            registry: Registered operator metadata. Plugin metadata is added to
+                an independent copy, leaving the supplied registry unchanged.
+            default_policy: Implementation category used for automatic selection.
+            overrides: Explicit implementation names keyed by logical op name.
+            extra_impl_sources: Validated mapping returned by create_plugin_impls.
+                Values are OpImpl subclasses (not instances) exposing an OpSpec
+                through op_spec(), with impl_name matching its mapping key,
+                and support construction without arguments. Names must not
+                collide with existing implementations or shadow dispatcher APIs.
+                The mapping is copied during initialization; later changes to
+                the supplied mapping do not reconfigure this dispatcher.
+
+        Raises:
+            ValueError: Implementation names collide or operator names shadow
+                the dispatcher's control API.
+        """
         if not isinstance(default_policy, OpPolicy):
             raise TypeError("default_policy must be an OpPolicy.")
         self.registry = registry
@@ -55,7 +77,7 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure()
+        self._configure(extra_impl_sources if extra_impl_sources is not None else {})
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -69,7 +91,7 @@ class OpDispatcher:
     def overrides(self) -> dict[str, str]:
         return dict(self._overrides)
 
-    def _index_provider_module(
+    def _index_impl_module(
         self,
         module: ModuleType,
         impl_classes: dict[str, type[OpImpl]],
@@ -96,19 +118,74 @@ class OpDispatcher:
                 )
             impl_classes[spec.impl_name] = value
 
-    def _load_provider_impl_classes(
+    def _collect_provider_impl_sources(
         self, device: TurboDevice
     ) -> dict[str, type[OpImpl]]:
+        """Build the provider source selected by this dispatcher's registry.
+
+        Provider modules register metadata during discovery. A custom registry
+        may intentionally expose only a subset of those implementations.
+        """
         impl_classes: dict[str, type[OpImpl]] = {}
         for module_name in iter_provider_modules(device):
             module = importlib.import_module(module_name)
-            self._index_provider_module(module, impl_classes)
+            self._index_impl_module(module, impl_classes)
+        return {
+            spec.impl_name: impl_classes[spec.impl_name]
+            for spec in self.registry.list()
+            if spec.impl_name in impl_classes
+        }
+
+    def _load_impl_classes(
+        self, *sources: Mapping[str, type[OpImpl]]
+    ) -> dict[str, type[OpImpl]]:
+        """Check shared naming constraints and merge peer implementation sources.
+
+        Each source owns discovery and source-specific validation. Operator names
+        and cross-source duplicates are checked here regardless of source kind,
+        including implementations whose metadata is already registered.
+        """
+        registered_specs = {spec.impl_name: spec for spec in self.registry.list()}
+        reserved_names = {name for name in vars(self) if not name.startswith("_")}
+        for name, member in inspect.getmembers(type(self)):
+            if name.startswith("_"):
+                continue
+            # Public operator facades expose the dispatcher-reserved impl keyword.
+            if inspect.isfunction(member) and "impl" in inspect.signature(member).parameters:
+                continue
+            reserved_names.add(name)
+        impl_classes: dict[str, type[OpImpl]] = {}
+        specs: list[OpSpec] = []
+        for source in sources:
+            for impl_name, impl_cls in source.items():
+                if impl_name in impl_classes:
+                    raise ValueError(f"Duplicate op implementation {impl_name!r}.")
+                spec = registered_specs.get(impl_name)
+                if spec is None:
+                    spec = impl_cls.op_spec()
+                    specs.append(spec)
+                if spec.op_name in reserved_names:
+                    raise ValueError(
+                        f"Op implementation op_name {spec.op_name!r} "
+                        "conflicts with the dispatcher API."
+                    )
+                impl_classes[impl_name] = impl_cls
+
+        if specs:
+            registry = self.registry.copy()
+            for spec in specs:
+                registry.register(spec)
+            self.registry = registry
         return impl_classes
 
-    def _configure(self) -> None:
+    def _configure(self, extra_impl_sources: Mapping[str, type[OpImpl]]) -> None:
         device = self._device_runtime.turbo_device
 
-        self._impl_classes = self._load_provider_impl_classes(device)
+        impl_sources = (
+            self._collect_provider_impl_sources(device),
+            extra_impl_sources,
+        )
+        self._impl_classes = self._load_impl_classes(*impl_sources)
         specs = self.registry.list(
             spec_filter=lambda spec: not spec.devices or device in spec.devices
         )

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from torchturbo.runtime import DeviceRuntime
 
 from .base import OpPolicy
 from .dispatcher import OpDispatcher
+from .plugins import (
+    OpPluginSpec,
+    create_plugin_impls,
+    normalize_plugin_specs,
+)
 from .registry import registry
 
-
 _OPS: OpDispatcher | None = None
+_OPS_PLUGIN_SPECS: tuple[OpPluginSpec, ...] = ()
 
 
 def get_or_create_ops(
@@ -17,27 +22,33 @@ def get_or_create_ops(
     device_runtime: DeviceRuntime,
     default_policy: OpPolicy = OpPolicy.AUTO,
     overrides: Mapping[str, str] | None = None,
+    plugin_specs: Sequence[OpPluginSpec] = (),
 ) -> OpDispatcher:
     """Return or create the process-wide dispatcher.
 
-    Reuse requires matching device, policy, and per-op overrides.
+    Reuse requires matching device, policy, overrides, and collected bindings.
     """
-    global _OPS
+    global _OPS, _OPS_PLUGIN_SPECS
 
     if not isinstance(default_policy, OpPolicy):
         raise TypeError("default_policy must be an OpPolicy.")
     requested_overrides = dict(overrides or {})
+    requested_plugins = normalize_plugin_specs(plugin_specs)
 
     if _OPS is None:
         _OPS = OpDispatcher(
             device_runtime=device_runtime,
             registry=registry,
+            extra_impl_sources=create_plugin_impls(requested_plugins),
             default_policy=default_policy,
             overrides=requested_overrides,
         )
+        _OPS_PLUGIN_SPECS = requested_plugins
         return _OPS
 
     conflicts: list[str] = []
+    if _OPS_PLUGIN_SPECS != requested_plugins:
+        conflicts.append(f"plugin_specs={_OPS_PLUGIN_SPECS!r} vs {requested_plugins!r}")
     if _OPS.device_runtime.turbo_device != device_runtime.turbo_device:
         conflicts.append(
             f"device={_OPS.device_runtime.turbo_device.value!r} vs "
@@ -80,4 +91,4 @@ class _OpsProxy:
 ops = _OpsProxy()
 
 
-__all__ = ["get_or_create_ops", "get_ops", "ops"]
+__all__ = ["get_ops", "get_or_create_ops", "ops"]

@@ -68,6 +68,7 @@ from .optimizers import (
 )
 from .plugins import (
     DatasetPlugin,
+    OpPlugin,
     Plugin,
     PluginConsumer,
     PluginManager,
@@ -129,6 +130,7 @@ __all__ = [
     "init_process_group_if_needed",
     # Plugins
     "DatasetPlugin",
+    "OpPlugin",
     "Plugin",
     "PluginConsumer",
     "PluginManager",
