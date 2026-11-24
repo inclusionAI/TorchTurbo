@@ -726,14 +726,6 @@ def test_dispatcher_logs_selected_ops(caplog):
         device_runtime=CpuRuntime(),
     )
 
-    selected = dispatcher._candidate_impl_cache[("rms_norm", "cpu", None)]
-    assert selected.spec.impl_name == "torch_rms_norm"
-    assert {
-        key[0] for key in dispatcher._candidate_impl_cache
-    } >= {
-        "attention_with_max_logits", "cross_entropy_loss",
-        "grouped_matmul", "rms_norm", "swiglu",
-    }
     dispatcher.log_ops_selection()
 
     assert caplog.text.count("TorchTurbo ops selection (device=cpu, policy=auto):") == 1
@@ -744,11 +736,12 @@ def test_dispatcher_logs_selected_ops(caplog):
     assert lines[1] == lines[3] == lines[-1]
     assert "rms_norm" in message
     assert "torch_rms_norm" in message
-    rows = [line.split() for line in lines]
-    assert any(
-        row[:2] == ["attention_with_max_logits", "torch_attention_with_max_logits"]
-        for row in rows
-    )
+    rows = {tuple(line.split()[:2]) for line in lines}
+    assert {
+        ("attention_with_max_logits", "torch_attention_with_max_logits"),
+        ("hybrid_ep_dispatch", "torch_hybrid_ep_dispatch"),
+        ("hybrid_ep_combine", "torch_hybrid_ep_combine"),
+    } <= rows
     assert "selected" in message
 
 

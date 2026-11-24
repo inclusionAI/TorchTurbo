@@ -95,8 +95,8 @@ def test_expert_outputs_and_gradients(limit, freeze_weight, checkpoint_mode):
     probs = torch.rand(4, 4, requires_grad=True)
     ref_tokens = tokens.detach().clone().requires_grad_()
     ref_probs = probs.detach().clone().requires_grad_()
-    ref_w1 = experts.weight1.detach().clone().requires_grad_(not freeze_weight)
-    ref_w2 = experts.weight2.detach().clone().requires_grad_(not freeze_weight)
+    ref_w1 = experts.fc1_linear.weight.detach().clone().requires_grad_(not freeze_weight)
+    ref_w2 = experts.fc2_linear.weight.detach().clone().requires_grad_(not freeze_weight)
 
     if checkpoint_mode is None:
         output, _ = _routed_forward(experts, dispatcher, tokens, routing_map, probs)
@@ -116,9 +116,9 @@ def test_expert_outputs_and_gradients(limit, freeze_weight, checkpoint_mode):
     torch.testing.assert_close(tokens.grad, ref_tokens.grad)
     torch.testing.assert_close(probs.grad, ref_probs.grad)
     if not freeze_weight:
-        torch.testing.assert_close(experts.weight1.grad, ref_w1.grad)
-        torch.testing.assert_close(experts.weight2.grad, ref_w2.grad)
-        assert not experts.weight1.grad.view(4, 4, 6)[3].any()
+        torch.testing.assert_close(experts.fc1_linear.weight.grad, ref_w1.grad)
+        torch.testing.assert_close(experts.fc2_linear.weight.grad, ref_w2.grad)
+        assert not experts.fc1_linear.weight.grad.view(4, 4, 6)[3].any()
 
 
 def test_empty_tokens_still_connect_expert_parameters_to_backward():
@@ -169,8 +169,8 @@ def test_bailing_replacement_preserves_shared_experts_and_parameter_layout():
     layer = _replace()
     assert type(layer.experts) is GroupedMLP
     assert isinstance(layer.token_dispatcher, MoEAlltoAllTokenDispatcher)
-    assert layer.experts.weight1.shape == (16, 6)
-    assert layer.experts.weight2.shape == (12, 4)
+    assert layer.experts.fc1_linear.weight.shape == (16, 6)
+    assert layer.experts.fc2_linear.weight.shape == (12, 4)
     assert "shared_experts.weight" in layer.state_dict()
     with torch.no_grad():
         for parameter in layer.parameters():
@@ -179,7 +179,7 @@ def test_bailing_replacement_preserves_shared_experts_and_parameter_layout():
     probs, routing_map, _, expected_logits = layer.router(x)
     expected = _reference(
         x.reshape(-1, 4), probs, routing_map,
-        layer.experts.weight1.view(4, 4, 6), layer.experts.weight2.view(4, 3, 4), 0.3,
+        layer.experts.fc1_linear.weight.view(4, 4, 6), layer.experts.fc2_linear.weight.view(4, 3, 4), 0.3,
     ).reshape_as(x) + layer.shared_experts(x)
     output, logits = layer(x)
     torch.testing.assert_close(output, expected)

@@ -142,6 +142,7 @@ def test_common_loader_discovers_new_control_names(monkeypatch, op_name):
 @pytest.mark.parametrize(("source", "op_name"), [
     ("provider", "registry"),
     ("plugin", "log_ops_selection"),
+    ("plugin", "get_impl"),
 ])
 def test_common_loader_rejects_control_names_from_every_source(monkeypatch, source, op_name):
     from torchturbo.ops import OpImpl, OpSpec

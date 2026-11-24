@@ -3196,8 +3196,8 @@ def test_grouped_mlp_annotates_materialized_expert_shapes(gated):
         ),
     )
     column_groups = 2 if gated else 1
-    model.weight1 = nn.Parameter(torch.empty(2 * 4, column_groups * 3))
-    model.weight2 = nn.Parameter(torch.empty(2 * 3, 4))
+    model.fc1_linear.weight = nn.Parameter(torch.empty(2 * 4, column_groups * 3))
+    model.fc2_linear.weight = nn.Parameter(torch.empty(2 * 3, 4))
 
     plan = MuonPlan(
         model,
@@ -3206,12 +3206,12 @@ def test_grouped_mlp_annotates_materialized_expert_shapes(gated):
     )
 
     assert isinstance(model, MuonSpecProvider)
-    assert plan.muon_fqns == ("weight1", "weight2")
-    assert plan.parameter_specs["weight1"] == MuonParameterSpec(
+    assert plan.muon_fqns == ("fc1_linear.weight", "fc2_linear.weight")
+    assert plan.parameter_specs["fc1_linear.weight"] == MuonParameterSpec(
         compute_placement=Shard(0),
         compute_view=ExpertUpComputeView(num_experts=2, fused_gate_up=gated),
     )
-    assert plan.parameter_specs["weight2"] == MuonParameterSpec(
+    assert plan.parameter_specs["fc2_linear.weight"] == MuonParameterSpec(
         compute_placement=Shard(0),
         compute_view=ExpertDownComputeView(num_experts=2),
     )
@@ -3227,7 +3227,7 @@ def test_grouped_mlp_annotation_runs_after_parameter_replacement():
             gated_linear_unit=True,
         ),
     )
-    old_weight = model.weight1
+    old_weight = model.fc1_linear.weight
     state_dict = {
         name: torch.empty_like(parameter)
         for name, parameter in model.named_parameters()
@@ -3236,9 +3236,9 @@ def test_grouped_mlp_annotation_runs_after_parameter_replacement():
     model.load_state_dict(state_dict, assign=True)
     specs = collect_module_muon_specs(model)
 
-    assert model.weight1 is not old_weight
+    assert model.fc1_linear.weight is not old_weight
     assert isinstance(
-        specs["weight1"].compute_view,
+        specs["fc1_linear.weight"].compute_view,
         ExpertUpComputeView,
     )
 
@@ -3275,7 +3275,7 @@ def test_kimi_recipe_annotates_only_special_parameters():
     assert q_b.compute_placement == Shard(0)
 
     weight1 = plan.parameter_specs[
-        "language_model.model.layers.1.mlp.experts.weight1"
+        "language_model.model.layers.1.mlp.experts.fc1_linear.weight"
     ]
     assert weight1.compute_view == ExpertUpComputeView(
         num_experts=2, fused_gate_up=True
