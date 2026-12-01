@@ -836,6 +836,7 @@ class FSDP2Backend(BaseBackend):
         from torchturbo.models.modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
 
         from .activation_checkpointing import fsdp_recompute_context, restore_moe_runtime_inputs
+        from .checkpoint_inputs import flatten_checkpoint_inputs
 
         target_modules: list[tuple[str, nn.Module]] = []
         for fqn, submodule in model.named_modules():
@@ -914,7 +915,9 @@ class FSDP2Backend(BaseBackend):
                     checkpoint_kwargs = dict(checkpoint_kwargs)
                     checkpoint_kwargs["use_cache"] = False
 
-                base_fn = functools.partial(original_forward, **checkpoint_kwargs)
+                base_fn, checkpoint_args = flatten_checkpoint_inputs(
+                    original_forward, args, checkpoint_kwargs,
+                )
                 moe_runtime_inputs = tuple((moe, moe._runtime_inputs) for moe in moe_modules)
 
                 def checkpoint_context_fn():
@@ -928,7 +931,7 @@ class FSDP2Backend(BaseBackend):
                 if not use_reentrant:
                     return checkpoint(
                         base_fn,
-                        *args,
+                        *checkpoint_args,
                         use_reentrant=False,
                         context_fn=checkpoint_context_fn,
                     )
@@ -940,7 +943,8 @@ class FSDP2Backend(BaseBackend):
                     return base_fn(*a, **kw)
 
                 if torch.is_grad_enabled() and not any(
-                    isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args
+                    isinstance(arg, torch.Tensor) and arg.requires_grad
+                    for arg in checkpoint_args
                 ):
                     trainable_parameter = next(
                         (
@@ -967,13 +971,13 @@ class FSDP2Backend(BaseBackend):
                             return (*outputs, _grad_anchor, is_tuple)
 
                         *outputs, _, is_tuple = checkpoint(
-                            run_with_grad_anchor, grad_anchor, *args, use_reentrant=True
+                            run_with_grad_anchor, grad_anchor, *checkpoint_args, use_reentrant=True
                         )
                         return tuple(outputs) if is_tuple else outputs[0]
 
                 return checkpoint(
                     run_fn,
-                    *args,
+                    *checkpoint_args,
                     use_reentrant=True,
                 )
 

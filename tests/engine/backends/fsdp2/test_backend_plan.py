@@ -1246,6 +1246,96 @@ def test_reentrant_checkpointing_preserves_input_gradients(freeze_parameters):
         torch.testing.assert_close(parameter.grad, ref.grad)
 
 
+@pytest.mark.parametrize("use_reentrant", [False, True])
+@pytest.mark.parametrize("freeze_parameters", [False, True])
+@pytest.mark.parametrize("input_kind", ["keyword", "nested", "aliased"])
+def test_checkpointing_preserves_structured_input_gradients(
+    use_reentrant, freeze_parameters, input_kind,
+):
+    from torchturbo.engine.config import ActivationCheckpointingConfig
+
+    class StructuredBlock(nn.Linear):
+        def forward(self, hidden_states, *, payload=None, scale=1.0):
+            if isinstance(hidden_states, dict):
+                hidden_states = hidden_states["hidden"][0]
+            if payload is not None:
+                assert hidden_states is payload["hidden"][0]
+                hidden_states = hidden_states + payload["hidden"][0]
+            return super().forward(hidden_states) * scale
+
+    torch.manual_seed(45)
+    model = StructuredBlock(4, 3).requires_grad_(not freeze_parameters)
+    reference = StructuredBlock(4, 3).requires_grad_(not freeze_parameters)
+    reference.load_state_dict(model.state_dict())
+    backend = make_backend()
+    backend.config = types.SimpleNamespace(
+        activation_checkpointing=ActivationCheckpointingConfig(
+            enabled=True, use_reentrant=use_reentrant,
+        )
+    )
+    backend.prefetch_manager = types.SimpleNamespace(
+        suspend_expert_forward_prefetch=lambda model: nullcontext()
+    )
+    plan = FSDPParallelPlan(plan={"": FSDPPlanSpec(activation_checkpoint=True)})
+    backend._apply_activation_checkpointing(model, resolve_plan(model, plan))
+
+    def call(block, leaf):
+        hidden = leaf.sin()
+        if input_kind == "keyword":
+            return block(hidden_states=hidden, scale=0.5)
+        if input_kind == "nested":
+            return block({"hidden": [hidden]}, scale=0.5)
+        return block(hidden, payload={"hidden": [hidden]}, scale=0.5)
+
+    inputs = [torch.randn(length, 4, requires_grad=True) for length in (2, 3)]
+    ref_inputs = [x.detach().clone().requires_grad_() for x in inputs]
+    actual = [call(model, x) for x in inputs]
+    expected = [call(reference, x) for x in ref_inputs]
+    sum(output.square().sum() for output in actual).backward()
+    sum(output.square().sum() for output in expected).backward()
+    for output, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output, ref)
+    for x, ref_x in zip(inputs, ref_inputs, strict=True):
+        torch.testing.assert_close(x.grad, ref_x.grad)
+    for parameter, ref in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(parameter.grad, ref.grad)
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_checkpointing_saves_keyword_inputs_through_tensor_hooks(use_reentrant):
+    from torchturbo.engine.config import ActivationCheckpointingConfig
+
+    class AliasedBlock(nn.Linear):
+        def forward(self, input, *, alias):
+            assert input is alias[0]
+            return super().forward(input)
+
+    backend = make_backend()
+    backend.config = types.SimpleNamespace(
+        activation_checkpointing=ActivationCheckpointingConfig(
+            enabled=True, use_reentrant=use_reentrant,
+        )
+    )
+    backend.prefetch_manager = types.SimpleNamespace(
+        suspend_expert_forward_prefetch=lambda model: nullcontext()
+    )
+    model = AliasedBlock(4, 3)
+    plan = FSDPParallelPlan(plan={"": FSDPPlanSpec(activation_checkpoint=True)})
+    backend._apply_activation_checkpointing(model, resolve_plan(model, plan))
+    x = torch.randn(2, 4, requires_grad=True)
+    packed = []
+
+    def pack(tensor):
+        packed.append(tensor)
+        return tensor.detach().clone()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        output = model(input=x, alias=(x,))
+    assert sum(tensor is x for tensor in packed) == 1
+    output.sum().backward()
+    torch.testing.assert_close(x.grad, model.weight.detach().sum(dim=0).expand_as(x))
+
+
 @pytest.mark.parametrize("mode", ["no_grad", "frozen_parameters"])
 def test_reentrant_checkpointing_keeps_frozen_execution_without_gradients(mode):
     from torchturbo.engine.config import ActivationCheckpointingConfig

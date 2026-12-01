@@ -127,6 +127,14 @@ Currently available backend:
 
 Future backends should be registered through `src/torchturbo/engine/backend_registry.py`.
 
+FSDP2 activation checkpointing accepts tensor inputs passed positionally, by
+keyword, or inside PyTorch pytree containers such as dictionaries, lists, and
+tuples. Both checkpoint modes pass each distinct input tensor through saved-tensor
+hooks and preserve repeated references to the same tensor during replay.
+Reentrant mode therefore preserves upstream gradients for keyword and nested
+inputs, including when the checkpointed module's parameters are frozen. This
+uses the existing activation-checkpointing settings; no extra option is needed.
+
 ### Adapter
 
 Currently registered adapters:
