@@ -21,7 +21,8 @@ from torchturbo.logging import get_logger
 from torchturbo.runtime import TurboDevice
 
 from .base import OpImpl, OpImplKind, OpSpec
-from .registry import OpRegistry, registry as global_registry
+from .registry import OpRegistry
+from .registry import registry as global_registry
 
 logger = get_logger(__name__)
 
@@ -87,6 +88,18 @@ class OpPluginSpec:
 
     name: str
     bindings: tuple[OpBinding, ...]
+
+    def create_plugin_impls(self, *, registry: OpRegistry | None = None) -> dict[str, type[OpImpl]]:
+        """Build this plugin's implementations without executing its targets."""
+        impl_classes: dict[str, type[OpImpl]] = {}
+        for binding in self.bindings:
+            if binding.impl_name in impl_classes:
+                raise ValueError(f"Duplicate op implementation {binding.impl_name!r} in plugin {self.name!r}.")
+            impl_classes[binding.impl_name] = _bind_impl_class(self, binding)
+        _validate_plugin_impls(
+            impl_classes, registry=global_registry if registry is None else registry,
+        )
+        return impl_classes
 
 
 class OpPluginConsumer(PluginConsumer):
@@ -329,32 +342,9 @@ def _validate_plugin_impls(
         impl_names.add(impl_name)
 
 
-def create_plugin_impls(
-    specs: Sequence[OpPluginSpec], *, registry: OpRegistry | None = None,
-) -> dict[str, type[OpImpl]]:
-    """Adapt and validate bindings without calling targets or creating a dispatcher.
-
-    Pass the destination registry when using a dispatcher-local registry.
-    Otherwise, validation uses the shared operator registry.
-    """
-    impl_classes: dict[str, type[OpImpl]] = {}
-    for plugin in normalize_plugin_specs(specs):
-        for binding in plugin.bindings:
-            if binding.impl_name in impl_classes:
-                raise ValueError(f"Duplicate op implementation {binding.impl_name!r} in plugin {plugin.name!r}.")
-            impl_classes[binding.impl_name] = _bind_impl_class(
-                plugin, binding,
-            )
-    _validate_plugin_impls(
-        impl_classes, registry=global_registry if registry is None else registry,
-    )
-    return impl_classes
-
-
 __all__ = [
     "OpBinding",
     "OpPluginConsumer",
     "OpPluginSpec",
-    "create_plugin_impls",
     "normalize_plugin_specs",
 ]

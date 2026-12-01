@@ -12,13 +12,6 @@ class OpRegistry:
         self._specs: list[OpSpec] = []
         self._specs_by_impl: dict[str, OpSpec] = {}
 
-    def copy(self) -> OpRegistry:
-        """Return an independent snapshot of the registered metadata."""
-        snapshot = OpRegistry()
-        for spec in self._specs:
-            snapshot.register(spec)
-        return snapshot
-
     def register(self, spec: OpSpec) -> OpSpec:
         existing = self._specs_by_impl.get(spec.impl_name)
         if existing is not None and existing.op_name != spec.op_name:

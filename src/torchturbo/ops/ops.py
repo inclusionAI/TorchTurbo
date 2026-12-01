@@ -8,7 +8,6 @@ from .base import OpPolicy
 from .dispatcher import OpDispatcher
 from .plugins import (
     OpPluginSpec,
-    create_plugin_impls,
     normalize_plugin_specs,
 )
 from .registry import registry
@@ -39,7 +38,7 @@ def get_or_create_ops(
         _OPS = OpDispatcher(
             device_runtime=device_runtime,
             registry=registry,
-            extra_impl_sources=create_plugin_impls(requested_plugins),
+            plugin_specs=requested_plugins,
             default_policy=default_policy,
             overrides=requested_overrides,
         )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -15,6 +15,7 @@ from torchturbo.runtime import DeviceRuntime, TurboDevice
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
 from .moe import MoEPermutation, get_expert_indices
 from .packed_params import get_packed_params
+from .plugins import OpPluginSpec
 from .providers import iter_provider_modules
 from .registry import OpRegistry
 
@@ -36,23 +37,19 @@ class OpDispatcher:
         registry: OpRegistry,
         default_policy: OpPolicy = OpPolicy.AUTO,
         overrides: Mapping[str, str] | None = None,
-        extra_impl_sources: Mapping[str, type[OpImpl]] | None = None,
+        plugin_specs: Sequence[OpPluginSpec] = (),
     ) -> None:
         """Initialize operator selection for a device.
 
         Args:
             device_runtime: Runtime used to select compatible implementations.
-            registry: Registered operator metadata. Plugin metadata is added to
-                an independent copy, leaving the supplied registry unchanged.
+            registry: Global operator metadata. Additional implementations are
+                registered in this same registry, alongside built-in providers.
             default_policy: Implementation category used for automatic selection.
             overrides: Explicit implementation names keyed by logical op name.
-            extra_impl_sources: Validated mapping returned by create_plugin_impls.
-                Values are OpImpl subclasses (not instances) exposing an OpSpec
-                through op_spec(), with impl_name matching its mapping key,
-                and support construction without arguments. Names must not
-                collide with existing implementations or shadow dispatcher APIs.
-                The mapping is copied during initialization; later changes to
-                the supplied mapping do not reconfigure this dispatcher.
+            plugin_specs: Plugin declarations whose bindings are built and
+                registered alongside built-in implementations. Duplicate names
+                and operator names shadowing dispatcher APIs are rejected.
 
         Raises:
             ValueError: Implementation names collide or operator names shadow
@@ -77,7 +74,7 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure(extra_impl_sources if extra_impl_sources is not None else {})
+        self._configure(tuple(plugin_specs))
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -171,20 +168,20 @@ class OpDispatcher:
                     )
                 impl_classes[impl_name] = impl_cls
 
-        if specs:
-            registry = self.registry.copy()
-            for spec in specs:
-                registry.register(spec)
-            self.registry = registry
+        for spec in specs:
+            self.registry.register(spec)
         return impl_classes
 
-    def _configure(self, extra_impl_sources: Mapping[str, type[OpImpl]]) -> None:
+    def _configure(self, plugin_specs: Sequence[OpPluginSpec]) -> None:
         device = self._device_runtime.turbo_device
 
-        impl_sources = (
-            self._collect_provider_impl_sources(device),
-            extra_impl_sources,
-        )
+        impl_sources = [self._collect_provider_impl_sources(device)]
+        plugin_names: set[str] = set()
+        for plugin in plugin_specs:
+            if plugin.name in plugin_names:
+                raise ValueError(f"Duplicate operator plugin ID {plugin.name!r}.")
+            plugin_names.add(plugin.name)
+            impl_sources.append(plugin.create_plugin_impls(registry=self.registry))
         self._impl_classes = self._load_impl_classes(*impl_sources)
         specs = self.registry.list(
             spec_filter=lambda spec: not spec.devices or device in spec.devices

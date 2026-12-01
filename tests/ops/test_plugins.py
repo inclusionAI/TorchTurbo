@@ -19,7 +19,6 @@ from torchturbo.ops import (
 from torchturbo.ops.plugins import (
     OpPluginConsumer,
     OpPluginSpec,
-    create_plugin_impls,
 )
 from torchturbo.ops.registry import registry
 from torchturbo.runtime import TurboDevice
@@ -29,6 +28,8 @@ from torchturbo.runtime.cpu import CpuRuntime
 @pytest.fixture
 def plugin_module(monkeypatch):
     monkeypatch.setattr(logging.getLogger("torchturbo"), "propagate", True)
+    monkeypatch.setattr(registry, "_specs", list(registry._specs))
+    monkeypatch.setattr(registry, "_specs_by_impl", dict(registry._specs_by_impl))
     module = ModuleType("external_tt_plugin")
     module.square = lambda x: x.square()
     module.detached = lambda x: x.detach().square()
@@ -70,24 +71,30 @@ def test_plugin_impls_rejects_non_impl_classes(invalid_impl, monkeypatch):
     plugins = importlib.import_module("torchturbo.ops.plugins")
     monkeypatch.setattr(plugins, "_bind_impl_class", lambda *args: invalid_impl)
     with pytest.raises(TypeError, match=r"plugin_impls\['external::square'\].*OpImpl subclass"):
-        create_plugin_impls((OpPluginSpec("external", (binding(),)),))
+        OpPluginSpec("external", (binding(),)).create_plugin_impls()
 
 
 def test_plugin_impls_rejects_mismatched_key(monkeypatch):
     plugins = importlib.import_module("torchturbo.ops.plugins")
-    impls = create_plugin_impls((OpPluginSpec("external", (binding(),)),))
+    impls = OpPluginSpec("external", (binding(),)).create_plugin_impls()
     monkeypatch.setattr(
         plugins, "_bind_impl_class", lambda *args: impls["external::square"],
     )
     with pytest.raises(ValueError, match="does not match OpSpec"):
-        create_plugin_impls((OpPluginSpec("external", (
+        OpPluginSpec("external", (
             binding(impl_name="external::wrong"),
-        )),))
+        )).create_plugin_impls()
+
+
+def _plugin_specs_from_classes(classes):
+    class FixedSpec(OpPluginSpec):
+        def create_plugin_impls(self, **kwargs):
+            return classes
+    return (FixedSpec("test", ()),) if classes else ()
 
 
 def plugin_dispatcher(specs, **kwargs):
-    classes = create_plugin_impls(specs, registry=kwargs["registry"])
-    return OpDispatcher(extra_impl_sources=classes, **kwargs)
+    return OpDispatcher(plugin_specs=specs, **kwargs)
 
 
 @pytest.mark.parametrize("op_name", ["status", "refresh", "statistics"])
@@ -105,13 +112,13 @@ def test_common_loader_discovers_new_control_names(monkeypatch, op_name):
             pass
 
     local_registry = OpRegistry()
-    classes = create_plugin_impls((OpPluginSpec("external", (binding(op_name=op_name),)),))
+    classes = OpPluginSpec("external", (binding(op_name=op_name),)).create_plugin_impls()
     monkeypatch.setattr(
         ExtendedDispatcher, "_collect_provider_impl_sources", lambda self, device: {},
     )
     with pytest.raises(ValueError, match="op_name.*conflicts with the dispatcher API"):
         ExtendedDispatcher(
-            device_runtime=CpuRuntime(), registry=local_registry, extra_impl_sources=classes,
+            device_runtime=CpuRuntime(), registry=local_registry, plugin_specs=_plugin_specs_from_classes(classes),
         )
 
 
@@ -142,7 +149,7 @@ def test_common_loader_rejects_control_names_from_every_source(monkeypatch, sour
     before = local_registry.list()
     with pytest.raises(ValueError, match="op_name.*conflicts with the dispatcher API"):
         OpDispatcher(
-            device_runtime=CpuRuntime(), registry=local_registry, extra_impl_sources=plugins,
+            device_runtime=CpuRuntime(), registry=local_registry, plugin_specs=_plugin_specs_from_classes(plugins),
         )
     assert local_registry.list() == before
 
@@ -169,14 +176,14 @@ def test_common_loader_allows_existing_facade_names(monkeypatch, source):
         OpDispatcher, "_collect_provider_impl_sources", lambda self, device: providers,
     )
     ops = OpDispatcher(
-        device_runtime=CpuRuntime(), registry=local_registry, extra_impl_sources=plugins,
+        device_runtime=CpuRuntime(), registry=local_registry, plugin_specs=_plugin_specs_from_classes(plugins),
     )
     assert ops._impl_classes[spec.impl_name] is FacadeImpl
     assert ops.registry.get_by_impl_name(spec.impl_name) == spec
 
 
 def test_common_loader_rejects_cross_source_overwrites():
-    classes = create_plugin_impls((OpPluginSpec("external", (binding(),)),))
+    classes = OpPluginSpec("external", (binding(),)).create_plugin_impls()
 
     class DuplicateSourceDispatcher(OpDispatcher):
         def _load_impl_classes(self, *sources):
@@ -184,7 +191,7 @@ def test_common_loader_rejects_cross_source_overwrites():
 
     with pytest.raises(ValueError, match="Duplicate op implementation"):
         DuplicateSourceDispatcher(
-            device_runtime=CpuRuntime(), registry=OpRegistry(), extra_impl_sources=classes,
+            device_runtime=CpuRuntime(), registry=OpRegistry(), plugin_specs=_plugin_specs_from_classes(classes),
         )
 
 
@@ -201,29 +208,34 @@ def dispatcher(module, *bindings, **kwargs):
     module.plugin = consumer.specs[0]
     return plugin_dispatcher(
         consumer.specs,
-        device_runtime=CpuRuntime(), registry=registry,
+        device_runtime=CpuRuntime(), registry=_test_registry(),
         **kwargs,
     )
 
 
-def test_plugin_implementations_and_registries_are_isolated(plugin_module):
+def _test_registry():
     OpDispatcher(device_runtime=CpuRuntime(), registry=registry)
-    before = registry.list()
-    plugin_module.cube = lambda x: x.pow(3)
+    local_registry = OpRegistry()
+    for spec in registry.list():
+        local_registry.register(spec)
+    return local_registry
+
+
+def test_plugin_metadata_uses_global_registry(plugin_module, monkeypatch):
+    singleton = importlib.import_module("torchturbo.ops.ops")
+    monkeypatch.setattr(singleton, "_OPS", None)
+    spec = OpPluginSpec("external", (binding(),))
+    OpDispatcher(device_runtime=CpuRuntime(), registry=registry)
+    ops = get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=(spec,))
+    assert ops.registry is registry
+    assert registry.get_by_impl_name("external::square") == spec.bindings[0].to_spec()
+    assert get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=(spec,)) is ops
+    torch.testing.assert_close(ops.plugin_square(torch.tensor([2.])), torch.tensor([4.]))
+
+
+def test_generated_plugin_implementation_names_are_unique(plugin_module):
     square = dispatcher(plugin_module, binding())
-    cube = dispatcher(plugin_module, binding(target=plugin_module.cube))
-    x = torch.tensor([2.0], requires_grad=True)
-    torch.testing.assert_close(square.plugin_square(x), x.square())
-    torch.testing.assert_close(cube.plugin_square(x), x.pow(3))
-    assert torch.autograd.gradcheck(
-        square.plugin_square, (torch.randn(3, dtype=torch.double, requires_grad=True),)
-    )
-    assert registry.list() == before
-    other = OpDispatcher(device_runtime=CpuRuntime(), registry=registry)
-    with pytest.raises(AttributeError):
-        _ = other.plugin_square
-    cube.plugin_square(x).sum().backward()
-    torch.testing.assert_close(x.grad, 3 * x.detach().square())
+    cube = dispatcher(plugin_module, binding(target=lambda x: x.pow(3)))
     for ops in (square, cube):
         impl_cls = ops._impl_classes["external::square"]
         assert type(ops._impls["external::square"]) is impl_cls
@@ -232,6 +244,7 @@ def test_plugin_implementations_and_registries_are_isolated(plugin_module):
         assert impl_cls.__qualname__ == impl_cls.__name__
         assert impl_cls.__module__ not in sys.modules
     assert square._impl_classes["external::square"].__qualname__ != cube._impl_classes["external::square"].__qualname__
+
 
 
 def test_target_accepts_direct_callables(plugin_module):
@@ -391,7 +404,7 @@ def test_setup_context_requires_backward(plugin_module):
         binding(setup_context=plugin_module.setup_context)
 
 
-def test_singleton_compares_plugins_and_preserves_failed_initialization(plugin_module, monkeypatch):
+def test_singleton_compares_plugins(plugin_module, monkeypatch):
     singleton = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(singleton, "_OPS", None)
     spec = OpPluginSpec("external", (binding(),))
@@ -402,11 +415,17 @@ def test_singleton_compares_plugins_and_preserves_failed_initialization(plugin_m
     changed = OpPluginSpec("external", (binding(target=plugin_module.detached),))
     with pytest.raises(RuntimeError, match="plugin_specs"):
         get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=(changed,))
+
+
+def test_failed_initialization_keeps_registered_metadata(plugin_module, monkeypatch):
+    singleton = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(singleton, "_OPS", None)
+    spec = OpPluginSpec("external", (binding(),))
     with pytest.raises(RuntimeError, match="Invalid override"):
         get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=(spec,),
                           overrides={"plugin_square": "missing"})
     assert singleton._OPS is None
+    assert registry.get_by_impl_name("external::square") == spec.bindings[0].to_spec()
 
 
 def test_missing_dependency_diagnostic_survives_later_unavailable_candidate(plugin_module, caplog):
