@@ -1,19 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 from torchturbo.runtime import DeviceRuntime
 
 from .base import OpPolicy
 from .dispatcher import OpDispatcher
-from .plugins import (
-    OpPluginSpec,
-    normalize_plugin_specs,
-)
+from .plugins import OpPluginSpec
 from .registry import registry
 
 _OPS: OpDispatcher | None = None
-_OPS_PLUGIN_SPECS: tuple[OpPluginSpec, ...] = ()
+_OPS_PLUGIN_SPECS: list[OpPluginSpec] = []
 
 
 def get_or_create_ops(
@@ -21,7 +18,7 @@ def get_or_create_ops(
     device_runtime: DeviceRuntime,
     default_policy: OpPolicy = OpPolicy.AUTO,
     overrides: Mapping[str, str] | None = None,
-    plugin_specs: Sequence[OpPluginSpec] = (),
+    plugin_specs: list[OpPluginSpec] | None = None,
 ) -> OpDispatcher:
     """Return or create the process-wide dispatcher.
 
@@ -32,7 +29,7 @@ def get_or_create_ops(
     if not isinstance(default_policy, OpPolicy):
         raise TypeError("default_policy must be an OpPolicy.")
     requested_overrides = dict(overrides or {})
-    requested_plugins = normalize_plugin_specs(plugin_specs)
+    requested_plugins = plugin_specs if plugin_specs is not None else []
 
     if _OPS is None:
         _OPS = OpDispatcher(
@@ -42,7 +39,7 @@ def get_or_create_ops(
             default_policy=default_policy,
             overrides=requested_overrides,
         )
-        _OPS_PLUGIN_SPECS = requested_plugins
+        _OPS_PLUGIN_SPECS = requested_plugins.copy()
         return _OPS
 
     conflicts: list[str] = []

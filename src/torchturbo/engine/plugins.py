@@ -134,7 +134,7 @@ class CheckpointExportPlugin(Plugin):
 class OpPlugin(Plugin):
     """Supply external operator bindings through the shared plugin lifecycle."""
 
-    def get_bindings(self) -> tuple[OpBinding, ...]:
+    def get_bindings(self) -> list[OpBinding]:
         """Return bindings without importing or initializing device kernels."""
         raise NotImplementedError
 

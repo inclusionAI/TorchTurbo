@@ -259,8 +259,8 @@ def test_engine_enables_configured_operator_plugin(tmp_path):
         "@register_plugin('engine_test')\n"
         "class EngineOps(OpPlugin):\n"
         "    def get_bindings(self):\n"
-        "        return (OpBinding(op_name='plugin_square', impl_name='engine_test::square',\n"
-        "            target=torch.square, devices=(TurboDevice.CPU,)),)\n"
+        "        return [OpBinding(op_name='plugin_square', impl_name='engine_test::square',\n"
+        "            target=torch.square, devices=(TurboDevice.CPU,))]\n"
     )
     register_backend("fsdp2", DummyBackend)
     engine = TorchTurboEngine(config=EngineConfig(

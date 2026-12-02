@@ -22,10 +22,10 @@ def test_external_npu_swiglu_forward_and_backward(dtype, noncontiguous):
     @register_plugin("external_npu")
     class NpuOps(OpPlugin):
         def get_bindings(self):
-            return (OpBinding(
+            return [OpBinding(
                 op_name="plugin_swiglu", impl_name="external_npu::swiglu",
                 target=torch_npu.npu_swiglu, devices=(TurboDevice.NPU,),
-            ),)
+            ),]
 
     consumer = OpPluginConsumer()
     consumer.consume(NpuOps())

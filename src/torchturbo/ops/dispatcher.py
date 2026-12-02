@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -37,7 +37,7 @@ class OpDispatcher:
         registry: OpRegistry,
         default_policy: OpPolicy = OpPolicy.AUTO,
         overrides: Mapping[str, str] | None = None,
-        plugin_specs: Sequence[OpPluginSpec] = (),
+        plugin_specs: list[OpPluginSpec] | None = None,
     ) -> None:
         """Initialize operator selection for a device.
 
@@ -74,7 +74,7 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure(tuple(plugin_specs))
+        self._configure(plugin_specs if plugin_specs is not None else [])
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -152,7 +152,6 @@ class OpDispatcher:
                 continue
             reserved_names.add(name)
         impl_classes: dict[str, type[OpImpl]] = {}
-        specs: list[OpSpec] = []
         for source in sources:
             for impl_name, impl_cls in source.items():
                 if impl_name in impl_classes:
@@ -160,7 +159,6 @@ class OpDispatcher:
                 spec = registered_specs.get(impl_name)
                 if spec is None:
                     spec = impl_cls.op_spec()
-                    specs.append(spec)
                 if spec.op_name in reserved_names:
                     raise ValueError(
                         f"Op implementation op_name {spec.op_name!r} "
@@ -168,11 +166,9 @@ class OpDispatcher:
                     )
                 impl_classes[impl_name] = impl_cls
 
-        for spec in specs:
-            self.registry.register(spec)
         return impl_classes
 
-    def _configure(self, plugin_specs: Sequence[OpPluginSpec]) -> None:
+    def _configure(self, plugin_specs: list[OpPluginSpec]) -> None:
         device = self._device_runtime.turbo_device
 
         impl_sources = [self._collect_provider_impl_sources(device)]
@@ -181,7 +177,7 @@ class OpDispatcher:
             if plugin.name in plugin_names:
                 raise ValueError(f"Duplicate operator plugin ID {plugin.name!r}.")
             plugin_names.add(plugin.name)
-            impl_sources.append(plugin.create_plugin_impls(registry=self.registry))
+            impl_sources.append(plugin.register_impls(registry=self.registry))
         self._impl_classes = self._load_impl_classes(*impl_sources)
         specs = self.registry.list(
             spec_filter=lambda spec: not spec.devices or device in spec.devices

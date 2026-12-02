@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import inspect
 import keyword
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import count
 from typing import Any
@@ -22,7 +22,6 @@ from torchturbo.runtime import TurboDevice
 
 from .base import OpImpl, OpImplKind, OpSpec
 from .registry import OpRegistry
-from .registry import registry as global_registry
 
 logger = get_logger(__name__)
 
@@ -84,22 +83,47 @@ class OpBinding:
 
 @dataclass(frozen=True, slots=True)
 class OpPluginSpec:
-    """Immutable operator configuration collected from an Engine plugin."""
+    """Operator configuration collected from an Engine plugin."""
 
     name: str
-    bindings: tuple[OpBinding, ...]
+    bindings: list[OpBinding]
 
-    def create_plugin_impls(self, *, registry: OpRegistry | None = None) -> dict[str, type[OpImpl]]:
-        """Build this plugin's implementations without executing its targets."""
+    def register_impls(self, *, registry: OpRegistry) -> dict[str, type[OpImpl]]:
+        """Build, validate, and register implementations without executing targets."""
         impl_classes: dict[str, type[OpImpl]] = {}
         for binding in self.bindings:
             if binding.impl_name in impl_classes:
                 raise ValueError(f"Duplicate op implementation {binding.impl_name!r} in plugin {self.name!r}.")
             impl_classes[binding.impl_name] = _bind_impl_class(self, binding)
-        _validate_plugin_impls(
-            impl_classes, registry=global_registry if registry is None else registry,
-        )
+        self._validate_plugin_impls(impl_classes, registry=registry)
+        for impl_cls in impl_classes.values():
+            registry.register(impl_cls.op_spec())
         return impl_classes
+
+    def _validate_plugin_impls(
+        self,
+        impl_classes: Mapping[str, type[OpImpl]],
+        *,
+        registry: OpRegistry,
+    ) -> None:
+        """Validate plugin classes before they enter the common implementation loader."""
+        if not impl_classes:
+            return
+        registered_specs = registry.list()
+        impl_names = {spec.impl_name for spec in registered_specs}
+        for impl_name, impl_cls in impl_classes.items():
+            if not isinstance(impl_cls, type) or not issubclass(impl_cls, OpImpl):
+                raise TypeError(
+                    f"plugin_impls[{impl_name!r}] must be an OpImpl subclass, got {impl_cls!r}."
+                )
+            spec = impl_cls.op_spec()
+            if impl_name != spec.impl_name:
+                raise ValueError(
+                    f"Implementation key {impl_name!r} does not match OpSpec {spec.impl_name!r}."
+                )
+            if impl_name in impl_names:
+                raise ValueError(f"Duplicate op implementation {impl_name!r}.")
+            impl_names.add(impl_name)
 
 
 class OpPluginConsumer(PluginConsumer):
@@ -109,8 +133,8 @@ class OpPluginConsumer(PluginConsumer):
         self._specs: dict[str, OpPluginSpec] = {}
 
     @property
-    def specs(self) -> tuple[OpPluginSpec, ...]:
-        return tuple(self._specs[name] for name in sorted(self._specs))
+    def specs(self) -> list[OpPluginSpec]:
+        return [self._specs[name] for name in sorted(self._specs)]
 
     def matches(self, plugin: Plugin) -> bool:
         return isinstance(plugin, OpPlugin)
@@ -123,7 +147,7 @@ class OpPluginConsumer(PluginConsumer):
             raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
         if name in self._specs:
             raise ValueError(f"Duplicate plugin ID {name!r}.")
-        bindings = tuple(plugin.get_bindings())
+        bindings = list(plugin.get_bindings())
         for binding in bindings:
             if not isinstance(binding, OpBinding):
                 raise TypeError("get_bindings() must return OpBinding values.")
@@ -131,16 +155,6 @@ class OpPluginConsumer(PluginConsumer):
             if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
                 raise ValueError(f"impl_name must use the {prefix!r} namespace.")
         self._specs[name] = OpPluginSpec(name, bindings)
-
-
-def normalize_plugin_specs(specs: Sequence[OpPluginSpec]) -> tuple[OpPluginSpec, ...]:
-    """Freeze the collected operator configuration for singleton comparison."""
-    if any(not isinstance(spec, OpPluginSpec) for spec in specs):
-        raise TypeError("plugin_specs must contain OpPluginSpec values from the consumer.")
-    result = tuple(sorted(specs, key=lambda spec: spec.name))
-    if len({spec.name for spec in result}) != len(result):
-        raise ValueError("Duplicate operator plugin IDs.")
-    return result
 
 
 class PluginOpImpl(OpImpl):
@@ -317,34 +331,8 @@ def _bind_impl_class(
     })
 
 
-def _validate_plugin_impls(
-    impl_classes: Mapping[str, type[OpImpl]],
-    *,
-    registry: OpRegistry,
-) -> None:
-    """Validate plugin classes before they enter the common implementation loader."""
-    if not impl_classes:
-        return
-    registered_specs = registry.list()
-    impl_names = {spec.impl_name for spec in registered_specs}
-    for impl_name, impl_cls in impl_classes.items():
-        if not isinstance(impl_cls, type) or not issubclass(impl_cls, OpImpl):
-            raise TypeError(
-                f"plugin_impls[{impl_name!r}] must be an OpImpl subclass, got {impl_cls!r}."
-            )
-        spec = impl_cls.op_spec()
-        if impl_name != spec.impl_name:
-            raise ValueError(
-                f"Implementation key {impl_name!r} does not match OpSpec {spec.impl_name!r}."
-            )
-        if impl_name in impl_names:
-            raise ValueError(f"Duplicate op implementation {impl_name!r}.")
-        impl_names.add(impl_name)
-
-
 __all__ = [
     "OpBinding",
     "OpPluginConsumer",
     "OpPluginSpec",
-    "normalize_plugin_specs",
 ]
