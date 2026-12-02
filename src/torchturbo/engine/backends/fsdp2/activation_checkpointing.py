@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from torch import nn
@@ -48,8 +49,12 @@ def _restart_reentrant_forward(submodule: FSDPModule, _args: tuple[Any, ...]) ->
 
 
 @contextmanager
-def fsdp_recompute_context(module: nn.Module, use_reentrant: bool) -> Iterator[None]:
-    """Prepare descendant FSDP units only while recomputation is active.
+def fsdp_recompute_context(
+    module: nn.Module,
+    use_reentrant: bool,
+    shared_units: tuple[FSDPModule, ...] = (),
+) -> Iterator[None]:
+    """Prepare descendant and shared FSDP units while recomputation is active.
 
     Non-reentrant early-stop can skip FSDP's post-forward cleanup, so it must
     unshard without restarting the forward lifecycle. Reentrant recomputation
@@ -62,7 +67,8 @@ def fsdp_recompute_context(module: nn.Module, use_reentrant: bool) -> Iterator[N
     with ExitStack() as stack:
         # Prepare each nested unit when it runs, keeping normal backward
         # resharding and limiting live full parameters.
-        for child in module.modules():
+        # MTP layers also call a shared output head passed as a forward argument.
+        for child in dict.fromkeys(chain(module.modules(), shared_units)):
             if child is not module and isinstance(child, FSDPModule):
                 handle = child.register_forward_pre_hook(hook, prepend=use_reentrant)
                 stack.callback(handle.remove)

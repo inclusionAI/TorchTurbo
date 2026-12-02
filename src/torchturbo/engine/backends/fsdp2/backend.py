@@ -874,6 +874,7 @@ class FSDP2Backend(BaseBackend):
             module: nn.Module,
             use_reentrant: bool,
             moe_runtime_inputs: tuple[tuple[BaseMoELayer, MoERuntimeInputs], ...],
+            shared_units: tuple[FSDPModule, ...],
         ) -> Iterator[None]:
             # The recompute context is active only in backward. Expert containers
             # can be nested FSDP units under the checkpointed layer, and their
@@ -885,7 +886,7 @@ class FSDP2Backend(BaseBackend):
                 stack.enter_context(
                     self.prefetch_manager.suspend_expert_forward_prefetch(model)
                 )
-                stack.enter_context(fsdp_recompute_context(module, use_reentrant))
+                stack.enter_context(fsdp_recompute_context(module, use_reentrant, shared_units))
                 yield
 
         def make_checkpointed_forward(module: nn.Module):
@@ -915,6 +916,9 @@ class FSDP2Backend(BaseBackend):
                     checkpoint_kwargs["use_cache"] = False
 
                 base_fn = functools.partial(original_forward, **checkpoint_kwargs)
+                shared_units = tuple(
+                    arg for arg in (*args, *checkpoint_kwargs.values()) if isinstance(arg, FSDPModule)
+                )
                 moe_runtime_inputs = tuple((moe, moe._runtime_inputs) for moe in moe_modules)
 
                 def checkpoint_context_fn():
@@ -923,7 +927,7 @@ class FSDP2Backend(BaseBackend):
                         (moe, replace(inputs, accumulate_tokens_per_expert=False))
                         for moe, inputs in moe_runtime_inputs
                     )
-                    return nullcontext(), recompute_context(module, False, replay_inputs)
+                    return nullcontext(), recompute_context(module, False, replay_inputs, shared_units)
 
                 if not use_reentrant:
                     return checkpoint(
@@ -935,7 +939,7 @@ class FSDP2Backend(BaseBackend):
 
                 def run_fn(*a, **kw):
                     if torch.is_grad_enabled():
-                        with recompute_context(module, True, moe_runtime_inputs):
+                        with recompute_context(module, True, moe_runtime_inputs, shared_units):
                             return base_fn(*a, **kw)
                     return base_fn(*a, **kw)
 
