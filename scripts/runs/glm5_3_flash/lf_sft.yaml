@@ -5,3 +5,6 @@ engine_config:
   freeze_policy:
     vision_tower: true
     multi_modal_projector: true
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false

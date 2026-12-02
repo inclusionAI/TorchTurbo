@@ -1,5 +1,5 @@
 #!/bin/bash
-# GLM5_3_Flash SFT training with torchturbo
+# GLM5_3_Flash SFT training with torchturbo and llamafactory
 #
 # Usage:
 #   bash scripts/runs/glm5_3_flash/install_lf_deps.sh
@@ -21,7 +21,7 @@ DATASET=${DATASET:-science}
 # Use glm5_3_flash_vl for image/video datasets.
 TEMPLATE=${TEMPLATE:-glm5_3_flash}
 # Turbo engine flags live in the sibling YAML.
-TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/sft.yaml"}
+TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/lf_sft.yaml"}
 
 export HCCL_CONNECT_TIMEOUT=7200
 export HCCL_EXEC_TIMEOUT=7200
