@@ -475,7 +475,7 @@ def test_grouped_matmul_facade_dispatches_registered_impl(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {spec.impl_name: FakeGroupedMatmulImpl},
     )
     dispatcher = OpDispatcher(registry=registry, device_runtime=CpuRuntime())
@@ -502,7 +502,7 @@ def test_dispatcher_caches_selected_impl_after_first_resolution(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {spec.impl_name: CachedAddImpl},
     )
     dispatcher = OpDispatcher(registry=registry, device_runtime=CpuRuntime())
@@ -544,7 +544,7 @@ def test_dispatcher_uses_config_override_and_call_override(monkeypatch, caplog):
 
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {
             overridden.impl_name: OverriddenAddImpl,
             call_override.impl_name: CallOverrideAddImpl,
@@ -584,7 +584,7 @@ def test_dispatcher_rejects_invalid_override(monkeypatch):
 
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {spec.impl_name: NativeAddImpl},
     )
 
@@ -611,7 +611,7 @@ def test_dispatcher_rejects_impl_overridden_for_different_op(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {},
     )
 
@@ -638,7 +638,7 @@ def test_dispatcher_rejects_impl_unsupported_on_current_device(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {},
     )
 
@@ -665,7 +665,7 @@ def test_dispatcher_rejects_unavailable_override(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {spec.impl_name: UnavailableAddImpl},
     )
 
@@ -692,7 +692,7 @@ def test_dispatcher_rejects_override_for_unknown_op(monkeypatch):
     registry.register(spec)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {},
     )
 
@@ -799,7 +799,7 @@ def test_dispatcher_marks_fallback_selection(monkeypatch, caplog):
     registry.register(native)
     monkeypatch.setattr(
         OpDispatcher,
-        "_load_provider_impl_classes",
+        "_collect_provider_impl_sources",
         lambda self, device: {
             custom.impl_name: UnavailableAddImpl,
             native.impl_name: FallbackAddImpl,
