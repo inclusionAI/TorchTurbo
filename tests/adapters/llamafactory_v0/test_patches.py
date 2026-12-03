@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
@@ -14,6 +15,7 @@ from torchturbo.adapters.llamafactory_v0.patches import (
     PackedInputCollatorPatch,
     RunExpPatch,
 )
+from torchturbo.engine.config import MTPConfig, ParameterGroup
 from torchturbo.models.qwen3_5_moe.lf_template import Qwen35DummyMediaPatch
 
 
@@ -95,7 +97,8 @@ def test_run_exp_validates_padding_before_engine_setup(
         patch.revert()
 
 
-def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
+@pytest.mark.parametrize("detach_heads", [False, True])
+def test_accelerator_uses_engine_optimizer_and_clips_gradients(monkeypatch, detach_heads):
     calls = []
 
     class Accelerator:
@@ -120,9 +123,15 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
     monkeypatch.setitem(sys.modules, "accelerate", accelerate)
 
     raw_optimizer = object()
+    main_norm = torch.tensor(3.0)
+    clip = Mock(side_effect=[main_norm, torch.tensor(7.0)])
+    model = torch.nn.Linear(2, 1)
+    model.get_parameter_groups = Mock(return_value={ParameterGroup.MTP: (("bias", model.bias),)})
     engine = SimpleNamespace(
         optimizer=raw_optimizer,
-        backend=SimpleNamespace(clip_grad_norm_=lambda *_args: None),
+        model=model,
+        config=SimpleNamespace(mtp=MTPConfig(enabled=True, detach_heads=detach_heads)),
+        backend=SimpleNamespace(clip_grad_norm_=clip),
     )
     patch = AcceleratorPatch()
     patch.patch(engine)
@@ -130,6 +139,17 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
         accelerator = Accelerator()
         assert accelerator.prepare_optimizer(raw_optimizer) is raw_optimizer
         assert calls == [(raw_optimizer, False)]
+        parameters = model.parameters()
+        assert accelerator.clip_grad_norm_(parameters, 1.0, norm_type=1) is main_norm
+        if detach_heads:
+            assert clip.call_args_list == [
+                call([model.weight], 1.0, 1),
+                call([model.bias], 1.0, 1),
+            ]
+            model.get_parameter_groups.assert_called_once_with()
+        else:
+            clip.assert_called_once_with(parameters, 1.0, 1)
+            model.get_parameter_groups.assert_not_called()
     finally:
         patch.revert()
 

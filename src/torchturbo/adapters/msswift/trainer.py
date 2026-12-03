@@ -17,6 +17,7 @@ from ...engine import CPUOffloadMode
 from ...engine.distributed import assert_finite
 from ...engine.checkpoint import CheckpointFormat
 from ...engine.checkpoint.layout import validate_output_dir
+from ...engine.utils import clip_grad_norm_for_engine
 from ...logging import get_logger
 from . import engine_registry
 
@@ -35,7 +36,7 @@ def install_clip_override(trainer, engine) -> None:
         return
 
     def _clip(parameters, max_norm, *args, **kwargs):
-        norm = backend.clip_grad_norm_(parameters, max_norm, *args, **kwargs)
+        norm = clip_grad_norm_for_engine(engine, parameters, max_norm, *args, **kwargs)
         try:
             return float(norm)
         except (TypeError, ValueError):

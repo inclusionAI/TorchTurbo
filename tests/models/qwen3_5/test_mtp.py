@@ -12,7 +12,8 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention as flash_integration
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.config import LossChunkConfig
+from torchturbo.engine.config import LossChunkConfig, MTPConfig, ParameterGroup
+from torchturbo.models.modules import LMHead
 from torchturbo.models.modules.attention.interface import attention_forward
 from torchturbo.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from torchturbo.models.qwen3_5.model import TurboQwen3_5ForConditionalGeneration
@@ -80,12 +81,12 @@ def _batch():
             "position_ids": torch.arange(5).view(1, 5)}
 
 
-def _backend(chunked, scale):
+def _backend(chunked, scale, detach_heads):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.rank = 0
     backend.config = SimpleNamespace(
         loss_chunk=LossChunkConfig(enabled=chunked),
-        mtp=SimpleNamespace(enabled=True, loss_scaling_factor=scale, log_loss=False),
+        mtp=MTPConfig(enabled=True, loss_scaling_factor=scale, detach_heads=detach_heads),
     )
     backend.get_sp_info = lambda: {"sp_size": 1, "sp_group": None, "sp_rank": 0}
     return backend
@@ -105,11 +106,16 @@ def test_constructor_and_checkpoint_roundtrip(layers):
                        "num_heads": 2, "out_hidden_size": 8},
     )
     config._attn_implementation = "eager"
-    model = Qwen3_5ForConditionalGeneration(config)
+    model = TurboQwen3_5ForConditionalGeneration(config)
+    groups = model.get_parameter_groups()
     if not layers:
         assert model.mtp is None
+        assert ParameterGroup.MTP not in groups
         assert not any(key.startswith("mtp.") for key in model.state_dict())
         return
+    draft = dict(groups[ParameterGroup.MTP])
+    assert draft == dict(model.mtp.named_parameters(prefix="mtp"))
+    assert set(draft.values()).isdisjoint(dict(groups[ParameterGroup.LANGUAGE_MODEL]).values())
     assert len(model.mtp.layers) == layers
     for index, layer in enumerate(model.mtp.layers):
         assert isinstance(layer.mlp, Qwen3_5MLP)
@@ -147,10 +153,25 @@ def test_recurrence_shifts_ids_and_preserves_embedding_first_order():
     assert [logits.shape for logits in outputs.mtp_logits] == [(1, 5, 17)] * 2
 
 
-@pytest.mark.parametrize("scale", [0.0, 0.2])
-def test_chunked_and_regular_loss_and_gradients_match(cpu_ops, scale):
+def test_direct_draft_logits_only_update_mtp_predictor():
+    model = _model()
+    LMHead.prepare(model)
+    batch = _batch()
+    batch.pop("labels")
+    outputs = model(**batch, mtp_detach_heads=True)
+    sum(logits.square().mean() for logits in outputs.mtp_logits).backward()
+    for name, param in model.named_parameters():
+        if name.startswith("mtp."):
+            assert param.grad is not None, name
+        else:
+            assert param.grad is None, name
+
+
+@pytest.mark.parametrize("scale,detach_heads", [(0.0, False), (0.2, False), (0.2, True)])
+def test_chunked_and_regular_loss_and_gradients_match(cpu_ops, scale, detach_heads):
     torch.manual_seed(7)
     regular = _model()
+    LMHead.prepare(regular)
     chunked = copy.deepcopy(regular)
     reference_batch = _batch()
     labels = reference_batch.pop("labels")
@@ -160,8 +181,12 @@ def test_chunked_and_regular_loss_and_gradients_match(cpu_ops, scale):
         shifted = F.pad(labels, (0, shift), value=-100)[..., shift:]
         reference_losses.append(F.cross_entropy(logits.flatten(0, 1), shifted.flatten()))
     expected = reference_losses[0] + scale * sum(reference_losses[1:])
-    loss, outputs = _backend(False, scale).compute_loss(regular, _batch(), return_outputs=True)
-    chunk_loss, chunk_outputs = _backend(True, scale).compute_loss(chunked, _batch(), return_outputs=True)
+    loss, outputs = _backend(False, scale, detach_heads).compute_loss(
+        regular, _batch(), return_outputs=True
+    )
+    chunk_loss, chunk_outputs = _backend(True, scale, detach_heads).compute_loss(
+        chunked, _batch(), return_outputs=True
+    )
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(chunk_loss, expected)
     assert chunk_outputs.logits is None
@@ -172,13 +197,18 @@ def test_chunked_and_regular_loss_and_gradients_match(cpu_ops, scale):
     chunk_loss.backward()
     for (name, param), (other_name, other) in zip(regular.named_parameters(), chunked.named_parameters()):
         assert name == other_name
-        if param.grad is None:
-            assert other.grad is None
-        elif other.grad is None:
+        if not detach_heads and param.grad is not None and other.grad is None:
             assert torch.count_nonzero(param.grad) == 0
         else:
             torch.testing.assert_close(param.grad, other.grad, rtol=2e-4, atol=2e-6)
-    if scale:
+    if detach_heads:
+        main = [p for name, p in regular.named_parameters() if not name.startswith("mtp.")]
+        draft = list(regular.mtp.parameters())
+        main_grads = torch.autograd.grad(reference_losses[0], main, allow_unused=True, retain_graph=True)
+        draft_grads = torch.autograd.grad(expected, draft)
+        for parameter, grad in zip(main + draft, main_grads + draft_grads, strict=True):
+            torch.testing.assert_close(parameter.grad, grad)
+    elif scale:
         for name in ("model.hidden", "model.language_model.embed_tokens.weight", "lm_head.weight",
                      "mtp.fc.weight", "mtp.layers.0.mlp.gate_proj.weight", "mtp.layers.1.self_attn.q_proj.weight"):
             grad = dict(regular.named_parameters())[name].grad

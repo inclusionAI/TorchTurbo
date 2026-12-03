@@ -5,6 +5,7 @@ from transformers.cache_utils import Cache
 from transformers.utils import TransformersKwargs, can_return_tuple
 from typing import Unpack
 
+from ..modules import project_draft_logits
 from ..qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeCausalLMOutputWithPast,
     Qwen3_5MoeForCausalLM,
@@ -45,6 +46,7 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
         output_router_logits: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        mtp_detach_heads: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Qwen3_5MoeCausalLMOutputWithPast:
         output_router_logits = (
@@ -91,9 +93,13 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
                 attention_mask=attention_mask,
                 position_ids=position_ids[0],
                 pad_token_id=int(getattr(self.config, "pad_token_id", 0) or 0),
+                mtp_detach_heads=mtp_detach_heads,
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(h) for h in mtp_hidden_states]
+            mtp_logits = [
+                project_draft_logits(self.lm_head, h, detach=mtp_detach_heads)
+                for h in mtp_hidden_states
+            ]
 
         loss = None
         if labels is not None:
