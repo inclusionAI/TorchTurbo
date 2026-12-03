@@ -1,9 +1,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.distributed_c10d import ProcessGroup
+
+
+class CommPattern(StrEnum):
+    """Communication pattern of a process group"""
+
+    DEFAULT = "default"
+    ALL_TO_ALL = "all_to_all"
 
 
 class BaseProfiler(ABC):
@@ -52,6 +65,73 @@ class DeviceRuntime(ABC):
     def supports_async_streams(self) -> bool:
         """Whether this runtime provides asynchronous stream/event primitives."""
         return False
+
+    def init_device_mesh(
+        self,
+        mesh_shape: tuple[int, ...],
+        *,
+        mesh_dim_names: tuple[str, ...] | None = None,
+        dim_patterns: Mapping[str, CommPattern] | None = None,
+    ) -> DeviceMesh:
+        """Build a DeviceMesh on this runtime's device.
+
+        Prefer this over calling
+        :func:`torch.distributed.device_mesh.init_device_mesh` directly so
+        the runtime can attach per-dimension process-group configuration.
+
+        Args:
+            mesh_shape: Size of each mesh dimension.
+            mesh_dim_names: Name of each mesh dimension.
+            dim_patterns: Optional mapping from dimension name to pattern.
+        """
+        if dim_patterns:
+            if not mesh_dim_names:
+                raise ValueError("dim_patterns requires mesh_dim_names.")
+            unknown = sorted(set(dim_patterns) - set(mesh_dim_names))
+            if unknown:
+                raise ValueError(
+                    f"dim_patterns keys {unknown} are not mesh dimensions "
+                    f"{list(mesh_dim_names)}."
+                )
+
+        from torch.distributed.device_mesh import init_device_mesh
+
+        backend_override = self._dim_backend_overrides(
+            mesh_shape, mesh_dim_names, dim_patterns
+        )
+        return init_device_mesh(
+            self.device.type,
+            mesh_shape,
+            mesh_dim_names=mesh_dim_names,
+            backend_override=backend_override,
+        )
+
+    def _dim_backend_overrides(
+        self,
+        mesh_shape: tuple[int, ...],
+        mesh_dim_names: tuple[str, ...] | None,
+        dim_patterns: Mapping[str, CommPattern] | None,
+    ) -> dict[str, object] | None:
+        """Return per-dimension backend overrides for :meth:`init_device_mesh`.
+
+        The base implementation applies no specialization.
+        """
+        return None
+
+    def new_process_group(
+        self,
+        ranks: Sequence[int],
+        *,
+        pattern: CommPattern = CommPattern.DEFAULT,
+    ) -> ProcessGroup:
+        """Create a process group outside of any DeviceMesh.
+
+        Collective like :func:`torch.distributed.new_group`; ``pattern``
+        gets the same specialization policy as mesh dimensions.
+        """
+        import torch.distributed as dist
+
+        return dist.new_group(list(ranks))
 
     @abstractmethod
     def available(self) -> bool:
