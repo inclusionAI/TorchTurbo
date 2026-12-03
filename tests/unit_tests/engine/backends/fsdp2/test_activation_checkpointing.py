@@ -14,10 +14,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 
-from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend, FSDPModule, _FSDPUnit
+from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend, FSDPModule, _FSDPUnit, _ResolvedFSDPPlan
 from torchturbo.engine.backends.fsdp2.prefetch import FSDPPrefetchManager
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.peft.lora import GroupedMLPLoRA
+from torchturbo.models.base import TurboModel
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
@@ -182,6 +183,51 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         assert candidate._runtime_inputs is runtime_inputs
     assert expert_dtypes
     assert set(expert_dtypes) == {(torch.bfloat16, torch.float32)}
+
+
+class _FP32SideInput(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(1))
+        self.observed_dtype = None
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        self.observed_dtype = value.dtype
+        return ((value.float() - 1) * self.scale.float()).square().sum()
+
+
+class _SideInputModel(TurboModel, nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(1))
+        self.layers = nn.ModuleList([_FP32SideInput()])
+
+    def get_lm_head(self) -> None:
+        return None
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        side = (value * self.weight).float() * 1.0001
+        return self.layers[0](side)
+
+
+@pytest.mark.parametrize("standalone", [True, False], ids=["explicit-unit", "module-list-unit"])
+@pytest.mark.parametrize("cast", [None, False, True], ids=["default", "preserve-FP32", "force-cast"])
+def test_fsdp_unit_forward_input_precision(cpu_mesh, standalone, cast):
+    config = EngineConfig.from_dict({"mixed_precision": "bf16"})
+    backend = FSDP2Backend(config, CpuRuntime())
+    backend._world_mesh = cpu_mesh
+    model = _SideInputModel()
+    spec = FSDPPlanSpec(standalone_world_shard=standalone, cast_forward_inputs=cast)
+    plan = _ResolvedFSDPPlan(modules={"layers.0": spec}, parameters={})
+    backend._shard_model(model, plan)
+
+    loss = model(torch.ones(1))
+    loss.backward()
+    expected_dtype = torch.float32 if cast is False else torch.bfloat16
+    assert model.layers[0].observed_dtype == expected_dtype
+    grad = model.weight.grad.full_tensor()
+    assert torch.isfinite(grad).all()
+    assert bool(torch.count_nonzero(grad)) == (cast is False)
 
 
 def test_fsdp_mixed_precision_keeps_regular_input_casting(cpu_mesh):
