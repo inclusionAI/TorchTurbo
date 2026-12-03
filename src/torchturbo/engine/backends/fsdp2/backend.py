@@ -204,9 +204,7 @@ class FSDP2Backend(BaseBackend):
         else:
             for start in range(0, world_size, sp_size):
                 ranks = list(range(start, start + sp_size))
-                group = self.device_runtime.new_process_group(
-                    ranks, pattern=CommPattern.ALL_TO_ALL
-                )
+                group = self.device_runtime.new_process_group(ranks)
                 if rank in ranks:
                     sp_group = group
             reuse_note = "created a dedicated communicator"
