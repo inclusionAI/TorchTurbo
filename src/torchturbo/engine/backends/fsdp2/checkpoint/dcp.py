@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed._shard.metadata import ShardMetadata
 from torch.distributed._shard.sharded_tensor import (
     Shard,
@@ -85,10 +86,26 @@ class DcpCheckpoint:
             if isinstance(param, DTensor) and param.device_mesh == self.edp_mesh
         )
 
-    def _stamp_fqn(self, fqn: str, ep_fqns: frozenset[str]) -> str:
-        if fqn not in ep_fqns:
-            return fqn
-        return f"{fqn}{self._EP_SUFFIX}{self.ep_rank}"
+    def _checkpoint_fqns(self, model: nn.Module) -> dict[str, str]:
+        """Map live parameter names to their on-disk names, including EP rank."""
+        from torchturbo.models.modules.moe.experts import GroupedMLP, NativeGroupedLinear
+
+        ep_fqns = self._ep_partitioned_fqns(model)
+        rank_suffix = f"{self._EP_SUFFIX}{self.ep_rank}"
+        names = {fqn: fqn + rank_suffix for fqn in ep_fqns}
+        for prefix, module in model.named_modules():
+            if isinstance(module, GroupedMLP) and isinstance(module.fc1_linear, NativeGroupedLinear):
+                prefix = f"{prefix}." if prefix else ""
+                state_prefix = prefix.replace(_CHECKPOINT_PREFIX, "")
+                # DCP model and optimizer shards share the original packed-weight names.
+                for fc in (1, 2):
+                    fqn = f"{prefix}fc{fc}_linear.weight"
+                    state_fqn = f"{state_prefix}fc{fc}_linear.weight"
+                    disk_fqn = f"{state_prefix}weight{fc}"
+                    if fqn in ep_fqns or state_fqn in ep_fqns:
+                        disk_fqn += rank_suffix
+                    names[fqn] = names[state_fqn] = disk_fqn
+        return names
 
     def _strip_fqn(self, fqn: str) -> str:
         idx = fqn.find(self._EP_SUFFIX)
@@ -124,29 +141,15 @@ class DcpCheckpoint:
                 f"{sorted(expected_ranks)}."
             )
 
-    def _stamp_optim_state(self, optim_state: dict, ep_fqns: frozenset[str]) -> dict:
-        new_state = {
-            self._stamp_fqn(fqn, ep_fqns): v
-            for fqn, v in optim_state.get("state", {}).items()
-        }
-        new_pg = []
-        for g in optim_state.get("param_groups", []):
-            g = dict(g)
-            g["params"] = [self._stamp_fqn(p, ep_fqns) for p in g.get("params", [])]
-            new_pg.append(g)
-        return {"state": new_state, "param_groups": new_pg}
-
-    def _strip_optim_state(self, optim_state: dict) -> dict:
-        new_state = {
-            self._strip_fqn(fqn): v
-            for fqn, v in optim_state.get("state", {}).items()
-        }
-        new_pg = []
-        for g in optim_state.get("param_groups", []):
-            g = dict(g)
-            g["params"] = [self._strip_fqn(p) for p in g.get("params", [])]
-            new_pg.append(g)
-        return {"state": new_state, "param_groups": new_pg}
+    @staticmethod
+    def _map_optim_state(optim_state: dict, names: dict[str, str]) -> dict:
+        state = {names.get(fqn, fqn): value for fqn, value in optim_state.get("state", {}).items()}
+        groups = []
+        for group in optim_state.get("param_groups", []):
+            group = dict(group)
+            group["params"] = [names.get(fqn, fqn) for fqn in group.get("params", [])]
+            groups.append(group)
+        return {"state": state, "param_groups": groups}
 
     # ------------------------------------------------------------------ #
     # Model state.
@@ -236,13 +239,13 @@ class DcpCheckpoint:
 
     def save_model(self, model: nn.Module, dcp_dir: str) -> None:
         """Save all parameters, persistent buffers, and extra state to ``dcp_dir``."""
-        ep_fqns = self._ep_partitioned_fqns(model)
+        names = self._checkpoint_fqns(model)
         state_dict = {
-            self._stamp_fqn(fqn, ep_fqns): value
+            names.get(fqn, fqn): value
             for fqn, value in model.state_dict().items()
         }
         cpu_parameters = {
-            f"{_MODEL_KEY}.{self._stamp_fqn(fqn, ep_fqns)}": parameter
+            f"{_MODEL_KEY}.{names.get(fqn, fqn)}": parameter
             for fqn, parameter in model.named_parameters(remove_duplicate=False)
             if isinstance(parameter, CPUResidentParameter)
         }
@@ -270,10 +273,9 @@ class DcpCheckpoint:
 
     def load_model(self, model: nn.Module, dcp_dir: str) -> None:
         """Restore required model state, silently ignoring saved-only entries."""
-        ep_fqns = self._ep_partitioned_fqns(model)
-        state_keys = {
-            self._stamp_fqn(fqn, ep_fqns) for fqn in model.state_dict()
-        }
+        names = self._checkpoint_fqns(model)
+        current_names = {names.get(fqn, fqn): fqn for fqn in model.state_dict()}
+        ep_fqns = frozenset(self._strip_fqn(key) for key in current_names if self._EP_SUFFIX in key)
 
         def preflight() -> Metadata:
             metadata = FileSystemReader(dcp_dir).read_metadata()
@@ -285,7 +287,7 @@ class DcpCheckpoint:
                 for path in metadata.planner_data.values()
                 if path[0] == _MODEL_KEY
             }
-            expected = {self._strip_fqn(key) for key in state_keys}
+            expected = {self._strip_fqn(key) for key in current_names}
             missing = sorted(expected - saved)
             if missing:
                 raise RuntimeError(
@@ -303,7 +305,7 @@ class DcpCheckpoint:
         start = time.perf_counter()
 
         cpu_parameters = {
-            f"{_MODEL_KEY}.{self._stamp_fqn(fqn, ep_fqns)}": parameter
+            f"{_MODEL_KEY}.{names.get(fqn, fqn)}": parameter
             for fqn, parameter in model.named_parameters(remove_duplicate=False)
             if isinstance(parameter, CPUResidentParameter)
         }
@@ -312,10 +314,11 @@ class DcpCheckpoint:
         # Keep the original dictionary's module metadata for native load hooks.
         model_state = model.state_dict()
         for fqn, parameter in cpu_parameters.items():
-            key = self._strip_fqn(fqn.removeprefix(f"{_MODEL_KEY}."))
+            saved = fqn.removeprefix(f"{_MODEL_KEY}.")
+            key = current_names.get(saved, saved)
             model_state[key] = parameter.detach()
         stamped = {
-            self._stamp_fqn(fqn, ep_fqns): value
+            names.get(fqn, fqn): value
             for fqn, value in model_state.items()
         }
         for fqn, parameter in cpu_parameters.items():
@@ -335,7 +338,7 @@ class DcpCheckpoint:
             planner=dcp.DefaultLoadPlanner(flatten_sharded_tensors=False),
         )
         model_state.update(
-            (self._strip_fqn(fqn), value) for fqn, value in state[_MODEL_KEY].items()
+            (current_names.get(fqn, fqn), value) for fqn, value in state[_MODEL_KEY].items()
             if f"{_MODEL_KEY}.{fqn}" not in cpu_parameters
         )
         collective_check(
@@ -346,7 +349,7 @@ class DcpCheckpoint:
         )
         logger.info_rank0(
             "[load] model DCP loaded from %s in %.2fs (%d entries)",
-            dcp_dir, time.perf_counter() - start, len(state_keys),
+            dcp_dir, time.perf_counter() - start, len(current_names),
         )
 
     # ------------------------------------------------------------------ #
@@ -377,9 +380,8 @@ class DcpCheckpoint:
         options = StateDictOptions(full_state_dict=False)
         optimizers = self._unwrap_optimizer(optimizer)
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
-        stamped = self._stamp_optim_state(
-            optim_state, self._ep_partitioned_fqns(model)
-        )
+        names = self._checkpoint_fqns(model)
+        stamped = self._map_optim_state(optim_state, names)
         start = time.perf_counter()
         dcp.save({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         logger.info_rank0(
@@ -399,9 +401,8 @@ class DcpCheckpoint:
         optimizers = self._unwrap_optimizer(optimizer)
 
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
-        stamped = self._stamp_optim_state(
-            optim_state, self._ep_partitioned_fqns(model)
-        )
+        names = self._checkpoint_fqns(model)
+        stamped = self._map_optim_state(optim_state, names)
         # Native state initialization creates entries for unused parameters.
         # Keep only saved parameters, but let DCP validate every retained leaf.
         saved_fqns = {
@@ -431,10 +432,13 @@ class DcpCheckpoint:
         dcp.load({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         # Unused parameters legitimately have no state. The native setter
         # replaces the optimizer state, removing any initialized placeholders.
+        current_names = {
+            names.get(fqn, fqn): fqn for group in optim_state["param_groups"] for fqn in group["params"]
+        }
         set_optimizer_state_dict(
             model,
             optimizers,
-            self._strip_optim_state(stamped),
+            self._map_optim_state(stamped, current_names),
             options=StateDictOptions(full_state_dict=False, strict=False),
         )
         logger.info_rank0(

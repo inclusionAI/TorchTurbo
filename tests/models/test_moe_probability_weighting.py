@@ -65,8 +65,8 @@ def test_completed_dispatch_stages_release_their_activation_buffers(monkeypatch)
     references = {}
 
     def observe_stage(name, stage):
-        def observed(*args):
-            result = stage(*args)
+        def observed(*args, **kwargs):
+            result = stage(*args, **kwargs)
             tensors = result if isinstance(result, tuple) else (result,)
             references[name] = [weakref.ref(tensor) for tensor in tensors]
             return result
@@ -111,8 +111,8 @@ def test_softmax_layer_preserves_router_probabilities_and_gradients(topk, pre_so
     )
     with torch.no_grad():
         layer.router.weight.copy_(torch.tensor([[2.0], [1.0], [0.0]]))
-        layer.experts.weight1.fill_(1.0)
-        layer.experts.weight2.copy_(torch.tensor([[1.0], [2.0], [3.0]]))
+        layer.experts.fc1_linear.weight.fill_(1.0)
+        layer.experts.fc2_linear.weight.copy_(torch.tensor([[1.0], [2.0], [3.0]]))
     reference_logits = layer.router.weight.detach().flatten().requires_grad_()
     if pre_softmax:
         reference_probs = reference_logits.softmax(-1)[:topk]
@@ -135,8 +135,8 @@ def _dense_reference(layer, hidden_states):
     config = layer.config
     experts = layer.experts
     base = experts.base_layer if isinstance(experts, GroupedMLPLoRA) else experts
-    weight1 = base.weight1.view(2, 4, 6)
-    weight2 = base.weight2.view(2, 3, 4)
+    weight1 = base.fc1_linear.weight.view(2, 4, 6)
+    weight2 = base.fc2_linear.weight.view(2, 3, 4)
     if isinstance(experts, GroupedMLPLoRA):
         weight1 = weight1 + (
             experts.lora_A["default"].weight @ experts.lora_B["default"].weight

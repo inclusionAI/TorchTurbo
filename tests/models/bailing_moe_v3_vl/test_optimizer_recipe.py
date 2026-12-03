@@ -151,13 +151,13 @@ def test_muon_preserves_fused_expert_module_layouts():
     plan = _plan(model)
 
     prefix = "model.layers.1.mlp.experts"
-    up = plan.parameter_specs[f"{prefix}.weight1"]
-    down = plan.parameter_specs[f"{prefix}.weight2"]
+    up = plan.parameter_specs[f"{prefix}.fc1_linear.weight"]
+    down = plan.parameter_specs[f"{prefix}.fc2_linear.weight"]
     assert up.compute_placement == down.compute_placement == Shard(0)
     assert up.compute_view == ExpertUpComputeView(4, fused_gate_up=True)
     assert down.compute_view == ExpertDownComputeView(4)
     resolved = up.compute_view.resolve(
-        model.get_parameter(f"{prefix}.weight1").shape
+        model.get_parameter(f"{prefix}.fc1_linear.weight").shape
     )
     assert resolved.matrix_shape == (16, 8)
     assert resolved.column_groups == 2

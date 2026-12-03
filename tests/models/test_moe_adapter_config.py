@@ -1,4 +1,4 @@
-"""Model replacements honor engine MoE losses across sequence-parallel ranks."""
+"""Model replacements honor engine MoE settings across sequence-parallel ranks."""
 
 import os
 import sys
@@ -13,9 +13,11 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen3MoeConfig
 
+from tests.models.moonep_cpu_test_ops import use_cpu_stream_stubs
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.bailing_hybrid.parallel_plan import _replace_moe_only as replace_bailing
+from torchturbo.models.bailing_moe_v3_vl.parallel_plan import _replace_vl_moe
 from torchturbo.models.deepseek_v4.parallel_plan import _replace_moe_only as replace_deepseek
 from torchturbo.models.glm_moe_dsa.parallel_plan import _replace_moe_only as replace_glm
 from torchturbo.models.kimi_k25.parallel_plan import _replace_kimi_moe_only
@@ -26,6 +28,7 @@ from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.qwen3_5_moe.parallel_plan import _replace_qwen3_5_moe_only
+from torchturbo.models.qwen3_5_moe_text.parallel_plan import get_parallel_plan as get_text_moe_plan
 from torchturbo.models.qwen3_moe.parallel_plan import QWen3MoeLayerWrapper
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
@@ -58,8 +61,41 @@ def _adapter_cases():
         ("deepseek_v4", deepseek, replace_deepseek, "sqrtsoftplus"),
         ("llada2", llada, _replace_llada2_moe_only, "sigmoid"),
         ("qwen3_5", common, _replace_qwen3_5_moe_only, "softmax"),
+        ("qwen3_5_text", common, get_text_moe_plan().plan["model.layers.*.mlp"].replace_module, "softmax"),
         ("bailing", common, replace_bailing, "sigmoid"),
+        ("bailing_vl", SimpleNamespace(text_config=common), _replace_vl_moe, "sigmoid"),
     ]
+
+
+def _original_block(name, config):
+    if name == "llada2":
+        return LLaDA2MoeSparseMoeBlock(config)
+    block = nn.Module()
+    block.experts = nn.Identity()
+    block.gate = nn.Identity()
+    block.layer_idx = 0
+    return block
+
+
+@pytest.mark.parametrize("virtual", [False, True], ids=["flex", "moonep"])
+def test_model_adapters_forward_flex_settings(monkeypatch, virtual):
+    # These adapters only need the EP rank and size to construct their expert layers.
+    runtime = CpuRuntime()
+    monkeypatch.setattr(runtime_module, "_SELECTED_RUNTIME", runtime)
+    use_cpu_stream_stubs(monkeypatch, runtime)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    engine_config = EngineConfig.from_dict({
+        "moe": {"token_dispatcher": "flex", "virtual_expert_load_balance": virtual},
+    })
+    submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
+    for name, config, replace, _ in _adapter_cases():
+        layer = replace(
+            _original_block(name, config), hf_config=config, sp_info={"sp_group": None},
+            ep_info={"ep_size": 2, "ep_group": None}, moe_submodules=submodules, engine_config=engine_config,
+        )
+        assert layer.config.moe_token_dispatcher_type == "flex", name
+        assert layer.config.moe_virtual_expert_load_balance is virtual, name
 
 
 def _reference_loss(weight, inputs, score_function, aux_coeff, z_coeff):
@@ -105,16 +141,9 @@ def _check_adapter_losses(rank: int, init_file: str) -> None:
             for aux_coeff, z_coeff in ((0., 0.), (0.2, 0.), (0., 0.3), (0.2, 0.3)):
                 engine_config.moe.aux_loss_coeff = aux_coeff
                 engine_config.moe.z_loss_coeff = z_coeff
-                if name == "llada2":
-                    original = LLaDA2MoeSparseMoeBlock(config)
-                else:
-                    original = nn.Module()
-                    original.experts = nn.Identity()
-                    original.gate = nn.Identity()
-                    original.layer_idx = 0
                 model = nn.Module()
                 model.config = config
-                model.mlp = original
+                model.mlp = _original_block(name, config)
                 plan = FSDPParallelPlan(
                     plan={"mlp": FSDPPlanSpec(
                         replace_module=replace,

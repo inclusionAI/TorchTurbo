@@ -97,6 +97,8 @@ def test_engine_config_round_trip_preserves_all_settings(through_json):
         ),
     }
     original.moe.aux_loss_coeff = 0.01
+    original.moe.token_dispatcher = "flex"
+    original.moe.virtual_expert_load_balance = True
     original.diffusion = DiffusionConfig(
         cap_lambda=2.0, bd_mask_low=0.2, bd_mask_high=0.9, bd_block_size=16,
     )
@@ -217,6 +219,19 @@ def test_engine_config_from_dict_parses_moe_config():
     cfg = EngineConfig.from_dict({"moe": {"aux_loss_coeff": 0.01}})
 
     assert cfg.moe.aux_loss_coeff == 0.01
+    assert cfg.moe.token_dispatcher == "alltoall"
+    assert cfg.moe.virtual_expert_load_balance is False
+
+
+@pytest.mark.parametrize(("moe", "error"), [
+    ({"token_dispatcher": "invalid"}, "moe.token_dispatcher"),
+    ({"token_dispatcher": "alltoall", "virtual_expert_load_balance": True}, "moe.virtual_expert_load_balance"),
+])
+def test_engine_config_rejects_invalid_moe_dispatcher(moe, error):
+    from torchturbo.engine.config import EngineConfig
+
+    with pytest.raises(ValueError, match=error):
+        EngineConfig.from_dict({"moe": moe})
 
 
 def test_engine_config_from_dict_parses_muon_runtime_policy():

@@ -1,4 +1,4 @@
-"""TE expert outputs and gradients when some or all local experts receive no tokens."""
+"""Grouped expert projections, outputs, and gradients."""
 
 import importlib
 
@@ -51,6 +51,44 @@ def te_device(request, monkeypatch):
     monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
     get_or_create_ops(device_runtime=runtime, default_policy=OpPolicy.NATIVE)
     return runtime.device
+
+
+def test_moonep_rejects_transformer_engine_experts():
+    config = MoEConfig(
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4, expert_model_parallel_size=2,
+        moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+    )
+    with pytest.raises(ValueError, match="Virtual-expert.*TE"):
+        expert_module.GroupedMLP(2, use_te=True, config=config)
+
+
+@pytest.mark.parametrize("use_te", [False, True], ids=["native", "te"])
+def test_grouped_mlp_loads_fc_weights_and_applies_each_experts_projection(monkeypatch, use_te):
+    monkeypatch.setattr(expert_module, "GroupedLinear", _CpuGroupedLinear)
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
+    config = MoEConfig(hidden_size=2, moe_ffn_hidden_size=3, gated_linear_unit=False, activation_func=F.relu)
+    experts = expert_module.GroupedMLP(2, use_te, config)
+    generator = torch.Generator().manual_seed(38)
+    fc1 = torch.randn(2, 2, 3, generator=generator)
+    fc2 = torch.randn(2, 3, 2, generator=generator)
+    weights = {}
+    for name, bank in (("fc1_linear", fc1), ("fc2_linear", fc2)):
+        if use_te:
+            weights.update({f"{name}.weight{i}": matrix.T for i, matrix in enumerate(bank)})
+        else:
+            weights[f"{name}.weight"] = bank.flatten(0, 1)
+    experts.load_state_dict(weights)
+
+    x = torch.tensor([[2., -1.], [-1., 4.], [3., 2.]])
+    gates = torch.tensor([0.5, 1., 0.25])
+    counts = [1, 2]
+    output, _ = experts(x, torch.tensor(counts), gates)
+    expected = torch.cat([
+        F.relu(rows @ first) @ second
+        for rows, first, second in zip(x.split(counts), fc1, fc2, strict=True)
+    ])
+    torch.testing.assert_close(output, expected * gates[:, None])
 
 
 @pytest.mark.parametrize("counts", [(0, 0, 0), (2, 0, 1)], ids=["all-empty", "one-empty"])

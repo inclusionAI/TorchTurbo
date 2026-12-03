@@ -115,17 +115,20 @@ def test_parse_torchturbo_args_moe_aux_loss():
     assert config.moe.aux_loss_coeff == 0.01
 
 
-def test_moe_dispatcher_config():
+@pytest.mark.parametrize(("flags", "expected"), [
+    pytest.param([], (None, None), id="unset"),
+    pytest.param(["--tt_moe_token_dispatcher", "alltoall"], ("alltoall", None), id="alltoall"),
+    pytest.param(
+        ["--tt_moe_token_dispatcher", "flex", "--tt_moe_virtual_expert_load_balance", "true"],
+        ("flex", True), id="moonep",
+    ),
+])
+def test_parse_moe_dispatcher_flags(flags, expected):
     from torchturbo.engine.args import parse_torchturbo_args
-    from torchturbo.engine.config import EngineConfig, build_from_args
 
-    args, remaining = parse_torchturbo_args(["--tt_moe_token_dispatcher", "alltoall"])
+    args, remaining = parse_torchturbo_args(flags)
     assert remaining == []
-    config = build_from_args(args)
-    assert config.moe.token_dispatcher == "alltoall"
-    assert EngineConfig.from_dict(config.to_dict()).moe.token_dispatcher == "alltoall"
-    with pytest.raises(ValueError, match="moe.token_dispatcher"):
-        EngineConfig.from_dict({"moe": {"token_dispatcher": "invalid"}})
+    assert (args.moe_token_dispatcher, args.moe_virtual_expert_load_balance) == expected
 
 
 def test_parse_torchturbo_args_moe_z_loss():

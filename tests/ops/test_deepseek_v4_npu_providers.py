@@ -6,11 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 from torchturbo.ops import OpDispatcher
 from torchturbo.ops.registry import registry
-from torchturbo.runtime import TurboDevice
-
-
-class _NpuRuntime:
-    turbo_device = TurboDevice.NPU
+from torchturbo.runtime.npu import NpuRuntime
 
 
 def _install_fake_cann(monkeypatch):
@@ -43,26 +39,10 @@ def _install_fake_cann(monkeypatch):
 
 def test_deepseek_v4_cann_ops_are_dispatcher_providers(monkeypatch):
     calls = _install_fake_cann(monkeypatch)
-    dispatcher = OpDispatcher(device_runtime=_NpuRuntime(), registry=registry)
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
 
-    assert (
-        dispatcher._candidate_impl_cache[
-            ("sparse_flash_mla", "npu", None)
-        ].spec.impl_name
-        == "npu_sparse_flash_mla"
-    )
-    assert (
-        dispatcher._candidate_impl_cache[
-            ("lightning_indexer", "npu", None)
-        ].spec.impl_name
-        == "npu_lightning_indexer"
-    )
-    assert (
-        dispatcher._candidate_impl_cache[
-            ("lightning_indexer_metadata", "npu", None)
-        ].spec.impl_name
-        == "npu_lightning_indexer_metadata"
-    )
+    for op_name in ("sparse_flash_mla", "lightning_indexer", "lightning_indexer_metadata"):
+        assert dispatcher.get_impl(op_name).op_spec().impl_name == f"npu_{op_name}"
 
     assert dispatcher.lightning_indexer(1, 2, 3, 4, mode=2) == (
         "indices",

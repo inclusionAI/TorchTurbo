@@ -176,6 +176,25 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
     assert cfg.activation_checkpointing.enabled is False
 
 
+def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
+    yaml_config = _engine_config("moe:\n  token_dispatcher: flex\n  virtual_expert_load_balance: true\n")
+    file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]
+
+    from_file = _build_from_argv(file_args).moe
+    assert (from_file.token_dispatcher, from_file.virtual_expert_load_balance) == ("flex", True)
+
+    overridden = _build_from_argv([
+        *file_args, "--tt_moe_token_dispatcher", "alltoall", "--tt_moe_virtual_expert_load_balance", "false",
+    ]).moe
+    assert (overridden.token_dispatcher, overridden.virtual_expert_load_balance) == ("alltoall", False)
+
+
+def test_environment_selects_plain_flex(monkeypatch):
+    monkeypatch.setenv("TORCH_TURBO_MOE_TOKEN_DISPATCHER", "flex")
+    moe = _build_from_argv([]).moe
+    assert (moe.token_dispatcher, moe.virtual_expert_load_balance) == ("flex", False)
+
+
 def test_build_from_json_with_engineconfig_wrapper(tmp_path):
     data = {
         "engine_config": {

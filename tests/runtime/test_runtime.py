@@ -18,6 +18,7 @@ from torchturbo.runtime import (
     is_npu_available,
 )
 from torchturbo.runtime.cpu import CpuRuntime
+from torchturbo.runtime.cuda import CudaRuntime
 from torchturbo.runtime.npu import _NPU_DETERMINISTIC_ENV, NpuRuntime
 import torchturbo.runtime.runtime as runtime_impl
 
@@ -115,6 +116,9 @@ def test_cpu_runtime_contract():
     assert runtime.supports_async_streams is False
     assert runtime.new_stream() is None
     assert runtime.current_stream() is None
+    buffer, handle = runtime.allocate_communication_buffer(3, dtype=torch.float32, device=runtime.device, group=None)
+    assert buffer.device == runtime.device and buffer.shape == (3,)
+    assert handle is None
     free, total = runtime.memory_info()
     assert 0 <= free <= total
     assert total > 0
@@ -131,6 +135,14 @@ def test_cpu_runtime_contract():
             profiling_enabled=True,
             memory_snapshot_steps=None,
         )
+
+
+@pytest.mark.parametrize("runtime_cls", [CpuRuntime, CudaRuntime])
+def test_runtime_without_shmem_support_skips_heap_management(runtime_cls):
+    shmem = runtime_cls().shmem
+    assert not shmem.available()
+    assert shmem.prepare_heap([None, None, None]) == 0
+    shmem.release_unused()
 
 
 def test_use_deterministic_algorithms_sets_process_state(monkeypatch):
