@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
+from typing_extensions import override
+
 import torch
 
 from torchturbo.logging import get_logger
@@ -286,6 +288,7 @@ class NpuRuntime(DeviceRuntime):
         for name, value in _NPU_DETERMINISTIC_ENV.items():
             os.environ[name] = value
 
+    @override
     def _dim_backend_overrides(
         self,
         mesh_shape: tuple[int, ...],
