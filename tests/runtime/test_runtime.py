@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from torchturbo.runtime import (
+    CommPattern,
     DeviceRuntime,
     TurboDevice,
     get_device_name,
@@ -315,6 +316,17 @@ def _patch_torch_npu_hccl_options(monkeypatch):
     return created
 
 
+def _patch_new_group(monkeypatch):
+    calls = []
+
+    def fake_new_group(ranks, **kwargs):
+        calls.append({"ranks": list(ranks), "kwargs": kwargs})
+        return f"group:{list(ranks)}"
+
+    monkeypatch.setattr(torch.distributed, "new_group", fake_new_group)
+    return calls
+
+
 def test_init_device_mesh_forwards_without_override(monkeypatch):
     calls = _patch_init_device_mesh(monkeypatch)
 
@@ -333,7 +345,45 @@ def test_init_device_mesh_forwards_without_override(monkeypatch):
     ]
 
 
-def test_init_device_mesh_uses_aiv_for_expert_parallel_dimension_on_npu(monkeypatch):
+def test_init_device_mesh_ignores_patterns_on_plain_runtimes(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+
+    CpuRuntime().init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+
+    assert calls[0]["backend_override"] is None
+    assert created == []
+
+
+def test_init_device_mesh_rejects_unknown_dim_pattern(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+
+    with pytest.raises(ValueError, match="dim_patterns"):
+        NpuRuntime().init_device_mesh(
+            (2, 4),
+            mesh_dim_names=("edp", "ep"),
+            dim_patterns={"tp": CommPattern.ALL_TO_ALL},
+        )
+
+    assert calls == []
+
+
+def test_init_device_mesh_rejects_patterns_without_dim_names(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+
+    with pytest.raises(ValueError, match="mesh_dim_names"):
+        CpuRuntime().init_device_mesh(
+            (4,), dim_patterns={"dp": CommPattern.ALL_TO_ALL}
+        )
+
+    assert calls == []
+
+
+def test_init_device_mesh_uses_aiv_for_all_to_all_dimension_on_npu(monkeypatch):
     calls = _patch_init_device_mesh(monkeypatch)
     created = _patch_torch_npu_hccl_options(monkeypatch)
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
@@ -341,7 +391,7 @@ def test_init_device_mesh_uses_aiv_for_expert_parallel_dimension_on_npu(monkeypa
     NpuRuntime().init_device_mesh(
         (2, 4),
         mesh_dim_names=("edp", "ep"),
-        expert_parallel_dim="ep",
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
     )
 
     override = calls[0]["backend_override"]
@@ -358,13 +408,13 @@ def test_init_device_mesh_treats_unset_expansion_mode_as_ai_cpu(monkeypatch):
     NpuRuntime().init_device_mesh(
         (2, 4),
         mesh_dim_names=("edp", "ep"),
-        expert_parallel_dim="ep",
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
     )
 
     assert set(calls[0]["backend_override"]) == {"ep"}
 
 
-def test_init_device_mesh_skips_override_without_expert_parallel_dim(monkeypatch):
+def test_init_device_mesh_skips_override_without_patterns(monkeypatch):
     calls = _patch_init_device_mesh(monkeypatch)
     created = _patch_torch_npu_hccl_options(monkeypatch)
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
@@ -375,19 +425,64 @@ def test_init_device_mesh_skips_override_without_expert_parallel_dim(monkeypatch
     assert created == []
 
 
-def test_init_device_mesh_rejects_unknown_expert_parallel_dim(monkeypatch):
+def test_init_device_mesh_skips_default_pattern_on_npu(monkeypatch):
     calls = _patch_init_device_mesh(monkeypatch)
-    _patch_torch_npu_hccl_options(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
 
-    with pytest.raises(ValueError, match="expert_parallel_dim"):
-        NpuRuntime().init_device_mesh(
-            (2, 4),
-            mesh_dim_names=("edp", "ep"),
-            expert_parallel_dim="tp",
-        )
+    NpuRuntime().init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.DEFAULT},
+    )
 
-    assert calls == []
+    assert calls[0]["backend_override"] is None
+    assert created == []
+
+
+def test_init_device_mesh_skips_degenerate_all_to_all_dimension(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    group_calls = _patch_new_group(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+
+    runtime = NpuRuntime()
+    runtime.init_device_mesh(
+        (4, 1),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+
+    # A size-1 dimension gets no options and leaves the AIV slot free.
+    assert calls[0]["backend_override"] is None
+    assert created == []
+    assert runtime._hccl_comm_policy.aiv_owner is None
+
+    group = runtime.new_process_group([0, 1], pattern=CommPattern.ALL_TO_ALL)
+
+    assert group == f"group:{[0, 1]}"
+    assert group_calls[0]["kwargs"]["pg_options"] is created[0]
+
+
+def test_init_device_mesh_first_all_to_all_dimension_wins_aiv_slot(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+
+    runtime = NpuRuntime()
+    runtime.init_device_mesh(
+        (2, 2),
+        mesh_dim_names=("sp", "ep"),
+        dim_patterns={
+            "sp": CommPattern.ALL_TO_ALL,
+            "ep": CommPattern.ALL_TO_ALL,
+        },
+    )
+
+    override = calls[0]["backend_override"]
+    assert set(override) == {"sp"}
+    assert runtime._hccl_comm_policy.aiv_owner == "mesh dimension 'sp'"
+    assert len(created) == 1
 
 
 @pytest.mark.parametrize("expansion_mode", ["AIV", "aiv", "HOST"])
@@ -399,8 +494,128 @@ def test_init_device_mesh_keeps_global_expansion_mode(monkeypatch, expansion_mod
     NpuRuntime().init_device_mesh(
         (2, 4),
         mesh_dim_names=("edp", "ep"),
-        expert_parallel_dim="ep",
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
     )
 
     assert calls[0]["backend_override"] is None
     assert created == []
+
+
+def test_new_process_group_all_to_all_gets_aiv_on_npu(monkeypatch):
+    calls = _patch_new_group(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+
+    runtime = NpuRuntime()
+    group = runtime.new_process_group([0, 4, 2], pattern=CommPattern.ALL_TO_ALL)
+
+    assert group == f"group:{[0, 4, 2]}"
+    assert calls[0]["ranks"] == [0, 4, 2]
+    assert calls[0]["kwargs"] == {"pg_options": created[0]}
+    assert created[0].hccl_config == {"hccl_op_expansion_mode": 3}
+
+
+def test_new_process_group_default_pattern_has_no_options(monkeypatch):
+    calls = _patch_new_group(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+
+    NpuRuntime().new_process_group([0, 1])
+
+    assert calls[0]["kwargs"] == {"pg_options": None}
+    assert created == []
+
+
+def test_new_process_group_singleton_keeps_aiv_slot_free(monkeypatch):
+    calls = _patch_new_group(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+
+    runtime = NpuRuntime()
+    runtime.new_process_group([0], pattern=CommPattern.ALL_TO_ALL)
+
+    assert calls[0]["kwargs"] == {"pg_options": None}
+    assert created == []
+    assert runtime._hccl_comm_policy.aiv_owner is None
+
+    runtime.new_process_group([0, 1], pattern=CommPattern.ALL_TO_ALL)
+
+    assert calls[1]["kwargs"]["pg_options"] is created[0]
+
+
+def test_new_process_group_denied_when_mesh_dimension_owns_slot(monkeypatch):
+    _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    group_calls = _patch_new_group(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+
+    runtime = NpuRuntime()
+    runtime.init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+
+    runtime.new_process_group([0, 1, 2], pattern=CommPattern.ALL_TO_ALL)
+
+    assert group_calls[0]["kwargs"] == {"pg_options": None}
+    assert runtime._hccl_comm_policy.aiv_owner == "mesh dimension 'ep'"
+    assert len(created) == 1
+
+
+@pytest.mark.parametrize("switch", ["0", "false", "no", "off", "OFF", " False "])
+def test_aiv_expansion_env_off_disables_override(monkeypatch, switch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    group_calls = _patch_new_group(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+    monkeypatch.setenv("TORCH_TURBO_HCCL_AIV_EXPANSION", switch)
+
+    runtime = NpuRuntime()
+    runtime.init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+    runtime.new_process_group([0, 1], pattern=CommPattern.ALL_TO_ALL)
+
+    # The kill switch keeps every communicator on the default backend.
+    assert calls[0]["backend_override"] is None
+    assert group_calls[0]["kwargs"] == {"pg_options": None}
+    assert created == []
+    assert runtime._hccl_comm_policy.aiv_owner is None
+
+
+@pytest.mark.parametrize("switch", ["", "1", "true", "yes", "on"])
+def test_aiv_expansion_env_on_allows_override(monkeypatch, switch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    created = _patch_torch_npu_hccl_options(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+    if switch:
+        monkeypatch.setenv("TORCH_TURBO_HCCL_AIV_EXPANSION", switch)
+    else:
+        monkeypatch.delenv("TORCH_TURBO_HCCL_AIV_EXPANSION", raising=False)
+
+    NpuRuntime().init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+
+    assert set(calls[0]["backend_override"]) == {"ep"}
+    assert len(created) == 1
+
+
+def test_aiv_expansion_env_unrecognized_value_stays_enabled(monkeypatch):
+    calls = _patch_init_device_mesh(monkeypatch)
+    _patch_torch_npu_hccl_options(monkeypatch)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AI_CPU")
+    monkeypatch.setenv("TORCH_TURBO_HCCL_AIV_EXPANSION", "banana")
+
+    NpuRuntime().init_device_mesh(
+        (2, 4),
+        mesh_dim_names=("edp", "ep"),
+        dim_patterns={"ep": CommPattern.ALL_TO_ALL},
+    )
+
+    # An unrecognized value warns but does not disable the feature.
+    assert set(calls[0]["backend_override"]) == {"ep"}

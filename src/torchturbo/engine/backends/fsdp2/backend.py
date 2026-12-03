@@ -44,7 +44,7 @@ from torchturbo.parallel import (
     FSDPParallelPlan,
     FSDPPlanSpec,
 )
-from torchturbo.runtime import DeviceRuntime
+from torchturbo.runtime import CommPattern, DeviceRuntime
 from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
@@ -198,17 +198,15 @@ class FSDP2Backend(BaseBackend):
         # Create all SP groups (all ranks must call this)
         sp_start = (rank // sp_size) * sp_size
         sp_ranks = list(range(sp_start, sp_start + sp_size))
-        sp_group = None
-        # The expert mesh rows are contiguous blocks of ep_size ranks, i.e. the
-        # same rank sets as the SP groups whenever sp_size == ep_size. Reuse the
-        # existing communicator instead of creating a duplicate one.
-        if self._mesh is not None and self._mesh["ep"].mesh.tolist() == sp_ranks:
-            sp_group = self._mesh["ep"].get_group()
-            reuse_note = "reused the expert-parallel communicator"
+        sp_group = self._find_mesh_group_for_ranks(sp_ranks)
+        if sp_group is not None:
+            reuse_note = "reused an existing mesh communicator"
         else:
             for start in range(0, world_size, sp_size):
                 ranks = list(range(start, start + sp_size))
-                group = dist.new_group(ranks)
+                group = self.device_runtime.new_process_group(
+                    ranks, pattern=CommPattern.ALL_TO_ALL
+                )
                 if rank in ranks:
                     sp_group = group
             reuse_note = "created a dedicated communicator"
@@ -225,6 +223,26 @@ class FSDP2Backend(BaseBackend):
         self._sp_size = sp_size
         self._sp_group = sp_group
         self._sp_rank = sp_rank
+
+    def _find_mesh_group_for_ranks(
+        self, sp_ranks: list[int]
+    ) -> dist.ProcessGroup | None:
+        """Return a mesh process group whose rank set equals ``sp_ranks``.
+
+        Both partitions slice the world into contiguous equal-size blocks,
+        so this per-rank match is consistent across ranks; reusing the mesh
+        communicator avoids a duplicate and inherits its specialization.
+        """
+        if self._mesh is None or self._mesh.mesh_dim_names is None:
+            return None
+        for dim in self._mesh.mesh_dim_names:
+            sub_mesh = self._mesh[dim]
+            if (
+                sub_mesh.mesh.numel() == len(sp_ranks)
+                and sub_mesh.mesh.tolist() == sp_ranks
+            ):
+                return sub_mesh.get_group()
+        return None
 
     def _create_dp_group(self) -> dist.ProcessGroup | None:
         """Create data parallel process group for Ulysses SP.
@@ -297,16 +315,18 @@ class FSDP2Backend(BaseBackend):
                 f"sp_size ({sp_size}) for sequence parallelism."
             )
 
-        world_size = world_size
         runtime = self.device_runtime
         self._world_mesh = runtime.init_device_mesh(
             (world_size,),
             mesh_dim_names=("dp",),
         )
+        # MoE dispatch/combine all-to-all runs on the ep dimension; leave a
+        # degenerate dimension (ep_size == 1) unmarked.
+        dim_patterns = {"ep": CommPattern.ALL_TO_ALL} if ep_size > 1 else None
         self._mesh = runtime.init_device_mesh(
             (world_size // ep_size, ep_size),
             mesh_dim_names=("edp", "ep"),
-            expert_parallel_dim="ep",
+            dim_patterns=dim_patterns,
         )
 
         logger.info_rank0("Created DeviceMesh")

@@ -1,23 +1,21 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from enum import IntEnum
 from typing import TYPE_CHECKING
 
 import torch
 
 from torchturbo.logging import get_logger
 
-from .base import BaseProfiler, DeviceRuntime, TurboDevice
+from .base import BaseProfiler, CommPattern, DeviceRuntime, TurboDevice
 
 if TYPE_CHECKING:
-    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.distributed_c10d import ProcessGroup
 
 logger = get_logger(__name__)
-
-# HcclCommConfig::hcclOpExpansionMode values: 0 default, 1 host, 2 AI_CPU, 3 AIV.
-_HCCL_OP_EXPANSION_MODE_AIV = 3
-
 
 # Ascend environment variable reference:
 # https://www.hiascend.com/document/detail/zh/Pytorch/600/apiref/apilist/ptaoplist_001052.html
@@ -40,6 +38,141 @@ _NPU_DETERMINISTIC_ENV = {
     "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
     "ATB_LLM_LCOC_ENABLE": "0",
 }
+
+
+class HcclCommPolicy:
+    """Per-communicator HCCL configuration policy for the NPU runtime.
+
+    Communicators get their HCCL options through :meth:`options_for`;
+    ``None`` keeps the process-wide defaults. Each HCCL knob is an
+    ``_apply_*`` method contributing entries to ``hccl_config``.
+    """
+
+    #: Kill switch for per-group AIV op expansion (default on).
+    AIV_EXPANSION_ENV = "TORCH_TURBO_HCCL_AIV_EXPANSION"
+
+    class OpExpansionMode(IntEnum):
+        """``HcclCommConfig::hcclOpExpansionMode`` values."""
+
+        DEFAULT = 0
+        HOST = 1
+        AI_CPU = 2
+        AIV = 3
+
+    _FALSY_VALUES = ("0", "false", "no", "off")
+    _TRUTHY_VALUES = ("", "1", "true", "yes", "on")
+
+    def __init__(self) -> None:
+        self._aiv_owner: str | None = None
+
+    @property
+    def aiv_owner(self) -> str | None:
+        """Name of the process group currently holding the AIV slot."""
+        return self._aiv_owner
+
+    def options_for(
+        self,
+        owner: str,
+        pattern: CommPattern,
+        *,
+        group_size: int | None = None,
+    ) -> object | None:
+        """Return HCCL options for a new communicator, or ``None`` for the
+        process-wide defaults. ``group_size`` skips trivial communicators."""
+        if group_size is not None and group_size <= 1:
+            logger.info(
+                "%s is a trivial communicator; skipping HCCL specialization.",
+                owner,
+            )
+            return None
+
+        hccl_config: dict[str, object] = {}
+        self._apply_op_expansion(owner, pattern, hccl_config)
+        if not hccl_config:
+            return None
+        return self._make_options(hccl_config)
+
+    def _apply_op_expansion(
+        self,
+        owner: str,
+        pattern: CommPattern,
+        hccl_config: dict[str, object],
+    ) -> None:
+        """Promote one ALL_TO_ALL communicator to AIV op expansion.
+
+        HCCL allows only one AIV communicator per process, and only while
+        the process-wide HCCL_OP_EXPANSION_MODE stays AI_CPU.
+        """
+        if pattern is not CommPattern.ALL_TO_ALL:
+            return
+        if not self._aiv_expansion_enabled():
+            logger.info(
+                "%s keeps the default communicator: %s is off.",
+                owner,
+                self.AIV_EXPANSION_ENV,
+            )
+            return
+        if self._aiv_owner is not None:
+            logger.warning(
+                "%s requested AIV op expansion, but %s already owns the only "
+                "AIV-expanded communicator; this group keeps "
+                "HCCL_OP_EXPANSION_MODE.",
+                owner,
+                self._aiv_owner,
+            )
+            return
+        mode = self._expansion_mode()
+        if mode is not self.OpExpansionMode.AI_CPU:
+            logger.info(
+                "%s keeps HCCL_OP_EXPANSION_MODE=%s; the AIV override only "
+                "applies when it is AI_CPU.",
+                owner,
+                mode.name,
+            )
+            return
+        self._aiv_owner = owner
+        hccl_config["hccl_op_expansion_mode"] = int(self.OpExpansionMode.AIV)
+        logger.info(
+            "%s uses AIV op expansion; every other communicator keeps "
+            "AI_CPU.",
+            owner,
+        )
+
+    @classmethod
+    def _expansion_mode(cls) -> OpExpansionMode:
+        """Expansion mode the whole process runs under (default AI_CPU)."""
+        name = os.environ.get("HCCL_OP_EXPANSION_MODE", "AI_CPU").strip().upper()
+        try:
+            return cls.OpExpansionMode[name]
+        except KeyError:
+            logger.warning(
+                "Unrecognized HCCL_OP_EXPANSION_MODE=%r; assuming AI_CPU.",
+                name,
+            )
+            return cls.OpExpansionMode.AI_CPU
+
+    @classmethod
+    def _aiv_expansion_enabled(cls) -> bool:
+        """Whether per-group AIV expansion is enabled (default: on)."""
+        value = os.environ.get(cls.AIV_EXPANSION_ENV, "").strip().lower()
+        if value in cls._FALSY_VALUES:
+            return False
+        if value not in cls._TRUTHY_VALUES:
+            logger.warning(
+                "Unrecognized %s=%r; per-group AIV expansion stays enabled.",
+                cls.AIV_EXPANSION_ENV,
+                value,
+            )
+        return True
+
+    @classmethod
+    def _make_options(cls, hccl_config: Mapping[str, object]) -> object:
+        """Wrap ``hccl_config`` into ProcessGroupHCCL options."""
+        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
+
+        options = ProcessGroupHCCL.Options()
+        options.hccl_config = dict(hccl_config)
+        return options
 
 
 class _NpuProfiler(BaseProfiler):
@@ -125,6 +258,7 @@ class NpuRuntime(DeviceRuntime):
 
     def __init__(self) -> None:
         self._initialized = False
+        self._hccl_comm_policy = HcclCommPolicy()
 
     @property
     def supports_async_streams(self) -> bool:
@@ -152,76 +286,42 @@ class NpuRuntime(DeviceRuntime):
         for name, value in _NPU_DETERMINISTIC_ENV.items():
             os.environ[name] = value
 
-    def init_device_mesh(
+    def _dim_backend_overrides(
         self,
         mesh_shape: tuple[int, ...],
-        *,
-        mesh_dim_names: tuple[str, ...] | None = None,
-        expert_parallel_dim: str | None = None,
-    ) -> DeviceMesh:
-        """Build a DeviceMesh whose expert-parallel dimension uses AIV.
-
-        HCCL_OP_EXPANSION_MODE is process wide, so an expert-parallel-only
-        choice has to be passed as per-dimension backend options. AIV is only
-        applied when the process itself stays on AI_CPU: HCCL does not support
-        several communicators expanded to AIV at once, and a globally selected
-        AIV already covers every dimension.
-        """
-        backend_override = self._expert_parallel_backend_override(
-            mesh_dim_names, expert_parallel_dim
-        )
-        if backend_override is None:
-            return super().init_device_mesh(
-                mesh_shape,
-                mesh_dim_names=mesh_dim_names,
-                expert_parallel_dim=expert_parallel_dim,
-            )
-
-        from torch.distributed.device_mesh import init_device_mesh
-
-        return init_device_mesh(
-            self.device.type,
-            mesh_shape,
-            mesh_dim_names=mesh_dim_names,
-            backend_override=backend_override,
-        )
-
-    def _expert_parallel_backend_override(
-        self,
         mesh_dim_names: tuple[str, ...] | None,
-        expert_parallel_dim: str | None,
+        dim_patterns: Mapping[str, CommPattern] | None,
     ) -> dict[str, object] | None:
-        """Return per-dimension backend options for the expert-parallel dimension."""
-        if expert_parallel_dim is None:
+        """Ask the HCCL policy for per-dimension communicator options."""
+        if not dim_patterns or mesh_dim_names is None:
             return None
-        if mesh_dim_names is None or expert_parallel_dim not in mesh_dim_names:
-            raise ValueError(
-                f"expert_parallel_dim={expert_parallel_dim!r} is not one of the "
-                f"mesh dimensions {mesh_dim_names}."
+        overrides: dict[str, object] = {}
+        for name, pattern in dim_patterns.items():
+            options = self._hccl_comm_policy.options_for(
+                owner=f"mesh dimension {name!r}",
+                pattern=pattern,
+                group_size=mesh_shape[mesh_dim_names.index(name)],
             )
+            if options is not None:
+                overrides[name] = options
+        return overrides or None
 
-        expansion_mode = os.environ.get("HCCL_OP_EXPANSION_MODE", "AI_CPU")
-        if expansion_mode.upper() != "AI_CPU":
-            logger.info(
-                "Mesh dimension %s keeps HCCL_OP_EXPANSION_MODE=%s; AIV override "
-                "only applies when it is AI_CPU.",
-                expert_parallel_dim,
-                expansion_mode,
-            )
-            return None
+    def new_process_group(
+        self,
+        ranks: Sequence[int],
+        *,
+        pattern: CommPattern = CommPattern.DEFAULT,
+    ) -> ProcessGroup:
+        """Create a process group, letting the HCCL policy configure it."""
+        import torch.distributed as dist
 
-        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
-
-        options = ProcessGroupHCCL.Options()
-        options.hccl_config = {
-            "hccl_op_expansion_mode": _HCCL_OP_EXPANSION_MODE_AIV,
-        }
-        logger.info(
-            "Mesh dimension %s uses AIV op expansion; other dimensions keep "
-            "AI_CPU.",
-            expert_parallel_dim,
+        ranks = list(ranks)
+        pg_options = self._hccl_comm_policy.options_for(
+            owner=f"process group {ranks}",
+            pattern=pattern,
+            group_size=len(set(ranks)),
         )
-        return {expert_parallel_dim: options}
+        return dist.new_group(ranks, pg_options=pg_options)
 
     @property
     def _npu(self):
