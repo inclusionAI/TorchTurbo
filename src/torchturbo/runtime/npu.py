@@ -127,11 +127,8 @@ class _NpuProfiler(BaseProfiler):
 
             # Training step N (1-based) runs inside the ProfilerStep#(N-1)
             # record_function window, so profiling_step=N maps to
-            # skip_first=N-1. Without profiling_step, profile the first step.
-            if profiling_config.profiling_step is not None:
-                skip_first = profiling_config.profiling_step - 1
-            else:
-                skip_first = 0
+            # skip_first=N-1 (the default step 1 maps to 0).
+            skip_first = profiling_config.profiling_step - 1
             schedule = torch_npu.profiler.schedule(
                 wait=0, warmup=0, active=1, repeat=1, skip_first=skip_first
             )

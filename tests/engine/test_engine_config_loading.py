@@ -229,6 +229,19 @@ engine_config:
     assert cfg.profiling.experimental_config == ""
 
 
+def test_profiling_step_null_defaults_to_one(tmp_path):
+    yaml_text = """\
+engine_config:
+  profiling:
+    profiling_step: null
+"""
+    cfg = _build_from_argv(
+        ["--tt_config", _write(tmp_path, "cfg.yaml", yaml_text)]
+    )
+
+    assert cfg.profiling.profiling_step == 1
+
+
 def test_profiling_backend_knobs_must_use_experimental_config(tmp_path):
     yaml_text = """\
 engine_config:

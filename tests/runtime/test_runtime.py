@@ -319,6 +319,12 @@ def _fake_torch_npu_module():
     return module, experimental_config_calls, profile_calls, schedule_calls
 
 
+def test_profiling_step_default_and_validation():
+    assert ProfilingConfig().profiling_step == 1
+    with pytest.raises(ValueError, match="profiling.profiling_step"):
+        ProfilingConfig(profiling_step=0)
+
+
 def test_parse_npu_experimental_config():
     assert _parse_npu_experimental_config("") == {}
     assert _parse_npu_experimental_config(
@@ -386,7 +392,7 @@ def test_npu_profiler_schedule_from_profiling_step(monkeypatch):
 
     from torchturbo.runtime.npu import _NpuProfiler
 
-    # Without profiling_step, the first step is profiled.
+    # The default profiling_step is 1 (the first step).
     _NpuProfiler(
         "/tmp/profiling",
         "rank0",

@@ -11,9 +11,9 @@ import torch
 class ProfilingConfig:
     """Profiler knobs forwarded to the device profiler.
 
-    ``profiling_step`` is the 1-based training step to profile (default: the
-    first step). ``experimental_config`` is a backend-specific
-    ``key=value,...`` string parsed by device runtimes that support it.
+    ``profiling_step`` is the 1-based training step to profile (default: 1).
+    ``experimental_config`` is a backend-specific ``key=value,...`` string
+    parsed by device runtimes that support it.
     """
 
     record_shapes: bool = False
@@ -22,10 +22,10 @@ class ProfilingConfig:
     with_modules: bool = False
     with_flops: bool = False
     experimental_config: str = ""
-    profiling_step: int | None = None
+    profiling_step: int = 1
 
     def __post_init__(self) -> None:
-        if self.profiling_step is not None and self.profiling_step < 1:
+        if self.profiling_step < 1:
             raise ValueError(
                 f"profiling.profiling_step must be a positive integer, "
                 f"got {self.profiling_step}."

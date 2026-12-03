@@ -1396,8 +1396,10 @@ def _build_profiling_config(fields: Mapping[str, Any]) -> ProfilingConfig:
     ):
         if profiling_d.get(key) is not None:
             profiling_d[key] = string_to_bool(profiling_d[key])
-    if profiling_d.get("experimental_config") is None:
-        profiling_d.pop("experimental_config", None)
+    # Let the dataclass defaults apply when YAML explicitly sets null.
+    for key in ("experimental_config", "profiling_step"):
+        if profiling_d.get(key) is None:
+            profiling_d.pop(key, None)
     return ProfilingConfig(**profiling_d)
 
 
