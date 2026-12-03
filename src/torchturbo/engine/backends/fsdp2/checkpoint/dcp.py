@@ -141,13 +141,16 @@ class DcpCheckpoint:
                 f"{sorted(expected_ranks)}."
             )
 
-    @staticmethod
-    def _map_optim_state(optim_state: dict, names: dict[str, str]) -> dict:
+    def _map_optim_state(self, optim_state: dict, names: dict[str, str]) -> dict:
         state = {names.get(fqn, fqn): value for fqn, value in optim_state.get("state", {}).items()}
+        # On save, keys are model FQNs and values are checkpoint names.
+        # On load, keys are checkpoint names and values are model FQNs.
+        # DCP deduplicates group metadata across ranks, so strip EP suffixes from both sides.
+        group_names = {self._strip_fqn(key): self._strip_fqn(value) for key, value in names.items()}
         groups = []
         for group in optim_state.get("param_groups", []):
             group = dict(group)
-            group["params"] = [names.get(fqn, fqn) for fqn in group.get("params", [])]
+            group["params"] = [group_names.get(fqn, fqn) for fqn in group.get("params", [])]
             groups.append(group)
         return {"state": state, "param_groups": groups}
 
@@ -403,6 +406,9 @@ class DcpCheckpoint:
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
         names = self._checkpoint_fqns(model)
         stamped = self._map_optim_state(optim_state, names)
+        current_names = {
+            names.get(fqn, fqn): fqn for group in optim_state["param_groups"] for fqn in group["params"]
+        }
         # Native state initialization creates entries for unused parameters.
         # Keep only saved parameters, but let DCP validate every retained leaf.
         saved_fqns = {
@@ -412,10 +418,7 @@ class DcpCheckpoint:
         }
 
         def validate_targets() -> None:
-            current_fqns = {
-                fqn for group in stamped["param_groups"] for fqn in group["params"]
-            }
-            missing = sorted((saved_fqns & current_fqns) - stamped["state"].keys())
+            missing = sorted((saved_fqns & current_names.keys()) - stamped["state"].keys())
             if missing:
                 raise RuntimeError(
                     f"Optimizer state in {dcp_dir} has missing target state for "
@@ -432,9 +435,6 @@ class DcpCheckpoint:
         dcp.load({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         # Unused parameters legitimately have no state. The native setter
         # replaces the optimizer state, removing any initialized placeholders.
-        current_names = {
-            names.get(fqn, fqn): fqn for group in optim_state["param_groups"] for fqn in group["params"]
-        }
         set_optimizer_state_dict(
             model,
             optimizers,
