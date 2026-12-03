@@ -441,6 +441,9 @@ class FSDP2Backend(BaseBackend):
         parallel_plan: Any = None,
         peft_config: Any = None,
     ) -> nn.Module:
+        if self.config.moe.mega_moe.enable and peft_config is not None:
+            raise AssertionError("MegaMoE does not support PEFT/LoRA training.")
+
         if parallel_plan is None:
             plan = FSDPParallelPlan()
         elif not isinstance(parallel_plan, FSDPParallelPlan):

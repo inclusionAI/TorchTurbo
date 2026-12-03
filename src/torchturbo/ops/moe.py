@@ -7,6 +7,19 @@ from dataclasses import dataclass
 import torch
 
 
+@dataclass(frozen=True, eq=False)
+class MegaMoEContext:
+    """Static expert execution settings; weights and routes are supplied per call."""
+
+    ep_group: torch.distributed.ProcessGroup
+    num_experts: int
+    top_k: int
+    swiglu_limit: float = 0.0
+    clamp_after_silu: bool = False
+    expert_balance: str | None = None
+    source_token_bound: int | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class MoEPermutation:
     """Data interface shared by ``moe_permutation`` and ``moe_unpermutation``.

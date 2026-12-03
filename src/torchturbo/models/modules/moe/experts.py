@@ -14,6 +14,7 @@ from torch.nn.parameter import Parameter
 
 from .moe_config import MoEConfig
 from torchturbo.ops import ops
+from torchturbo.ops.moe import MegaMoEContext
 from torchturbo.logging import get_logger
 
 if TYPE_CHECKING:
@@ -264,3 +265,51 @@ class GroupedMLP(torch.nn.Module):
             fc2_output = torch.matmul(h, w2)
 
         return fc2_output, None
+
+
+class MegaMoeGMM(GroupedMLP):
+    """Keep GroupedMLP parameters while executing fused expert communication and compute."""
+
+    def __init__(
+        self,
+        num_local_experts: int,
+        use_te: bool,
+        config: MoEConfig,
+        layer_number: int | None = None,
+        *,
+        ep_group: torch.distributed.ProcessGroup,
+    ) -> None:
+        if use_te:
+            raise ValueError("MegaMoE requires GroupedMLP without Transformer Engine.")
+        if (
+            not config.gated_linear_unit
+            or config.activation_func is not F.silu
+            or config.moe_apply_probs_on_input
+        ):
+            raise ValueError("MegaMoE requires SwiGLU with routing probabilities applied before FC2.")
+        super().__init__(num_local_experts, use_te, config, layer_number)
+        self.context: MegaMoEContext = MegaMoEContext(
+            ep_group=ep_group, num_experts=config.num_moe_experts,
+            top_k=config.moe_router_topk, swiglu_limit=self.swiglu_limit,
+            clamp_after_silu=config.moe_swiglu_clamp_gate_after_activation,
+            expert_balance=config.mega_moe.expert_balance,
+            source_token_bound=config.mega_moe.source_token_bound,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        *,
+        expert_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, None]:
+        """Read live parameters inside the standard module forward boundary."""
+        weights = (
+            self.weight1.view(self.num_local_experts, self.config.hidden_size, 2 * self.config.moe_ffn_hidden_size),
+            self.weight2.view(self.num_local_experts, self.config.moe_ffn_hidden_size, self.config.hidden_size),
+        )
+        return ops.mega_moe(
+            hidden_states, probs, routing_map, expert_weights=weights,
+            context=self.context, expert_indices=expert_indices, training=self.training,
+        ), None
