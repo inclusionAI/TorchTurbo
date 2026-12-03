@@ -444,6 +444,7 @@ def test_nonfinite_grad_norm_stops_before_optimizer_and_qk_clip(
     original_grad = module.query_weight.grad.clone()
 
     backend = FSDP2Backend.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = CpuRuntime()
     backend._mesh = None
     backend.fsdp_config = SimpleNamespace(
@@ -484,6 +485,7 @@ def _run_nonfinite_checks(rank: int, world_size: int, init_file: str) -> None:
                         assert_finite(value, "loss")
 
         backend = FSDP2Backend.__new__(FSDP2Backend)
+        backend.config = EngineConfig()
         backend._device_runtime = CpuRuntime()
         backend._mesh = expert_mesh
         backend.gradient_scaling_factor = 1.0 / world_size

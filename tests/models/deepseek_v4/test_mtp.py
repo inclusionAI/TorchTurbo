@@ -11,12 +11,12 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from torchturbo.engine.config import EngineConfig, ParameterGroup
 from torchturbo.models.deepseek_v4 import model as turbo_model
 from torchturbo.models.deepseek_v4 import modeling_deepseek_v4 as dsv4
 from torchturbo.models.deepseek_v4 import mtp as dspark_mtp
 from torchturbo.models.deepseek_v4.mtp import DeepseekV4MultiTokenPredictor
 from torchturbo.models.deepseek_v4.parallel_plan import _replace_moe_only
-from torchturbo.engine.config import EngineConfig
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
@@ -51,6 +51,22 @@ def _make_mtp_model(block_size=0, num_stages=2):
     model.train()
     _parallelize(model)
     return model
+
+
+@pytest.mark.parametrize("block_size", [0, 2], ids=["mtp", "dspark"])
+def test_predictor_parameter_groups(block_size):
+    model = _make_mtp_model(block_size=block_size)
+    groups = model.get_parameter_groups()
+    draft = dict(groups[ParameterGroup.MTP])
+    main = dict(groups[ParameterGroup.LANGUAGE_MODEL])
+    assert draft == dict(model.mtp.named_parameters(prefix="mtp"))
+    assert set(main.values()).isdisjoint(draft.values())
+    assert main | draft == dict(model.named_parameters())
+
+    model.mtp = None
+    groups = model.get_parameter_groups()
+    assert ParameterGroup.MTP not in groups
+    assert dict(groups[ParameterGroup.LANGUAGE_MODEL]) == dict(model.named_parameters())
 
 
 @pytest.mark.parametrize("padding", [0, 3])
@@ -268,6 +284,16 @@ def test_dspark_trains_backbone_and_draft_and_records_metrics():
     )
     assert 0 <= metrics["dspark/accept_rate"] <= 1
     assert model.mtp.pop_metrics() == {}
+
+
+@pytest.mark.parametrize("block_size", [0, 2], ids=["mtp", "dspark"])
+def test_rejects_mtp_detach_heads(block_size):
+    model = _make_mtp_model(block_size=block_size, num_stages=1)
+    input_ids = torch.tensor([[1, 2, 3, 4]])
+    with pytest.raises(
+        AssertionError, match=r"DeepSeek-V4 MTP/DSpark does not support mtp\.detach_heads"
+    ):
+        model(input_ids=input_ids, mtp_detach_heads=True)
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])

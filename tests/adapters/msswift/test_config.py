@@ -14,6 +14,7 @@ import os
 import sys
 import types
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -567,6 +568,21 @@ def test_accelerator_keeps_engine_optimizer_state_placement():
 
     assert trainer.accelerator.prepare_optimizer(raw_optimizer) is raw_optimizer
     assert calls == [(raw_optimizer, False)]
+
+
+def test_accelerator_clips_engine_model():
+    from torchturbo.adapters.msswift.trainer import install_clip_override
+
+    clip = Mock(return_value=torch.tensor(3.0))
+    engine = SimpleNamespace(
+        model=torch.nn.Linear(2, 1), backend=SimpleNamespace(clip_grad_norm_=clip)
+    )
+    trainer = SimpleNamespace(accelerator=SimpleNamespace())
+    install_clip_override(trainer, engine)
+
+    parameters = engine.model.parameters()
+    assert trainer.accelerator.clip_grad_norm_(parameters, 1.0, norm_type=1) == 3.0
+    clip.assert_called_once_with(parameters, 1.0, norm_type=1, model=engine.model)
 
 
 def test_checkpoint_hooks_use_engine_optimizer(monkeypatch):

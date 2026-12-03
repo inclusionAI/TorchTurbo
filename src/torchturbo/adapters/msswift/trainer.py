@@ -35,7 +35,7 @@ def install_clip_override(trainer, engine) -> None:
         return
 
     def _clip(parameters, max_norm, *args, **kwargs):
-        norm = backend.clip_grad_norm_(parameters, max_norm, *args, **kwargs)
+        norm = backend.clip_grad_norm_(parameters, max_norm, *args, model=engine.model, **kwargs)
         try:
             return float(norm)
         except (TypeError, ValueError):

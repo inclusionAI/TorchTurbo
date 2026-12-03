@@ -118,6 +118,10 @@ class TorchTurboArgs:
         from gradients.
     mtp_log_loss:
         Log each raw MTP loss at info level. Defaults to ``False``.
+    mtp_detach_heads:
+        Restrict MTP loss gradients to the MTP layers. The main loss still
+        trains the backbone and shared embedding and output head. Defaults
+        to ``False``.
     enable_dspark:
         Whether to run the DeepSeek-V4 DSpark training branch. Requires MTP
         layers to be enabled and a DSpark model configuration.
@@ -181,6 +185,7 @@ class TorchTurboArgs:
     moe_z_loss_coeff: float = 0.0
     moe_token_dispatcher: str | None = None
     mtp_log_loss: bool = False
+    mtp_detach_heads: bool = False
     enable_dspark: bool = True
     dspark_loss_scaling_factor: float = 0.1
     dspark_num_anchors: int | None = None
@@ -452,6 +457,15 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         type=float,
         metavar="FLOAT",
         help="MTP loss weight. Ignored when MTP is off.",
+    ),
+    TurboArgSpec(
+        name="mtp_detach_heads",
+        args_name="mtp_detach_heads",
+        cli_name="--tt_mtp_detach_heads",
+        config_path="mtp.detach_heads",
+        type=string_to_bool,
+        metavar="BOOL",
+        help="Restrict MTP loss gradients to the MTP layers. Off by default.",
     ),
     TurboArgSpec(
         name="enable_dspark",
@@ -850,6 +864,7 @@ def parse_torchturbo_args(argv: list[str]) -> tuple[TorchTurboArgs, list[str]]:
             args.moe_z_loss_coeff,
             args.moe_token_dispatcher,
             args.mtp_log_loss,
+            args.mtp_detach_heads,
             args.enable_dspark,
             args.dspark_loss_scaling_factor,
             args.dspark_num_anchors,

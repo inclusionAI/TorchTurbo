@@ -7,6 +7,8 @@ import torch.nn as nn
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
+from torchturbo.models.base import TurboModel, TurboVLMModel
+
 
 class _GroupedModel(nn.Module):
     def __init__(self):
@@ -53,6 +55,35 @@ def test_engine_rejects_unsupported_freeze_group():
         engine._apply_freeze_policy(
             model, FreezePolicy((ParameterGroup.MULTI_MODAL_PROJECTOR,))
         )
+
+
+@pytest.mark.parametrize("base", [TurboModel, TurboVLMModel])
+def test_language_and_mtp_groups_freeze_independently(base):
+    from torchturbo.engine.config import FreezePolicy, ParameterGroup
+
+    class Model(base, nn.Module):
+        pass
+
+    model = Model()
+    model.language_model = nn.Linear(2, 2)
+    model.mtp = None
+    groups = model.get_parameter_groups()
+    assert ParameterGroup.MTP not in groups
+    assert dict(groups[ParameterGroup.LANGUAGE_MODEL]) == dict(model.named_parameters())
+
+    model.mtp = nn.Linear(2, 2)
+    groups = model.get_parameter_groups()
+    assert dict(groups[ParameterGroup.ALL]) == dict(model.named_parameters())
+    for group, name in (
+        (ParameterGroup.MTP, "mtp"),
+        (ParameterGroup.LANGUAGE_MODEL, "language_model"),
+    ):
+        module = model.get_submodule(name)
+        assert dict(groups[group]) == dict(module.named_parameters(prefix=name))
+        model.requires_grad_(True)
+        _make_engine()._apply_freeze_policy(model, FreezePolicy((group,)))
+        frozen = {param for param in model.parameters() if not param.requires_grad}
+        assert frozen == set(module.parameters())
 
 
 # ---------------------------------------------------------------------------

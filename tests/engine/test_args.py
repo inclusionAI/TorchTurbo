@@ -229,12 +229,10 @@ def test_parse_torchturbo_args_chunked_loss():
     assert remaining == ["--other"]
 
 
-def test_parse_torchturbo_args_mtp_log_loss():
+@pytest.mark.parametrize("field", ["mtp_log_loss", "mtp_detach_heads"])
+def test_parse_torchturbo_args_mtp_flag(field):
     from torchturbo.engine.args import parse_torchturbo_args
 
-    args, remaining = parse_torchturbo_args(
-        ["--tt_mtp_log_loss", "--other"]
-    )
-
-    assert args.mtp_log_loss is True
+    args, remaining = parse_torchturbo_args([f"--tt_{field}", "--other"])
+    assert getattr(args, field) is True
     assert remaining == ["--other"]

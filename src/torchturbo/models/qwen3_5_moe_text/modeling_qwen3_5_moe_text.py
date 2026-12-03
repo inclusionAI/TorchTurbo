@@ -45,6 +45,7 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
         output_router_logits: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        mtp_detach_heads: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Qwen3_5MoeCausalLMOutputWithPast:
         output_router_logits = (
@@ -91,9 +92,10 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
                 attention_mask=attention_mask,
                 position_ids=position_ids[0],
                 pad_token_id=int(getattr(self.config, "pad_token_id", 0) or 0),
+                mtp_detach_heads=mtp_detach_heads,
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(h) for h in mtp_hidden_states]
+            mtp_logits = [self.lm_head(h, detach_weight=mtp_detach_heads) for h in mtp_hidden_states]
 
         loss = None
         if labels is not None:

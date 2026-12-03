@@ -18,6 +18,7 @@ from torchturbo.models.glm_moe_dsa.model import TurboGlmMoeDsaForCausalLM
 from torchturbo.models.kimi_k25.model import TurboKimiK25ForConditionalGeneration
 from torchturbo.models.kimi_k25.modeling_deepseek import DeepseekV3ForCausalLM
 from torchturbo.models.llada2_moe.model import TurboLLaDA2MoeForCausalLM
+from torchturbo.models.modules import LMHead
 
 _HIDDEN_SIZE = 3
 _VOCAB_SIZE = 7
@@ -64,7 +65,7 @@ def _bailing_hybrid(num_mtp=0):
         vocab_size=_VOCAB_SIZE,
     )
     model.model = _BailingBackbone()
-    model.lm_head = nn.Linear(_HIDDEN_SIZE, _VOCAB_SIZE, bias=False)
+    model.lm_head = LMHead(_HIDDEN_SIZE, _VOCAB_SIZE, bias=False)
     model.num_nextn_predict_layers = num_mtp
     model.mtp_loss_scaling_factor = 0.1
     return model, _inputs_embeds()

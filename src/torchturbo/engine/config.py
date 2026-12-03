@@ -53,6 +53,7 @@ class ParameterGroup(str, Enum):
     VISION_TOWER = "vision_tower"
     MULTI_MODAL_PROJECTOR = "multi_modal_projector"
     LANGUAGE_MODEL = "language_model"
+    MTP = "mtp"
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +378,7 @@ class MTPConfig:
     enabled: bool = False
     loss_scaling_factor: float = 0.1
     log_loss: bool = False
+    detach_heads: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.enabled, str):
@@ -393,6 +395,10 @@ class MTPConfig:
             self.log_loss = string_to_bool(self.log_loss)
         else:
             self.log_loss = bool(self.log_loss)
+        if isinstance(self.detach_heads, str):
+            self.detach_heads = string_to_bool(self.detach_heads)
+        else:
+            self.detach_heads = bool(self.detach_heads)
 
 
 @dataclass
@@ -869,6 +875,7 @@ class EngineConfig:
             "enable_mtp",
             "mtp_loss_scaling_factor",
             "mtp_log_loss",
+            "mtp_detach_heads",
             "loss_chunk",
             "enable_chunk_loss",
             "loss_chunk_size",
@@ -939,6 +946,8 @@ class EngineConfig:
             mtp_d["loss_scaling_factor"] = d["mtp_loss_scaling_factor"]
         if "mtp_log_loss" in d:
             mtp_d["log_loss"] = d["mtp_log_loss"]
+        if "mtp_detach_heads" in d:
+            mtp_d["detach_heads"] = d["mtp_detach_heads"]
         if mtp_d.get("loss_scaling_factor") is None:
             mtp_d["loss_scaling_factor"] = 0.1
         return MTPConfig(**mtp_d)
@@ -1294,6 +1303,8 @@ def _build_mtp_config(fields: Mapping[str, Any]) -> MTPConfig:
         mtp_d["enabled"] = fields["enable_mtp"]
     if "mtp_loss_scaling_factor" in fields:
         mtp_d["loss_scaling_factor"] = fields["mtp_loss_scaling_factor"]
+    if "mtp_detach_heads" in fields:
+        mtp_d["detach_heads"] = fields["mtp_detach_heads"]
     loss_scaling_factor = mtp_d.get("loss_scaling_factor")
     return MTPConfig(
         enabled=string_to_bool(mtp_d.get("enabled", False)),
@@ -1301,6 +1312,7 @@ def _build_mtp_config(fields: Mapping[str, Any]) -> MTPConfig:
             loss_scaling_factor if loss_scaling_factor is not None else 0.1
         ),
         log_loss=string_to_bool(mtp_d.get("log_loss", False)),
+        detach_heads=mtp_d.get("detach_heads", False),
     )
 
 
