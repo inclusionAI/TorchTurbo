@@ -179,6 +179,7 @@ class MoEV3CausalLMOutputWithPast(ModelOutput):
     router_logits: Optional[tuple[torch.FloatTensor]] = None
     mtp_loss: Optional[torch.FloatTensor] = None
     mtp_logits: Optional[tuple[torch.FloatTensor, ...]] = None
+    mtp_detach_from_backbone: Optional[bool] = None
 
 
 class MoeV3ModelOutputWithPast(MoeModelOutputWithPast):
@@ -1728,4 +1729,5 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
+            mtp_detach_from_backbone=self.config.mtp_detach_from_backbone,
         )

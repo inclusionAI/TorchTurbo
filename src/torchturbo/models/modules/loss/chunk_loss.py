@@ -24,6 +24,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         weight,
         normalizers,
         loss_scaling_factors,
+        weight_grad_masks,
         chunk_size,
         ignore_index,
         loss_scale,
@@ -34,10 +35,18 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         labels = hidden_and_labels[num_inputs:]
         needs = ctx.needs_input_grad
         # Zero-scaled streams retain raw-loss diagnostics without a backward edge.
-        backward_mask = tuple(loss_scaling_factor != 0.0 for loss_scaling_factor in loss_scaling_factors)
-        need_grad_weight = bool(needs[0]) and any(backward_mask)
+        backward_mask = tuple(
+            loss_scaling_factor != 0.0 for loss_scaling_factor in loss_scaling_factors
+        )
+        weight_backward_mask = tuple(
+            loss_scaling_factor != 0.0 and weight_grad
+            for loss_scaling_factor, weight_grad in zip(
+                loss_scaling_factors, weight_grad_masks
+            )
+        )
+        need_grad_weight = bool(needs[0]) and any(weight_backward_mask)
         need_grad_hidden = [
-            bool(needs[6 + i]) and backward_mask[i]
+            bool(needs[7 + i]) and backward_mask[i]
             for i in range(num_inputs)
         ]
 
@@ -88,7 +97,8 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
             normalizer = normalizers[input_idx]
             loss_scaling_factor = loss_scaling_factors[input_idx]
             compute_grads = backward_mask[input_idx] and (
-                need_grad_hidden[input_idx] or need_grad_weight
+                need_grad_hidden[input_idx]
+                or (need_grad_weight and weight_backward_mask[input_idx])
             )
             # TODO: Pass CPU-side chunk-validity metadata so fully ignored
             # chunks can skip projection without synchronizing the NPU.
@@ -120,7 +130,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
                             weight,
                             out=grad_c,
                         )
-                    if need_grad_weight:
+                    if need_grad_weight and weight_backward_mask[input_idx]:
                         ops.matmul_add(
                             grad_weight,
                             grad_linear_output,
@@ -160,8 +170,11 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         if grad_weight is not None:
             grad_weight = grad_weight.to(ctx.weight_dtype)
 
+        # weight, normalizers, scaling factors, weight grad masks, chunk_size,
+        # ignore_index, loss_scale, then N hidden states and N labels.
         return (
             grad_weight,
+            None,
             None,
             None,
             None,
@@ -179,11 +192,17 @@ def chunk_loss(
     lm_head: torch.nn.Module | torch.Tensor,
     normalizers: Sequence[float | torch.Tensor],
     loss_scaling_factors: Sequence[float],
+    weight_grad_masks: Sequence[bool] | None = None,
     loss_scale: Sequence[torch.Tensor] | None = None,
     chunk_size: int = 1024,
     ignore_index: int = -100,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute token-weighted cross entropy in chunks."""
+    """Compute token-weighted cross entropy in chunks.
+
+    Zero-scaled streams are diagnostics-only. ``weight_grad_masks`` can disable
+    shared-weight gradients for individual streams without detaching their
+    hidden-state gradients.
+    """
     if isinstance(lm_head, torch.Tensor):
         weight = lm_head
     elif isinstance(lm_head, torch.nn.Linear):
@@ -205,12 +224,18 @@ def chunk_loss(
     num_inputs = len(hidden_states)
     if num_inputs == 0:
         raise ValueError("at least one LM loss input is required")
+    if weight_grad_masks is None:
+        weight_grad_masks = (True,) * num_inputs
     if not (
-        len(labels) == len(normalizers) == len(loss_scaling_factors) == num_inputs
+        len(labels)
+        == len(normalizers)
+        == len(loss_scaling_factors)
+        == len(weight_grad_masks)
+        == num_inputs
     ):
         raise ValueError(
-            "hidden_states, labels, normalizers and loss_scaling_factors must have "
-            "the same length"
+            "hidden_states, labels, normalizers, loss_scaling_factors and "
+            "weight_grad_masks must have the same length"
         )
 
     for hidden_state, label in zip(hidden_states, labels):
@@ -289,6 +314,7 @@ def chunk_loss(
         weight,
         normalizer_tensor,
         scaling_factors,
+        tuple(weight_grad_masks),
         chunk_size,
         int(ignore_index),
         loss_scale_per_stream,

@@ -1981,6 +1981,11 @@ class FSDP2Backend(BaseBackend):
                 loss_scale=loss_scale,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(hidden_states) - 1)
+            weight_grad_masks = None
+            # Optional output field, same shape as the mtp_logits read below:
+            # absent on models without an MTP tail.
+            if getattr(outputs, "mtp_detach_from_backbone", False):
+                weight_grad_masks = [True] + [False] * (len(hidden_states) - 1)
             (
                 lm_head_weight,
                 hidden_states[0],
@@ -1993,6 +1998,7 @@ class FSDP2Backend(BaseBackend):
                 normalizers=normalizers,
                 loss_scaling_factors=loss_scaling_factors,
                 loss_scale=shifted_loss_scale,
+                weight_grad_masks=weight_grad_masks,
                 chunk_size=self.config.loss_chunk.chunk_size,
             )
             # The anchor is always zero. It only requires grad when the main

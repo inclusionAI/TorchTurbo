@@ -52,6 +52,10 @@ class CheckpointInfo:
 
 
 class BaseWeightConverter:
+    # Derived checkpoint export views (e.g. mtp_draft_view) declared by a
+    # model-specific converter; the saver rebuilds them from the new export.
+    DERIVED_VIEW_SPECS: tuple[str, ...] = ()
+
     def __init__(self, model, parallel_context, model_path):
         config = model.config
         ep_info = parallel_context["ep"]

@@ -40,6 +40,7 @@ def test_bailing_standard_forward_returns_main_and_mtp_hidden_states():
         output_router_logits=False,
         use_return_dict=True,
         vocab_size=7,
+        mtp_detach_from_backbone=False,
     )
     model.model = _Backbone()
     model.lm_head = nn.Linear(3, 7, bias=False, dtype=torch.bfloat16)

@@ -30,9 +30,13 @@ from .modeling_bailing_moe_v3_vl import (
     Qwen3VLMoeVisionRotaryEmbedding,
 )
 
-
 class BailingVLWeightConverter(BailingV3WeightConverter):
     """Convert Bailing experts using the nested language configuration."""
+
+    # Saver-side declaration source for derived export views: the converter
+    # travels with weight_saver, so the saver rebuilds the view from the
+    # class attribute.
+    DERIVED_VIEW_SPECS = ("mtp_draft_view",)
 
     def __init__(
         self,
