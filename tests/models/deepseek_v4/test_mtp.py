@@ -3,14 +3,18 @@
 import importlib
 import json
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+from torch.distributed.fsdp import fully_shard
 from torch.utils.checkpoint import checkpoint
 
+from tests.engine.backends.fsdp2.test_activation_checkpointing import cpu_mesh, mixed_precision_backend
+from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.models.deepseek_v4 import model as turbo_model
 from torchturbo.models.deepseek_v4 import modeling_deepseek_v4 as dsv4
 from torchturbo.models.deepseek_v4 import mtp as dspark_mtp
@@ -22,6 +26,7 @@ from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
+from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
 
 from .test_packed_inputs import (
@@ -503,3 +508,37 @@ def test_sp_dspark_loss_and_gradients_match_single_rank(tmp_path, block_size, wi
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("checkpoint_head", [False, True])
+@pytest.mark.parametrize("draft_only", [False, True])
+def test_reentrant_mtp_with_shared_fsdp_head_matches_eager(
+    cpu_mesh, checkpoint_head, draft_only,
+):
+    reference = _make_mtp_model()
+    sharded = _make_mtp_model()
+    ac = mixed_precision_backend(use_reentrant=True)
+    stages = {str(i): FSDPPlanSpec(activation_checkpoint=True) for i in range(len(sharded.mtp))}
+    FSDP2Backend._apply_activation_checkpointing(
+        ac, sharded.mtp, SimpleNamespace(modules=stages)
+    )
+    if checkpoint_head:
+        FSDP2Backend._apply_activation_checkpointing(
+            ac, sharded.head, SimpleNamespace(modules={"": FSDPPlanSpec(activation_checkpoint=True)})
+        )
+    for stage in sharded.mtp:
+        fully_shard(stage, mesh=cpu_mesh)
+    fully_shard(sharded.head, mesh=cpu_mesh, reshard_after_forward=False)
+    fully_shard(sharded, mesh=cpu_mesh, reshard_after_forward=False)
+
+    input_ids = torch.arange(1, 9).unsqueeze(0)
+    for model in (reference, sharded):
+        outputs = model(input_ids=input_ids)
+        streams = outputs.mtp_logits if draft_only else [outputs.logits, *outputs.mtp_logits]
+        sum(logits.square().mean() for logits in streams).backward()
+
+    for (name, param), (_, ref_param) in zip(sharded.named_parameters(), reference.named_parameters(), strict=True):
+        if ref_param.grad is None:
+            assert param.grad is None, name
+        else:
+            torch.testing.assert_close(param.grad.to_local(), ref_param.grad, msg=name)
