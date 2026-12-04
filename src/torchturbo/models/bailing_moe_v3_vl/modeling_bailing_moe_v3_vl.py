@@ -262,6 +262,30 @@ class BailingMoeV3RMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
+def _rms_norm_with_autograd(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """Use the differentiable RMSNorm formula for the MTP tail."""
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.to(torch.float32)
+    variance = hidden_states.pow(2).mean(-1, keepdim=True)
+    hidden_states = hidden_states * torch.rsqrt(variance + module.variance_epsilon)
+    return module.weight * hidden_states.to(input_dtype)
+
+
+class BailingMoeV3MTPRMSNorm(BailingMoeV3RMSNorm):
+    """RMSNorm for the MTP tail that keeps the differentiable formula.
+
+    on_parallelized monkey-patches the base class forward to the fused
+    ops.rms_norm kernel; this subclass pins the plain differentiable
+    formula for the MTP norms so the MTP head training path is
+    independent of that patch.
+    """
+
+    forward = _rms_norm_with_autograd
+
+
 class BailingMoeV3GroupRMSNorm(nn.Module):
     def __init__(
         self, hidden_size: int, group_norm_size: int, eps: float = 1e-6
@@ -1698,13 +1722,13 @@ class BailingMoeV3MTPLayer(nn.Module):
     def __init__(self, config: BailingMoeV3Config, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        self.input_layernorm = BailingMoeV3RMSNorm(
+        self.input_layernorm = BailingMoeV3MTPRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.enorm = BailingMoeV3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.enorm = BailingMoeV3MTPRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
-        self.post_attention_layernorm = BailingMoeV3RMSNorm(
+        self.post_attention_layernorm = BailingMoeV3MTPRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
         self.attention = BailingMoeV3MultiLatentAttention(
@@ -1712,8 +1736,8 @@ class BailingMoeV3MTPLayer(nn.Module):
         )
         self.mlp = BailingMoeV3SparseMoeBlock(config, layer_idx=layer_idx)
 
-        self.hnorm = BailingMoeV3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.final_layernorm = BailingMoeV3RMSNorm(
+        self.hnorm = BailingMoeV3MTPRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.final_layernorm = BailingMoeV3MTPRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
 
@@ -1953,6 +1977,7 @@ class BailingMoeV3VLCausalLMOutputWithPast(ModelOutput):
     mtp_hidden_states: Optional[tuple[torch.Tensor, ...]] = None
     mtp_logits: Optional[tuple[torch.Tensor, ...]] = None
     mtp_loss: Optional[tuple[torch.Tensor, ...]] = None
+    mtp_detach_from_backbone: Optional[bool] = None
 
 
 @add_start_docstrings(
@@ -2250,9 +2275,17 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         hidden_states = main_hidden_states
         if output_hidden_states:
             all_hidden_states += (main_hidden_states,)
+        if self.config.mtp_detach_from_backbone:
+            hidden_states = hidden_states.detach()
+            if self.training and torch.is_grad_enabled():
+                # Reentrant checkpointing needs a differentiable leaf that
+                # has no autograd edge back to the backbone.
+                hidden_states.requires_grad_(True)
         mtp_hidden_states = []
         for index, layer in enumerate(self.layers[self.config.num_hidden_layers :]):
             shifted_embeds = self.word_embeddings(mtp_shifted_input_ids[index])
+            if self.config.mtp_detach_from_backbone:
+                shifted_embeds = shifted_embeds.detach()
             if self.gradient_checkpointing and self.training:
                 outputs = self._gradient_checkpointing_func(
                     layer.__call__, shifted_embeds, hidden_states, **layer_kwargs
@@ -2838,9 +2871,16 @@ class BailingMoeV3VLForConditionalGeneration(
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         mtp_hidden_states = outputs.mtp_hidden_states
-        mtp_logits = tuple(
-            self.lm_head(hidden[:, slice_indices, :]) for hidden in mtp_hidden_states
-        )
+        if self.config.text_config.mtp_detach_from_backbone:
+            # Shared lm_head must not take MTP gradients when detached.
+            mtp_logits = tuple(
+                F.linear(hidden[:, slice_indices, :], self.lm_head.weight.detach())
+                for hidden in mtp_hidden_states
+            )
+        else:
+            mtp_logits = tuple(
+                self.lm_head(hidden[:, slice_indices, :]) for hidden in mtp_hidden_states
+            )
         loss = None
         mtp_losses = None
         if labels is not None:
@@ -2871,6 +2911,7 @@ class BailingMoeV3VLForConditionalGeneration(
             mtp_hidden_states=mtp_hidden_states,
             mtp_logits=mtp_logits,
             mtp_loss=mtp_losses,
+            mtp_detach_from_backbone=self.config.text_config.mtp_detach_from_backbone,
         )
 
     def prepare_inputs_for_generation(

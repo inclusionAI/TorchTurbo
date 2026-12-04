@@ -87,6 +87,7 @@ class BailingMoeV3Config(PretrainedConfig):
         use_qk_norm: bool = True,
         num_nextn_predict_layers: int = 0,
         mtp_loss_scaling_factor: float = 0.0,
+        mtp_detach_from_backbone: bool = False,
         moe_router_enable_expert_bias: bool = True,
         routed_scaling_factor: float = 1.0,
         layer_group_size: int | list[int] = 5,
@@ -128,6 +129,7 @@ class BailingMoeV3Config(PretrainedConfig):
         self.output_dropout = output_dropout
         self.num_nextn_predict_layers = num_nextn_predict_layers
         self.mtp_loss_scaling_factor = mtp_loss_scaling_factor
+        self.mtp_detach_from_backbone = mtp_detach_from_backbone
         self.initializer_range = initializer_range
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
