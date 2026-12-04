@@ -1,6 +1,7 @@
 #!/bin/bash
 # Qwen4-35B-A3B (model_type=qwen4_moe) SFT with TorchTurbo via ms-swift.
 #
+# Install dependencies with: bash scripts/runs/qwen4_moe/install_swift_deps.sh
 # Use a Swift cached text dataset prepared for the qwen3_5 template.
 # The Qwen4-native reasoning and tool-call fields need a separate template.
 # Set MODEL, CACHED_DATASET, MASTER_ADDR and NODE_RANK on each node.
@@ -37,7 +38,6 @@ OUTPUT_DIR=${OUTPUT_DIR:-"${REPO_ROOT}/outputs/qwen4-35b-a3b/swift_text_sft_node
 LOG_FILE="${OUTPUT_DIR}/log-${NODE_RANK}.txt"
 
 source "${ASCEND_TOOLKIT_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
-"${PYTHON}" -m pip install xgrammar
 
 export HCCL_CONNECT_TIMEOUT=7200
 export HCCL_EXEC_TIMEOUT=7200
