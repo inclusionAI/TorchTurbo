@@ -1029,7 +1029,6 @@ def resolve_dp_rebalance_plan(
     dp_rebalance: DPRebalanceConfig,
     *,
     model: Any | None = None,
-    gbs: int | None,
     dp_size: int,
     batch_size: int,
     rank_block: int,
@@ -1037,7 +1036,7 @@ def resolve_dp_rebalance_plan(
     allow_repack: bool = True,
 ) -> tuple[Any, StepRebalancePlanner | None]:
     """Build the dataset view and per-step planner used for DP rebalance."""
-    if not dp_rebalance.active or gbs is None or dp_size <= 1 or batch_size <= 0:
+    if not dp_rebalance.active or dp_size <= 1 or batch_size <= 0:
         return dataset, None
     if rank_block % batch_size:
         logger.warning_rank0(

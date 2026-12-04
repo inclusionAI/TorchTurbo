@@ -955,7 +955,6 @@ class TorchTurboEngine:
         dataset: Any,
         *,
         batch_size: int,
-        gbs: int | None,
         dp_size: int,
         dp_rank: int,
         rank_block: int,
@@ -971,7 +970,6 @@ class TorchTurboEngine:
             dataset,
             self.config.dp_rebalance,
             model=getattr(self, "model", None),
-            gbs=gbs,
             dp_size=dp_size,
             batch_size=batch_size,
             rank_block=rank_block,
@@ -1042,7 +1040,6 @@ class TorchTurboEngine:
         dataset, sampler = self._create_sampler(
             dataset,
             batch_size=batch_size,
-            gbs=gbs,
             dp_size=dp_info["dp_size"],
             dp_rank=dp_info["dp_rank"],
             rank_block=rank_block,
