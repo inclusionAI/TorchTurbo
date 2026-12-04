@@ -168,8 +168,7 @@ class Glm5NextTextConfig(PretrainedConfig):
             raise ValueError(
                 "Only mHC and compressed k-pool GLM-5.3-Flash checkpoints are supported"
             )
-        for key, value in values.items():
-            setattr(self, key, value)
+        super().update(values)
         super().__init__(**values)
 
 
@@ -211,8 +210,7 @@ class Glm5NextVisionConfig(PretrainedConfig):
             or values["hidden_size"] // values["num_heads"] % 4
         ):
             raise ValueError("Vision head dimension must be divisible by four")
-        for key, value in values.items():
-            setattr(self, key, value)
+        super().update(values)
         super().__init__(**values)
 
 
@@ -248,6 +246,5 @@ class Glm5NextConfig(PretrainedConfig):
             elif not isinstance(value, cls):
                 value = cls(**value.to_dict())
             values[key] = value
-        for key, value in values.items():
-            setattr(self, key, value)
+        super().update(values)
         super().__init__(**values)

@@ -63,18 +63,15 @@ def _mhc_pre_unsupported_reason(x, phi, alpha, bias, hc_mult, num_iters):
     return None
 
 
-def npu_mhc_pre(self, hidden, kind):
-    phi = getattr(self, f"hc_{kind}_fn")
-    alpha = getattr(self, f"hc_{kind}_scale")
-    bias = getattr(self, f"hc_{kind}_base")
+def npu_mhc_pre(self, hidden, weight, bias, scale):
     reason = _mhc_pre_unsupported_reason(
-        hidden, phi, alpha, bias, self.hc_mult, self.hc_sinkhorn_iters
+        hidden, weight, scale, bias, self.hc_mult, self.hc_sinkhorn_iters
     )
     if reason is None:
         dispatcher = get_ops()
         if "mhc_pre_sinkhorn_premix" not in dispatcher.overrides:
             if dispatcher.default_policy is OpPolicy.NATIVE:
-                return self._glm5_reference_pre(hidden, kind)
+                return self._glm5_reference_pre(hidden, weight, bias, scale)
             if (
                 dispatcher.default_policy is OpPolicy.AUTO
                 and not has_mhc_pre_sinkhorn_premix()
@@ -82,11 +79,11 @@ def npu_mhc_pre(self, hidden, kind):
                 reason = "fused mHC premix forward/backward operators are unavailable"
     if reason is not None:
         logger.warning_rank0_once("GLM-5.3-Flash mHC pre fallback: %s", reason)
-        return self._glm5_reference_pre(hidden, kind)
+        return self._glm5_reference_pre(hidden, weight, bias, scale)
     # Once selected, propagate execution errors instead of silently changing
     # computation paths during training or checkpoint recomputation.
     collapsed, post, comb, _ = ops.mhc_pre_sinkhorn_premix(
-        hidden, phi, alpha, bias, None, self.hc_mult, self.hc_sinkhorn_iters,
+        hidden, weight, scale, bias, None, self.hc_mult, self.hc_sinkhorn_iters,
         hc_eps=self.hc_eps, norm_eps=self.hc_norm_eps,
     )
     logger.info_rank0_once("GLM-5.3-Flash using fused NPU mhc_pre_sinkhorn_premix")
@@ -302,10 +299,8 @@ def _kda_forward(self, hidden_states, segments, attention_mask=None, position_id
         hidden_states.device,
     )
     qkv = [
-        getattr(self, name + "_proj")(hidden_states).view(
-            b, local_t, self.num_heads, d
-        )
-        for name in ("q", "k", "v")
+        proj(hidden_states).view(b, local_t, self.num_heads, d)
+        for proj in (self.q_proj, self.k_proj, self.v_proj)
     ]
     raw_gate = self.f_b_proj(self.f_a_proj(hidden_states)).view(
         b, local_t, self.num_heads, d
@@ -322,11 +317,11 @@ def _kda_forward(self, hidden_states, segments, attention_mask=None, position_id
             and os.environ.get("TORCHTURBO_GLM5_KDA_CONV", "varlen") == "varlen"
         )
         conv_inputs = []
-        for name, value in zip(("q", "k", "v"), qkv):
+        for conv, value in zip((self.q_conv1d, self.k_conv1d, self.v_conv1d), qkv):
             packed = (
                 value.flatten(0, 1).index_select(0, locations).reshape(1, -1, h * d)
             )
-            weight = getattr(self, name + "_conv1d").weight[first * d : last * d]
+            weight = conv.weight[first * d : last * d]
             if use_varlen:
                 convolved = _kda_varlen_conv(packed, weight, cu_seqlens, cu_cpu)
             else:
@@ -948,14 +943,12 @@ def patch_model(model):
     for module in model.model.language_model.modules():
         # Independent from forward patches, including activation checkpoint's
         # wrapper: the original layer forward dynamically calls self._pre.
-        if isinstance(module, Glm5NextTextDecoderLayer) and not hasattr(
-            module, "_glm5_reference_pre"
+        if (
+            isinstance(module, Glm5NextTextDecoderLayer)
+            and module._glm5_reference_pre is None
         ):
             module._glm5_reference_pre = module._pre
             module._pre = types.MethodType(npu_mhc_pre, module)
-        if hasattr(module, "_glm5_reference_forward"):
-            continue
-        forward = None
         if isinstance(module, Glm5NextTextRMSNorm):
             forward = npu_rms_norm_forward
         elif isinstance(module, Glm5NextTextRMSNormGated):
@@ -964,6 +957,8 @@ def patch_model(model):
             forward = npu_kda_forward
         elif isinstance(module, Glm5NextTextAttention):
             forward = npu_dsa_forward
-        if forward is not None:
+        else:
+            continue
+        if module._glm5_reference_forward is None:
             module._glm5_reference_forward = module.forward
             module.forward = types.MethodType(forward, module)

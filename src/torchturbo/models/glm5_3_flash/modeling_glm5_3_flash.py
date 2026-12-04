@@ -31,6 +31,8 @@ from .configuration_glm5_3_flash import (
 
 
 class Glm5NextTextRMSNorm(nn.Module):
+    _glm5_reference_forward = None
+
     def __init__(self, hidden_size, eps: float = 1e-06) -> None:
         """
         Glm5NextTextRMSNorm is equivalent to T5LayerNorm
@@ -268,6 +270,8 @@ class Glm5NextTextForgetGate(nn.Module):
 
 
 class Glm5NextTextRMSNormGated(nn.Module):
+    _glm5_reference_forward = None
+
     def __init__(self, hidden_size, eps=1e-06, **kwargs) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
@@ -766,6 +770,7 @@ def load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask=Non
 class _SequenceAttention(nn.Module):
     """Instance-scoped SP state, with a real reduction of gathered gradients."""
 
+    _glm5_reference_forward = None
     sp_group = None
     sp_size = 1
     sp_rank = 0
@@ -794,21 +799,23 @@ class Glm5NextTextLinearAttention(_SequenceAttention):
             raise ValueError("GLM-5.3-Flash KDA convolution requires silu activation")
         self.qkv_dim = self.num_heads * self.head_dim
         self.conv_kernel_size = config.linear_conv_kernel_dim
-        for name in ("q_proj", "k_proj", "v_proj"):
-            setattr(self, name, nn.Linear(config.hidden_size, self.qkv_dim, bias=False))
-        for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
-            setattr(
-                self,
-                name,
-                nn.Conv1d(
-                    self.qkv_dim,
-                    self.qkv_dim,
-                    self.conv_kernel_size,
-                    groups=self.qkv_dim,
-                    bias=False,
-                    padding=self.conv_kernel_size - 1,
-                ),
+        self.q_proj = nn.Linear(config.hidden_size, self.qkv_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.qkv_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.qkv_dim, bias=False)
+
+        def make_conv() -> nn.Conv1d:
+            return nn.Conv1d(
+                self.qkv_dim,
+                self.qkv_dim,
+                self.conv_kernel_size,
+                groups=self.qkv_dim,
+                bias=False,
+                padding=self.conv_kernel_size - 1,
             )
+
+        self.q_conv1d = make_conv()
+        self.k_conv1d = make_conv()
+        self.v_conv1d = make_conv()
         # Keep original checkpoint names rather than HF's forget_gate.* aliases.
         gate = Glm5NextTextForgetGate(config)
         self.f_a_proj, self.f_b_proj = gate.f_a_proj, gate.f_b_proj
@@ -823,9 +830,12 @@ class Glm5NextTextLinearAttention(_SequenceAttention):
         b, t = hidden.shape[:2]
         shape = (b, t, self.num_heads, self.head_dim)
         qkv = []
-        for name in ("q", "k", "v"):
-            x = getattr(self, name + "_proj")(hidden).transpose(1, 2)
-            conv = getattr(self, name + "_conv1d")
+        for proj, conv in (
+            (self.q_proj, self.q_conv1d),
+            (self.k_proj, self.k_conv1d),
+            (self.v_proj, self.v_conv1d),
+        ):
+            x = proj(hidden).transpose(1, 2)
             x = F.conv1d(
                 x.to(conv.weight.dtype),
                 conv.weight,
@@ -1046,6 +1056,8 @@ class Glm5NextTextMoE(nn.Module):
 
 
 class Glm5NextTextDecoderLayer(nn.Module):
+    _glm5_reference_pre = None
+
     def __init__(self, config, layer_idx):
         super().__init__()
         self.block_type = config.layer_types[layer_idx]
@@ -1066,24 +1078,28 @@ class Glm5NextTextDecoderLayer(nn.Module):
         self.post_attention_layernorm = Glm5NextTextRMSNorm(
             config.hidden_size, config.rms_norm_eps
         )
-        for kind in ("attn", "ffn"):
-            hc = Glm5NextTextHyperConnection(config)
-            for part in ("fn", "base", "scale"):
-                self.register_parameter(f"hc_{kind}_{part}", getattr(hc, part))
+        attn_hc = Glm5NextTextHyperConnection(config)
+        self.hc_attn_fn = attn_hc.fn
+        self.hc_attn_base = attn_hc.base
+        self.hc_attn_scale = attn_hc.scale
+        ffn_hc = Glm5NextTextHyperConnection(config)
+        self.hc_ffn_fn = ffn_hc.fn
+        self.hc_ffn_base = ffn_hc.base
+        self.hc_ffn_scale = ffn_hc.scale
         self.hc_mult, self.hc_eps = config.hc_mult, config.hc_eps
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_norm_eps = config.rms_norm_eps
 
-    def _pre(self, hidden, kind):
+    def _pre(self, hidden, weight, bias, scale):
         flat = hidden.flatten(2).float()
         flat = flat * torch.rsqrt(
             flat.square().mean(-1, keepdim=True) + self.hc_norm_eps
         )
-        mixes = F.linear(flat, getattr(self, f"hc_{kind}_fn").float())
+        mixes = F.linear(flat, weight.float())
         n, eps = self.hc_mult, self.hc_eps
         a, z, r = mixes.split([n, n, n * n], dim=-1)
-        ab, zb, rb = getattr(self, f"hc_{kind}_base").float().split([n, n, n * n])
-        sa, sz, sr = getattr(self, f"hc_{kind}_scale").float().unbind()
+        ab, zb, rb = bias.float().split([n, n, n * n])
+        sa, sz, sr = scale.float().unbind()
         pre, post = torch.sigmoid(a * sa + ab) + eps, 2 * torch.sigmoid(z * sz + zb)
         comb = torch.softmax((r * sr + rb).view(*r.shape[:-1], n, n), dim=-1) + eps
         comb = comb / (comb.sum(-2, keepdim=True) + eps)
@@ -1094,7 +1110,9 @@ class Glm5NextTextDecoderLayer(nn.Module):
         return collapsed, post.to(hidden.dtype), comb.to(hidden.dtype)
 
     def forward(self, hidden_states, segments, prev_topk_indices=None):
-        collapsed, post, comb = self._pre(hidden_states, "attn")
+        collapsed, post, comb = self._pre(
+            hidden_states, self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale
+        )
         x = self.input_layernorm(collapsed)
         if self.block_type == "linear_attention":
             x = self.self_attn(x, segments=segments)
@@ -1106,7 +1124,9 @@ class Glm5NextTextDecoderLayer(nn.Module):
         hidden_states = (
             post.unsqueeze(-1) * x.unsqueeze(2) + comb.transpose(-1, -2) @ hidden_states
         )
-        collapsed, post, comb = self._pre(hidden_states, "ffn")
+        collapsed, post, comb = self._pre(
+            hidden_states, self.hc_ffn_fn, self.hc_ffn_base, self.hc_ffn_scale
+        )
         x = self.mlp(self.post_attention_layernorm(collapsed))
         logits = None
         if isinstance(x, tuple):
@@ -1139,14 +1159,18 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         config = getattr(self.config, "text_config", self.config)
         std = config.initializer_range
-        if isinstance(
-            module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.Embedding)
-        ):
+        if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
             nn.init.normal_(module.weight, std=std)
-            if isinstance(module, nn.Embedding) and module.padding_idx is not None:
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, std=std)
+            if module.padding_idx is not None:
                 with torch.no_grad():
                     module.weight[module.padding_idx].zero_()
-            if getattr(module, "bias", None) is not None:
+        elif isinstance(module, nn.LayerNorm):
+            nn.init.ones_(module.weight)
+            if module.bias is not None:
                 nn.init.zeros_(module.bias)
         elif isinstance(
             module,
@@ -1154,12 +1178,9 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
                 Glm5NextTextRMSNorm,
                 Glm5NextRMSNorm,
                 Glm5NextTextRMSNormGated,
-                nn.LayerNorm,
             ),
         ):
             nn.init.ones_(module.weight)
-            if getattr(module, "bias", None) is not None:
-                nn.init.zeros_(module.bias)
         elif isinstance(module, Glm5NextTextTopkRouter):
             nn.init.normal_(module.weight, std=std)
             nn.init.zeros_(module.e_score_correction_bias)
@@ -1167,10 +1188,13 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
             nn.init.zeros_(module.index_kpool_compress_ape)
             nn.init.ones_(module.index_kpool_compress_gate)
         elif isinstance(module, Glm5NextTextDecoderLayer):
-            for kind in ("attn", "ffn"):
-                nn.init.normal_(getattr(module, f"hc_{kind}_fn"), std=0.02)
-                nn.init.zeros_(getattr(module, f"hc_{kind}_base"))
-                nn.init.ones_(getattr(module, f"hc_{kind}_scale"))
+            for weight, bias, scale in (
+                (module.hc_attn_fn, module.hc_attn_base, module.hc_attn_scale),
+                (module.hc_ffn_fn, module.hc_ffn_base, module.hc_ffn_scale),
+            ):
+                nn.init.normal_(weight, std=0.02)
+                nn.init.zeros_(bias)
+                nn.init.ones_(scale)
         elif isinstance(module, Glm5NextTextLinearAttention):
             if module.config.linear_lower_bound is not None:
                 nn.init.zeros_(module.A_log)

@@ -61,7 +61,7 @@ class Glm5NextProcessor(Glm4vProcessor):
             image_processor=image_processor,
             tokenizer=tokenizer,
             video_processor=video_processor,
-            chat_template=getattr(tokenizer, "chat_template", None),
+            chat_template=tokenizer.chat_template,
         )
         if return_unused_kwargs:
             return processor, {}
