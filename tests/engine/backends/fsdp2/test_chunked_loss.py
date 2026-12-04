@@ -14,7 +14,7 @@ from transformers.utils import ModelOutput
 
 from torchturbo.adapters.msswift.inputs_bridging import bridge_swift_inputs
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.config import LossChunkConfig
+from torchturbo.engine.config import LossChunkConfig, MTPConfig
 from torchturbo.models.base import TurboModel
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -32,7 +32,7 @@ def _backend(*, enabled=True, mtp=False, scaling=0.2):
     backend.rank = 0
     backend.config = SimpleNamespace(
         loss_chunk=LossChunkConfig(enabled=enabled),
-        mtp=SimpleNamespace(
+        mtp=MTPConfig(
             enabled=mtp,
             loss_scaling_factor=scaling,
             log_loss=False,

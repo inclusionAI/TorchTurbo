@@ -538,6 +538,7 @@ class DeepseekV4MTPForwarder:
         output_hidden_states=None,
         return_dict=None,
         cu_seq_lens_q: Optional[torch.Tensor] = None,
+        mtp_detach_heads: bool = False,
         **kwargs,
     ):
         mtp = model._modules.get("mtp")
@@ -559,6 +560,8 @@ class DeepseekV4MTPForwarder:
                 cu_seq_lens_q=cu_seq_lens_q,
                 **kwargs,
             )
+
+        assert not mtp_detach_heads, "DeepSeek-V4 MTP/DSpark does not support mtp.detach_heads"
 
         if position_ids is None:
             local_length = input_ids.size(1)

@@ -1,7 +1,7 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType, MethodType
 from typing import Any, Optional
@@ -49,7 +49,7 @@ from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
 from ...backend_registry import register_backend
-from ...config import EngineConfig
+from ...config import EngineConfig, ParameterGroup
 from ...distributed import assert_finite, init_process_group_if_needed
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
@@ -89,6 +89,11 @@ class _FSDPUnit:
 class _ResolvedFSDPPlan:
     modules: Mapping[str, FSDPPlanSpec]
     parameters: Mapping[str, FSDPPlanSpec]
+
+
+class _NoopLMHead(nn.Identity):
+    def forward(self, input: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+        return input
 
 
 def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
@@ -1137,7 +1142,7 @@ class FSDP2Backend(BaseBackend):
         parent = model.get_submodule(parent_name)
 
         # Shadow the attribute without changing its FSDP module registration.
-        object.__setattr__(parent, name, nn.Identity())
+        object.__setattr__(parent, name, _NoopLMHead())
         try:
             outputs = model(**forward_inputs)
         finally:
@@ -1648,7 +1653,35 @@ class FSDP2Backend(BaseBackend):
         self.device_runtime.synchronize()  # D2H complete; chunk_dev freed on return
 
     @torch.no_grad()
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
+    def clip_grad_norm_(
+        self,
+        parameters: Iterable[nn.Parameter],
+        max_norm: float = 1.0,
+        norm_type: float = 2.0,
+        model: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """Clip detached MTP predictors separately and return the main model norm."""
+        mtp_param_ids = set()
+        if self.config.mtp.enabled and self.config.mtp.detach_heads and model is not None:
+            mtp_param_ids = {
+                id(param) for _, param in model.get_parameter_groups().get(ParameterGroup.MTP, ())
+            }
+        if not mtp_param_ids:
+            return self._clip_grad_norm_group(parameters, max_norm, norm_type)
+        main_params = []
+        mtp_params = []
+        for param in parameters:
+            if id(param) in mtp_param_ids:
+                mtp_params.append(param)
+            else:
+                main_params.append(param)
+
+        main_norm = self._clip_grad_norm_group(main_params, max_norm, norm_type)
+        if mtp_params:
+            self._clip_grad_norm_group(mtp_params, max_norm, norm_type)
+        return main_norm
+
+    def _clip_grad_norm_group(self, parameters, max_norm, norm_type):
         offload = self.fsdp_config.cpu_offload
         params = []
         grads = []
@@ -1774,6 +1807,15 @@ class FSDP2Backend(BaseBackend):
 
         use_chunked_loss = self.config.loss_chunk.enabled and model.training
         mtp_loss_scaling_factor = self.config.mtp.loss_scaling_factor
+        detach_heads = (
+            self.config.mtp.enabled
+            and self.config.mtp.detach_heads
+            and model.training
+            and torch.is_grad_enabled()
+        )
+        if detach_heads:
+            inputs["mtp_detach_heads"] = True
+
         outputs, chunk_hidden_states = self._forward_for_lm_loss(
             model,
             inputs,
@@ -1793,6 +1835,7 @@ class FSDP2Backend(BaseBackend):
             num_items_in_batch=num_items_in_batch,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             loss_scale=loss_scale,
+            detach_heads=detach_heads,
         )
         if dspark_loss_fn is not None:
             outputs.dspark_loss_fn = None
@@ -1965,6 +2008,7 @@ class FSDP2Backend(BaseBackend):
         mtp_loss_scaling_factor: float,
         cu_seq_lens: torch.Tensor | None = None,
         loss_scale: torch.Tensor | None = None,
+        detach_heads: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Compute the total and per-stream LM losses with sequence parallelism."""
         if chunk_hidden_states is not None:
@@ -1986,15 +2030,29 @@ class FSDP2Backend(BaseBackend):
                 hidden_states[0],
                 loss_anchor,
             ) = self._prepare_chunk_loss_lm_head(model, hidden_states[0])
-            total_loss, component_losses = chunk_loss(
-                hidden_states,
-                shifted_labels,
-                lm_head=lm_head_weight,
-                normalizers=normalizers,
-                loss_scaling_factors=loss_scaling_factors,
-                loss_scale=shifted_loss_scale,
-                chunk_size=self.config.loss_chunk.chunk_size,
-            )
+
+            def compute_chunk_loss(
+                streams: slice, weight: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return chunk_loss(
+                    hidden_states[streams],
+                    shifted_labels[streams],
+                    lm_head=weight,
+                    normalizers=normalizers[streams],
+                    loss_scaling_factors=loss_scaling_factors[streams],
+                    loss_scale=None if shifted_loss_scale is None else shifted_loss_scale[streams],
+                    chunk_size=self.config.loss_chunk.chunk_size,
+                )
+
+            if detach_heads and len(hidden_states) > 1 and mtp_loss_scaling_factor != 0.0:
+                main_loss, main_metrics = compute_chunk_loss(slice(1), lm_head_weight)
+                draft_loss, draft_metrics = compute_chunk_loss(
+                    slice(1, None), lm_head_weight.detach()
+                )
+                total_loss = main_loss + draft_loss
+                component_losses = torch.cat((main_metrics, draft_metrics))
+            else:
+                total_loss, component_losses = compute_chunk_loss(slice(None), lm_head_weight)
             # The anchor is always zero. It only requires grad when the main
             # hidden state is detached, where the wrapped positional input
             # cannot trigger FSDP's callbacks (for example, head-only training).

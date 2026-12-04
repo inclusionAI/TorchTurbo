@@ -328,15 +328,28 @@ docs/runs/
 | Batch size | `--tt_gbs` |
 | 显存 | `--tt_gradient_checkpointing` / `--tt_ac_use_reentrant` / `--tt_cpu_offload` |
 | 预取 | `--tt_prefetch_strategy` / `--tt_prefetch_direction` / `--tt_forward_prefetch_depth` / `--tt_backward_prefetch_depth` |
-| MTP / MoE loss | `--tt_enable_mtp` / `--tt_mtp_loss_scaling_factor` / `--tt_mtp_log_loss` / `--tt_moe_aux_loss_coeff` / `--tt_moe_z_loss_coeff` / `--tt_enable_chunk_loss` / `--tt_loss_chunk_size` |
+| MTP / MoE loss | `--tt_enable_mtp` / `--tt_mtp_loss_scaling_factor` / `--tt_mtp_log_loss` / `--tt_mtp_detach_heads` / `--tt_moe_aux_loss_coeff` / `--tt_moe_z_loss_coeff` / `--tt_enable_chunk_loss` / `--tt_loss_chunk_size` |
 | DeepSeek-V4 DSpark（需开启 MTP 且使用 DSpark checkpoint） | `--tt_enable_dspark` / `--tt_dspark_loss_scaling_factor` / `--tt_dspark_num_anchors` / `--tt_dspark_loss_decay_gamma` / `--tt_dspark_ce_loss_alpha` / `--tt_dspark_l1_loss_alpha` / `--tt_dspark_confidence_loss_alpha` |
 | VLM 冻结 | `--tt_freeze_vision_tower` / `--tt_freeze_multi_modal_projector` / `--tt_freeze_language_model` |
 | 扩散模型（LLaDA2） | `--tt_cap_lambda` / `--tt_bd_mask_low` / `--tt_bd_mask_high` / `--tt_bd_block_size` |
 | Checkpoint | `--tt_hf_export` |
 | 性能分析、指标与日志 | `--tt_profiling` / `--tt_memory_snapshot_steps` / `--tt_log_mfu` / `--tt_card_name` / `--tt_log_level` |
 
+启用 MTP 后，设置 `engine_config.mtp.detach_heads: true` 或传入 `--tt_mtp_detach_heads`（默认 `false`），
+FSDP2 会在计算训练损失时向 `model.forward()` 传入 `mtp_detach_heads=True`。
+模型会将主干隐藏状态和共享词嵌入层的输出从计算图中分离，再传给预测器，并使用分离后的
+`lm_head` 权重计算预测器的 logits。直接调用 `model(..., labels=labels, mtp_detach_heads=True)`
+与 FSDP2 使用常规交叉熵或分块交叉熵训练时的梯度规则相同。主损失训练主干、词嵌入和输出头，
+预测损失只训练预测器。如果 LoRA 显式以 `lm_head` 为目标，常规交叉熵会使用它的适配器。
+分块交叉熵直接读取 `lm_head.weight`，会跳过尚未合并的输出头适配器。
+
+含预测器参数的模型通过 `ParameterGroup.MTP` 暴露这组参数，它与 `ParameterGroup.LANGUAGE_MODEL` 互斥。
+例如，`FreezePolicy.from_list(["mtp"])` 可以单独冻结预测器。开启 `detach_heads` 和梯度裁剪时，
+FSDP2 将预测器参数与主模型参数分别按同一阈值裁剪。
+
 DeepSeek-V4 MTP 和 DSpark 联合训练主干与 draft 模块，包括共享 embedding 和输出 head。
 DSpark 的参考分布保持停止梯度，主干上下文特征允许梯度回传。
+DeepSeek-V4 的 MTP 和 DSpark 均暂不支持 `mtp.detach_heads`。
 
 
 ## 添加新模型

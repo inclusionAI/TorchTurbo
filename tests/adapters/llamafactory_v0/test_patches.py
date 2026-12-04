@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
@@ -95,7 +96,7 @@ def test_run_exp_validates_padding_before_engine_setup(
         patch.revert()
 
 
-def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
+def test_accelerator_uses_engine_optimizer_and_clips_engine_model(monkeypatch):
     calls = []
 
     class Accelerator:
@@ -120,9 +121,11 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
     monkeypatch.setitem(sys.modules, "accelerate", accelerate)
 
     raw_optimizer = object()
+    clip = Mock(return_value=torch.tensor(3.0))
     engine = SimpleNamespace(
         optimizer=raw_optimizer,
-        backend=SimpleNamespace(clip_grad_norm_=lambda *_args: None),
+        model=torch.nn.Linear(2, 1),
+        backend=SimpleNamespace(clip_grad_norm_=clip),
     )
     patch = AcceleratorPatch()
     patch.patch(engine)
@@ -130,6 +133,9 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
         accelerator = Accelerator()
         assert accelerator.prepare_optimizer(raw_optimizer) is raw_optimizer
         assert calls == [(raw_optimizer, False)]
+        parameters = engine.model.parameters()
+        assert accelerator.clip_grad_norm_(parameters, 1.0, norm_type=1) is clip.return_value
+        clip.assert_called_once_with(parameters, 1.0, 1, model=engine.model)
     finally:
         patch.revert()
 

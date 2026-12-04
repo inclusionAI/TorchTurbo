@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 from transformers import PretrainedConfig
 
@@ -248,12 +249,17 @@ class BaseBackend(ABC):
             "(compute_diffusion_loss). Use a backend that implements it, e.g. FSDP2."
         )
 
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
-        """Clip the gradient norm of ``parameters`` in place; return the total norm.
+    def clip_grad_norm_(
+        self,
+        parameters: Iterable[nn.Parameter],
+        max_norm: float = 1.0,
+        norm_type: float = 2.0,
+        model: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """Clip gradients in place and return their pre-clipping norm.
 
-        Default delegates to :func:`torch.nn.utils.clip_grad_norm_`. Distributed
-        backends (e.g. FSDP2 with DTensor / expert-parallel grads) override this
-        with a sharding-aware implementation.
+        The default delegates to :func:`torch.nn.utils.clip_grad_norm_`.
+        Distributed backends can use the model to clip parameter groups separately.
         """
         return nn.utils.clip_grad_norm_(parameters, max_norm, norm_type=norm_type)
 

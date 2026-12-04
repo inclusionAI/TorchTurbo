@@ -127,6 +127,8 @@ engine_config:
   mtp:
     enabled: false
     loss_scaling_factor: 0.1
+    # Restrict MTP loss gradients to the draft layers.
+    detach_heads: false
 
   # DeepSeek-V4 DSpark draft training. Applies only when MTP is enabled and the
   # model config sets dspark_block_size > 0.

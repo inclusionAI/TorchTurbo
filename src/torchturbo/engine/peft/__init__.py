@@ -40,6 +40,8 @@ from __future__ import annotations
 
 from typing import Any, Union
 
+from torch import nn
+
 from ...logging import get_logger
 from .weights import (
     apply_lora_delta,
@@ -93,30 +95,13 @@ def register_grouped_mlp_lora(
 def expand_all_linear_targets(model: Any, peft_config: Any) -> None:
     """Expand ``target_modules="all-linear"`` to include custom module types.
 
-    PEFT's built-in ``_maybe_include_all_linear_layers`` only expands
-    ``"all-linear"`` to ``nn.Linear`` and ``Conv1D`` module names.  Custom
-    modules registered via ``_register_custom_module`` (e.g.
-    :class:`GroupedMLP`) are not ``nn.Linear`` subclasses, so they get
-    missed.
+    PEFT excludes the output head when selecting linear layers on a
+    PreTrainedModel. Add fully qualified names for other registered module
+    types, such as GroupedMLP.
 
-    This function:
-
-    1. Calls PEFT's ``_maybe_include_all_linear_layers`` to expand
-       ``"all-linear"`` into the full set of linear module names.
-    2. Walks the model to find instances of each custom module class
-       registered in ``peft_config._custom_modules``, and appends their
-       short names (e.g. ``"experts"``) to ``peft_config.target_modules``
-       so that PEFT's suffix-matching logic picks them up.
-
-    This is a **no-op** when ``target_modules`` is not ``"all-linear"``
-    or when no custom modules are registered.
-
-    Parameters
-    ----------
-    model : nn.Module
-        The model to scan for custom module instances.
-    peft_config : LoraConfig
-        The LoRA config (modified in-place).
+    Args:
+        model: Model to scan for custom module instances.
+        peft_config: LoRA configuration to update in place.
     """
     # Detect "all-linear" / "all" whether it's the sole string or an
     # element inside a list/set (e.g. target_modules=["all-linear", ...]).
@@ -149,18 +134,12 @@ def expand_all_linear_targets(model: Any, peft_config: Any) -> None:
         peft_config.target_modules = "all-linear"
 
     peft_config = _maybe_include_all_linear_layers(peft_config, model)
-    # peft_config.target_modules is now a set of fully-qualified names
-    # for all nn.Linear / Conv1D modules.  Merge back any pre-existing
-    # extra targets, then append short names for custom module types so
-    # they get matched by PEFT's suffix-matching logic
-    # (key.endswith(f".{target_key}")).
     if extra_targets:
         peft_config.target_modules = set(peft_config.target_modules) | extra_targets
 
-    # Add fully-qualified names for every custom module instance so that
-    # PEFT matches the exact modules we found — not just a short suffix
-    # that could accidentally match an unrelated module with the same name.
     for custom_cls in peft_config._custom_modules:
+        if issubclass(custom_cls, nn.Linear):
+            continue
         for name, module in model.named_modules():
             if isinstance(module, custom_cls):
                 if name not in peft_config.target_modules:
@@ -177,12 +156,12 @@ def apply_peft(
     model: Any,
     peft_config: Union[Any, dict],
 ) -> Any:
-    """Apply PEFT LoRA to a model, with built-in support for GroupedMLP.
+    """Apply PEFT LoRA to a model, with support for LMHead and GroupedMLP.
 
     This is the recommended high-level entry point.  It:
 
     1. Converts a dict config to ``LoraConfig`` if needed.
-    2. Registers the custom ``GroupedMLPLoRA`` handler for ``GroupedMLP``.
+    2. Registers the LoRA handlers for ``LMHead`` and ``GroupedMLP``.
     3. Expands ``target_modules="all-linear"`` to include custom module
        names (e.g. ``"experts"``) that PEFT's built-in expansion would miss,
        since custom modules like GroupedMLP are not ``nn.Linear`` subclasses.
@@ -206,6 +185,9 @@ def apply_peft(
     """
     from peft import LoraConfig, get_peft_model
 
+    from ...models.modules import LMHead
+    from .lora import LMHeadLoRA
+
     if isinstance(peft_config, dict):
         peft_config = LoraConfig(**peft_config)
 
@@ -213,6 +195,7 @@ def apply_peft(
     # targets and the expanded targets saved in checkpoint metadata can name
     # experts without the "all-linear" marker.
     register_grouped_mlp_lora(peft_config)
+    peft_config._register_custom_module({LMHead: LMHeadLoRA})
 
     # Expand "all-linear" to include custom modules like GroupedMLP.
     expand_all_linear_targets(model, peft_config)

@@ -14,7 +14,7 @@ import torch
 from ...logging import get_logger
 logger = get_logger(__name__)
 
-PRESERVE_KEYS = ("input_ids",)
+PRESERVE_KEYS = ("input_ids", "mtp_detach_heads")
 
 
 def _post_process_inputs(inputs: dict[str, Any]) -> dict[str, Any]:

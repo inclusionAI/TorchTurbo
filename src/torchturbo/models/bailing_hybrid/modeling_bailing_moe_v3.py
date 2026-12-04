@@ -51,6 +51,7 @@ try:
 except ImportError:
     def is_torch_fx_available() -> bool:
         return hasattr(torch, "fx")
+from ..modules import LMHead
 from .configuration_bailing_moe_v3 import BailingMoeV3Config
 from transformers.generation.utils import GenerationMixin
 from transformers import modeling_flash_attention_utils as flash_utils
@@ -1355,6 +1356,7 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         output_hidden_states: Optional[bool] = None,
         output_router_logits: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        mtp_detach_heads: bool = False,
         **kwargs,
     ) -> Union[Tuple, MoeV3ModelOutputWithPast]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -1508,9 +1510,11 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         mtp_hidden_states = None
 
         if mtp_layers:
+            hidden_states = hidden_states.detach() if mtp_detach_heads else hidden_states
             for decoder_layer in mtp_layers:
                 input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
                 inputs_embeds = self.word_embeddings(input_ids)
+                inputs_embeds = inputs_embeds.detach() if mtp_detach_heads else inputs_embeds
 
                 if self.gradient_checkpointing and self.training:
                     layer_outputs = self._gradient_checkpointing_func(
@@ -1588,7 +1592,7 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = BailingMoeV3Model(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, bias=False)
         self.num_nextn_predict_layers = config.num_nextn_predict_layers
         self.mtp_loss_scaling_factor = config.mtp_loss_scaling_factor
 
@@ -1629,6 +1633,7 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
         output_router_logits: Optional[bool] = None,
         return_dict: Optional[bool] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        mtp_detach_heads: bool = False,
         **kwargs,
     ) -> Union[Tuple, MoEV3CausalLMOutputWithPast]:
         r"""
@@ -1670,6 +1675,7 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
             return_dict=return_dict,
+            mtp_detach_heads=mtp_detach_heads,
             **kwargs,
         )
 
@@ -1687,11 +1693,9 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
 
         all_mtp_logits = None
         if self.num_nextn_predict_layers > 0:
-            mtp_hidden_states = outputs.mtp_hidden_states
             shift_labels_mtp = None
-            for i in range(self.num_nextn_predict_layers):
-                mtp_hidden_states = mtp_hidden_states[i]
-                mtp_logits = self.lm_head(mtp_hidden_states[:, slice_indices, :]).float()
+            for hidden in outputs.mtp_hidden_states:
+                mtp_logits = self.lm_head(hidden[:, slice_indices, :], detach_weight=mtp_detach_heads).float()
                 if all_mtp_logits is None:
                     all_mtp_logits = []
                 all_mtp_logits.append(mtp_logits)

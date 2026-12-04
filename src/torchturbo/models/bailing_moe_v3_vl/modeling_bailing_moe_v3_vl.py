@@ -64,6 +64,7 @@ from ..bailing_hybrid.naive_kda import (
 from ..bailing_hybrid.naive_kda import (
     naive_recurrent_kda_wrapper as fused_recurrent_kda,
 )
+from ..modules import LMHead
 from .configuration_bailing_moe_v3_vl import (
     BailingMoeV3Config,
     BailingMoeV3VLConfig,
@@ -2129,6 +2130,7 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         mtp_input_ids: torch.Tensor | None = None,
         text_position_ids: torch.Tensor | None = None,
         mtp_shifted_input_ids: tuple[torch.Tensor, ...] | None = None,
+        mtp_detach_heads: bool = False,
         **kwargs: Any,
     ) -> MoeV3ModelOutputWithPast | tuple:
         """Run the language layers on local embeddings and global segment metadata."""
@@ -2247,12 +2249,13 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
             if output_router_logits and outputs[-1] is not None:
                 all_router_logits += (outputs[-1],)
         main_hidden_states = self.norm(hidden_states)
-        hidden_states = main_hidden_states
+        hidden_states = main_hidden_states.detach() if mtp_detach_heads else main_hidden_states
         if output_hidden_states:
             all_hidden_states += (main_hidden_states,)
         mtp_hidden_states = []
         for index, layer in enumerate(self.layers[self.config.num_hidden_layers :]):
             shifted_embeds = self.word_embeddings(mtp_shifted_input_ids[index])
+            shifted_embeds = shifted_embeds.detach() if mtp_detach_heads else shifted_embeds
             if self.gradient_checkpointing and self.training:
                 outputs = self._gradient_checkpointing_func(
                     layer.__call__, shifted_embeds, hidden_states, **layer_kwargs
@@ -2753,7 +2756,7 @@ class BailingMoeV3VLForConditionalGeneration(
                 bias=True,
             ),
         )
-        self.lm_head = nn.Linear(
+        self.lm_head = LMHead(
             config.text_config.hidden_size, config.text_config.vocab_size, bias=False
         )
         self.post_init()
@@ -2810,6 +2813,7 @@ class BailingMoeV3VLForConditionalGeneration(
         video_grid_thw: Optional[torch.LongTensor] = None,
         mm_token_type_ids: Optional[torch.IntTensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        mtp_detach_heads: bool = False,
         **kwargs: Any,
     ) -> Union[Tuple, BailingMoeV3VLCausalLMOutputWithPast]:
         outputs = self.model(
@@ -2824,6 +2828,7 @@ class BailingMoeV3VLForConditionalGeneration(
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             projector=self.linear_proj,
+            mtp_detach_heads=mtp_detach_heads,
             **kwargs,
         )
 
@@ -2839,7 +2844,8 @@ class BailingMoeV3VLForConditionalGeneration(
 
         mtp_hidden_states = outputs.mtp_hidden_states
         mtp_logits = tuple(
-            self.lm_head(hidden[:, slice_indices, :]) for hidden in mtp_hidden_states
+            self.lm_head(hidden[:, slice_indices, :], detach_weight=mtp_detach_heads)
+            for hidden in mtp_hidden_states
         )
         loss = None
         mtp_losses = None

@@ -44,6 +44,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple, logging
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
+from ..modules import LMHead
 from .configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig, Qwen3_5MoeVisionConfig
 
 if is_causal_conv1d_available():
@@ -1516,14 +1517,16 @@ class Qwen3_5MoeMultiTokenPredictor(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         pad_token_id: int = 0,
+        mtp_detach_heads: bool = False,
         **kwargs,
     ) -> list[torch.Tensor]:
         mtp_outputs: list[torch.Tensor] = []
         cur_input_ids = input_ids
-        cur_hidden = hidden_states
+        cur_hidden = hidden_states.detach() if mtp_detach_heads else hidden_states
         for layer in self.layers:
             cur_input_ids = _roll_left_one(cur_input_ids, fill=pad_token_id)
             nxt_embeds = embed_tokens(cur_input_ids)
+            nxt_embeds = nxt_embeds.detach() if mtp_detach_heads else nxt_embeds
 
             normed_embeds = self.pre_fc_norm_embedding(nxt_embeds)
             normed_hidden = self.pre_fc_norm_hidden(cur_hidden)
@@ -2130,7 +2133,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = Qwen3_5MoeTextModel(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, bias=False)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -2234,7 +2237,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
     def __init__(self, config):
         super().__init__(config)
         self.model = Qwen3_5MoeModel(config)
-        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
 
         self.post_init()
 
@@ -2296,6 +2299,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
         mm_token_type_ids: torch.IntTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        mtp_detach_heads: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3_5MoeCausalLMOutputWithPast:
         r"""
@@ -2388,9 +2392,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
                 attention_mask=attention_mask,
                 position_ids=position_ids[0] if position_ids is not None and position_ids.ndim == 3 and position_ids.shape[0] == 4 else position_ids,
                 pad_token_id=int(getattr(self.config.text_config, "pad_token_id", 0) or 0),
+                mtp_detach_heads=mtp_detach_heads,
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(h) for h in mtp_hidden_states]
+            mtp_logits = [self.lm_head(h, detach_weight=mtp_detach_heads) for h in mtp_hidden_states]
 
         loss = None
         if labels is not None:
