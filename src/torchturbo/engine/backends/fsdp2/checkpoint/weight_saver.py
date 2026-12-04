@@ -20,10 +20,15 @@ from torchturbo.engine.utils import is_peft_adapter_param, strip_peft_prefix
 from torchturbo.logging import get_logger
 from torchturbo.models.modules.cpu_resident import CPUResidentParameter
 
-from ....checkpoint.distributed import collective_check, rank_zero_call
+from ....checkpoint.derived_view import rebuild_derived_views
+from ....checkpoint.distributed import (
+    collective_check,
+    rank_zero_call,
+)
 from ....checkpoint.layout import HF_INDEX_FILE, save_json, sync_directory
 
 logger = get_logger(__name__)
+
 
 # Serialized locations of the MTP layer count. Composite configs nest it under
 # their language config (llm_config is an alias of text_config), and Qwen3.5
@@ -118,7 +123,9 @@ class ShardedParamManager:
         # Load checkpoint index for format detection (fused vs per-expert)
         # and metadata preservation. Cached so the file is only read once.
         self._src_weight_map, self._src_metadata = (
-            collective_check(lambda: self._load_index_json(self.src_path))
+            collective_check(
+                lambda: self._load_index_json(self.src_path)
+            )
             if self.src_path is not None else ({}, {})
         )
         self.param_to_filename = self._src_weight_map
@@ -297,10 +304,20 @@ class ShardedParamManager:
             index = json.load(f)
         return index.get("weight_map", {}), index.get("metadata", {})
 
+    def _derived_view_dirnames(self) -> list[str]:
+        """Derived-view directory names declared by the weight converter."""
+        return list(self.param_converter.DERIVED_VIEW_SPECS)
+
     def _copy_non_safetensor_files(self, src_path, dst_path):
-        """Copy all non-safetensor files from source to destination."""
+        """Copy all non-safetensor files from source to destination.
+
+        Declared derived views (e.g. ``mtp_draft_view/``) are skipped: they
+        are rebuilt from the new export by ``rebuild_derived_views`` after the
+        index is published, not recursively copied with stale weights.
+        """
         dst_path = Path(dst_path)
         dst_path.mkdir(parents=True, exist_ok=True)
+        derived = set(self._derived_view_dirnames())
 
         for item in Path(src_path).iterdir():
             if item.is_file():
@@ -309,6 +326,8 @@ class ShardedParamManager:
                     continue
                 shutil.copy2(item, dst_path / item.name)
             elif item.is_dir():
+                if item.name in derived:
+                    continue
                 # Copy directories recursively
                 shutil.copytree(item, dst_path / item.name, dirs_exist_ok=True)
 
@@ -548,7 +567,70 @@ class ShardedParamManager:
             {"metadata": {**self._src_metadata, "total_size": total_size}, "weight_map": final_weight_map},
             str(save_path / HF_INDEX_FILE),
         ))
+        # Derived views declared by the model adapter (e.g. Ling's
+        # mtp_draft_view) are rebuilt from this export instead of copied with
+        # stale weights. Runs on rank zero with the result broadcast on the
+        # control group; any failure raises on every rank, so a save that
+        # cannot produce a consistent view fails loudly here rather than
+        # publishing _SUCCESS with stale drafter weights. required_params
+        # carries the expected MTP layer weights so a save that dropped them
+        # fails instead of skipping validation with an empty sample list.
+        mtp_layer_ids = self._expected_mtp_layer_ids()
+        rank_zero_call(
+            lambda: rebuild_derived_views(
+                self.src_path,
+                save_path,
+                final_weight_map,
+                sample_params=[
+                    name
+                    for layer_id in mtp_layer_ids
+                    if (name := f"model.layers.{layer_id}.eh_proj.weight") in final_weight_map
+                ],
+                required_params=self._expected_mtp_params(),
+                dirnames=self._derived_view_dirnames(),
+            )
+        )
         logger.info_rank0("[save] HF model saved to %s", save_path.absolute())
+
+    def _expected_mtp_layer_ids(self) -> range:
+        """MTP layer ids expected in this export (config-derived, no hardcode).
+
+        Composite configs nest the fields under a language config; drill via
+        the same text_config/llm_config aliases the rest of this file uses.
+        """
+        config = self.config
+        language_config = getattr(config, "text_config", None) or getattr(
+            config, "llm_config", None
+        )
+        if language_config is not None:
+            config = language_config
+        num_layers = int(getattr(config, "num_hidden_layers", 0) or 0)
+        num_nextn = int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        if num_layers <= 0 or num_nextn <= 0:
+            return range(0)
+        return range(num_layers, num_layers + num_nextn)
+
+    def _expected_mtp_params(self) -> list[str]:
+        """Weights the expected MTP layers must contribute to this export.
+
+        The param set is the source index's entries for those layers. Empty
+        when the model has no MTP layers.
+        """
+        prefixes = tuple(
+            f"model.layers.{layer}." for layer in self._expected_mtp_layer_ids()
+        )
+        params = [
+            name
+            for name in self._src_weight_map
+            if name.startswith(prefixes)
+        ]
+        if prefixes and not params:
+            raise RuntimeError(
+                "MTP layers are configured but none of their weights exist in "
+                f"the source checkpoint index (expected prefixes {prefixes}); "
+                "the checkpoint's naming does not match the model config"
+            )
+        return params
 
     def get_local_hf_state_dict(self):
         return self._get_local_hf_state_dict(self.local_params)

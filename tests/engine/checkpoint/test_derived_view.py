@@ -72,3 +72,18 @@ def test_absent_view_dir_is_skipped(tmp_path):
         dirnames=["mtp_draft_view"],
     )
     assert rebuilt == []
+
+
+def test_absent_param_in_shard_header_fails_loud(tmp_path):
+    src = tmp_path / "src"
+    out = tmp_path / "out"
+    src.mkdir()
+    out.mkdir()
+    _write_src_view(src, "mtp_draft_view")
+    _write_main_export(out, {"a.weight": torch.ones(4)})
+
+    with pytest.raises(RuntimeError, match="absent from the"):
+        rebuild_derived_views(
+            src, out, {"ghost.weight": "model-00001-of-00001.safetensors"},
+            dirnames=["mtp_draft_view"],
+        )

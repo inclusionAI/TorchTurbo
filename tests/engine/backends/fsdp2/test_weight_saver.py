@@ -127,7 +127,10 @@ def test_hf_export_copies_the_source_config(tmp_path):
     saver.src_path = source
     saver.processing_class = None
     saver.model = SimpleNamespace(config=config)
+    saver.config = config
+    saver.param_converter = SimpleNamespace(DERIVED_VIEW_SPECS=())
     saver._src_metadata = {}
+    saver._src_weight_map = {}
     export = tmp_path / "export"
     export.mkdir()
     dist.init_process_group(
