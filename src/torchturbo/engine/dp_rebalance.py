@@ -26,7 +26,7 @@ class DPRebalanceConfig:
     """Configuration for attention-cost-aware DP rebalance."""
 
     enabled: bool = False
-    cost_model: str = "none"
+    cost_model: str = "ffd_squares"
     alpha: float | None = None
     beta: float | None = None
     gamma: float | None = None

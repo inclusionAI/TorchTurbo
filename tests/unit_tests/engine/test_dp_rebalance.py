@@ -303,7 +303,7 @@ def test_resolve_plan_atomic_rebalances_without_repack():
 def test_resolve_plan_gate_conditions():
     dataset = RecipePacks()
     base = dict(dp_size=4, batch_size=1, rank_block=4)
-    # disabled / no cost model
+    # disabled
     assert resolve_dp_rebalance_plan(dataset, _config(), **base) == (dataset, None)
     # single DP rank
     assert resolve_dp_rebalance_plan(
@@ -323,6 +323,11 @@ def test_resolve_plan_gate_conditions():
     # tile every optimizer step, so no gbs knowledge is required.
     resolved, planner = resolve_dp_rebalance_plan(
         dataset, _config(enabled=True, cost_model="ffd_squares"), **base
+    )
+    assert planner is not None and resolved is not dataset
+    # enabled alone suffices: the default cost model is ffd_squares.
+    resolved, planner = resolve_dp_rebalance_plan(
+        dataset, _config(enabled=True), **base
     )
     assert planner is not None and resolved is not dataset
 
