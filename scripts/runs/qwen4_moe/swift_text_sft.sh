@@ -37,6 +37,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-"${REPO_ROOT}/outputs/qwen4-35b-a3b/swift_text_sft_node
 LOG_FILE="${OUTPUT_DIR}/log-${NODE_RANK}.txt"
 
 source "${ASCEND_TOOLKIT_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+"${PYTHON}" -m pip install xgrammar
 
 export HCCL_CONNECT_TIMEOUT=7200
 export HCCL_EXEC_TIMEOUT=7200

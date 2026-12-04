@@ -122,8 +122,10 @@ def test_qwen4_moe_swift_registration():
     from swift.model import MODEL_MAPPING
 
     from torchturbo.adapters.msswift import MSSwiftAdapter
-    from torchturbo.models.qwen4_moe.swift_loader import Qwen4MoeLoader
-    from torchturbo.models.qwen4_moe.swift_template import TEMPLATE_TYPE
+    from torchturbo.models.qwen4_moe.swift_template import (
+        NATIVE_MODEL_TYPE,
+        TEMPLATE_TYPE,
+    )
 
     adapter = MSSwiftAdapter()
     adapter.activate()
@@ -131,7 +133,7 @@ def test_qwen4_moe_swift_registration():
         meta = MODEL_MAPPING["turbo_qwen4_moe"]
         assert meta.template == TEMPLATE_TYPE
         assert meta.candidate_templates == [TEMPLATE_TYPE]
-        assert issubclass(meta.loader, Qwen4MoeLoader)
+        assert meta.loader is MODEL_MAPPING[f"turbo_{NATIVE_MODEL_TYPE}"].loader
         assert "tiktoken" in meta.requires
         assert meta.is_multimodal is True
     finally:
@@ -163,28 +165,3 @@ def test_qwen4_moe_export_records_absent_mtp(tmp_path):
     text_config = json.loads(exported.read_text())["text_config"]
     assert text_config["mtp_num_hidden_layers"] == 0
     assert text_config["mtp"]["num_hidden_layers"] == 0
-
-
-def test_qwen4_optional_xgrammar_is_scoped_to_the_tokenizer(tmp_path):
-    pytest.importorskip("swift")
-    from transformers import dynamic_module_utils
-
-    from torchturbo.models.qwen4_moe.swift_loader import _allow_optional_xgrammar
-
-    optional_import = (
-        "import tiktoken\n"
-        "class Qwen4Tokenizer:\n"
-        "    def init_xgrammar(self):\n"
-        "        from xgrammar import TokenizerInfo\n"
-    )
-    tokenizer = tmp_path / "tokenization_qwen4.py"
-    tokenizer.write_text(optional_import)
-    unrelated = tmp_path / "other.py"
-    unrelated.write_text(optional_import)
-    original = dynamic_module_utils.get_imports
-    with _allow_optional_xgrammar(tmp_path):
-        assert dynamic_module_utils.get_imports(tokenizer) == ["tiktoken"]
-        assert "xgrammar" in dynamic_module_utils.get_imports(unrelated)
-        tokenizer.write_text("import xgrammar\n" + optional_import)
-        assert "xgrammar" in dynamic_module_utils.get_imports(tokenizer)
-    assert dynamic_module_utils.get_imports is original
