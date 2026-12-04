@@ -292,7 +292,6 @@ def test_resolve_plan_atomic_rebalances_without_repack():
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=32,
         dp_size=3,
         batch_size=1,
         rank_block=1,
@@ -303,27 +302,29 @@ def test_resolve_plan_atomic_rebalances_without_repack():
 
 def test_resolve_plan_gate_conditions():
     dataset = RecipePacks()
-    base = dict(gbs=32, dp_size=4, batch_size=1, rank_block=4)
+    base = dict(dp_size=4, batch_size=1, rank_block=4)
     # disabled / no cost model
     assert resolve_dp_rebalance_plan(dataset, _config(), **base) == (dataset, None)
-    assert resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), gbs=None, dp_size=4,
-        batch_size=1, rank_block=4,
-    ) == (dataset, None)
     # single DP rank
     assert resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), gbs=32, dp_size=1,
+        dataset, _config(enabled=True, cost_model="ffd_squares"), dp_size=1,
         batch_size=1, rank_block=4,
     ) == (dataset, None)
     # rank_block must contain whole microbatches
     assert resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), gbs=32, dp_size=4,
+        dataset, _config(enabled=True, cost_model="ffd_squares"), dp_size=4,
         batch_size=3, rank_block=4,
     ) == (dataset, None)
     # dataset without recognized capabilities
     assert resolve_dp_rebalance_plan(
         _NoCapsDataset(), _config(enabled=True, cost_model="ffd_squares"), **base
     )[1] is None
+    # legacy layout without tt_gbs is eligible too: rank_block-sized windows
+    # tile every optimizer step, so no gbs knowledge is required.
+    resolved, planner = resolve_dp_rebalance_plan(
+        dataset, _config(enabled=True, cost_model="ffd_squares"), **base
+    )
+    assert planner is not None and resolved is not dataset
 
 
 def test_resolve_plan_recipe_returns_view_planner():
@@ -331,7 +332,6 @@ def test_resolve_plan_recipe_returns_view_planner():
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=32,
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -356,7 +356,6 @@ def test_resolve_plan_capacity_margin_extends_repack_bins():
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
         _config(enabled=True, cost_model="ffd_squares", capacity_margin=20),
-        gbs=32,
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -373,7 +372,6 @@ def test_resolve_plan_failed_window_still_rebalances():
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
         _config(enabled=True, cost_model="ffd_squares", capacity_margin=0),
-        gbs=32,
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -412,7 +410,6 @@ def test_recipe_material_rejects_duplicate_source_rows():
     resolved, planner = resolve_dp_rebalance_plan(
         base,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=32,
         dp_size=4,
         batch_size=1,
         rank_block=2,
@@ -431,7 +428,6 @@ def test_resolve_plan_gates_repack_on_sampler_visibility(
     resolved, planner = resolve_dp_rebalance_plan(
         base,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=32,
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -628,7 +624,6 @@ def test_step_windows_consume_exactly_the_original_data(seed):
     resolved, planner = resolve_dp_rebalance_plan(
         base_dataset,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=12,
         dp_size=4,
         batch_size=1,
         rank_block=3,
@@ -740,7 +735,6 @@ def test_swift_recipe_step_data_invariant_under_repack(epoch):
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
         _config(enabled=True, cost_model="ffd_squares"),
-        gbs=dp_size * rank_block,
         dp_size=dp_size,
         batch_size=batch_size,
         rank_block=rank_block,
@@ -980,7 +974,6 @@ def test_dataloader_workers_see_repacked_recipes(num_workers):
         resolved, planner = resolve_dp_rebalance_plan(
             base_dataset,
             _config(enabled=True, cost_model="ffd_squares"),
-            gbs=4,
             dp_size=2,
             batch_size=1,
             rank_block=2,
