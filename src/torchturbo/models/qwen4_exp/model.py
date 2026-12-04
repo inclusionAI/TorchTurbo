@@ -16,7 +16,10 @@ from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
 from ..modules.attention.gdn import build_gdn_sp_forward
-from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    slice_input_tensor,
+)
 from ..registry import register_model
 from ..weight_converter import FusedExpertWeightConverter
 from .configuration_qwen4_exp import Qwen4ExpConfig
@@ -165,7 +168,10 @@ class TurboQwen4ExpForConditionalGeneration(
         for module in self.modules():
             if isinstance(module, Qwen4ExpTextRMSNorm) and module.group_size is not None:
                 module._norm = MethodType(_group_rms_norm, module)
-        for layer in self.model.language_model.layers:
+        layers = list(self.model.language_model.layers)
+        if self.mtp is not None:
+            layers.extend(self.mtp.layers)
+        for layer in layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)
             if layer.ple is not None:
@@ -266,7 +272,20 @@ class TurboQwen4ExpForConditionalGeneration(
             sp_group, sp_size, sp_rank
         )
 
-        for layer in language_model.layers:
+        layers = list(language_model.layers)
+        if self.mtp is not None:
+            prepare_inputs = MethodType(type(self.mtp)._prepare_inputs, self.mtp)
+
+            def prepare_local_inputs(*args):
+                # Shift before slicing so the last row on each rank can use the next rank's token.
+                return tuple(
+                    slice_input_tensor(tensor, dim=-1, group=sp_group, rank=sp_rank)
+                    for tensor in prepare_inputs(*args)
+                )
+
+            self.mtp._prepare_inputs = prepare_local_inputs if sp_size > 1 else prepare_inputs
+            layers.extend(self.mtp.layers)
+        for layer in layers:
             if layer.layer_type == "linear_attention":
                 linear_attention = layer.linear_attn
                 linear_attention.forward = MethodType(gdn_forward, linear_attention)
