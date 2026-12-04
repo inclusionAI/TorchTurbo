@@ -133,15 +133,19 @@ class TurboQwen4ExpForConditionalGeneration(
     """Qwen4 experimental VLM integrated with TorchTurbo."""
 
     config_class = Qwen4ExpConfig
+    _text_model_cls = Qwen4ExpTextModel
+    _vision_model_cls = Qwen4ExpVisionModel
     base_model_prefix = "model"
     vision_tower_module_names = ("model.visual",)
     multi_modal_projector_module_names = ("model.visual.merger",)
     language_model_module_names = ("model.language_model",)
 
     def __init__(self, config: Qwen4ExpConfig) -> None:
-        AutoModel.register(type(config.text_config), Qwen4ExpTextModel, exist_ok=True)
         AutoModel.register(
-            type(config.vision_config), Qwen4ExpVisionModel, exist_ok=True
+            type(config.text_config), self._text_model_cls, exist_ok=True
+        )
+        AutoModel.register(
+            type(config.vision_config), self._vision_model_cls, exist_ok=True
         )
         # HF rejects flash_attention_2 on every submodel whose class does not
         # advertise support. The vendored dense-mask forward cannot run flash;
