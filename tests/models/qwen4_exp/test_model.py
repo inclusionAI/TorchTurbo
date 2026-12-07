@@ -24,11 +24,11 @@ from torchturbo.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextRMSNormGated,
     Qwen4ExpVisionModel,
 )
-from torchturbo.models.qwen4_exp.qsa import (
-    qsa_attention_forward,
-    qsa_indexer_forward,
-)
+from torchturbo.models.qwen4_exp.qsa import qsa_indexer_forward
 from torchturbo.models.registry import get_model
+from torchturbo.ops import get_ops
+from torchturbo.ops.providers.npu.qsa import NpuFlashQsaAttention, flash_qsa_attention
+from torchturbo.ops.qsa import blocks_to_token_ids
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
 
@@ -128,8 +128,9 @@ def _cpu_qsa_varlen_attention(
 
 
 def _patch_cpu_qsa(monkeypatch) -> None:
+    monkeypatch.setattr(get_ops(), "qsa_attention", NpuFlashQsaAttention())
     monkeypatch.setattr(
-        "torchturbo.models.qwen4_exp.qsa.attention_forward",
+        "torchturbo.ops.providers.npu.qsa.flash_attention_forward",
         _cpu_qsa_varlen_attention,
     )
 
@@ -209,12 +210,11 @@ def test_packed_text_forward_uses_modeling_implementation() -> None:
 
 
 @pytest.mark.parametrize("input_mode", ["keyword", "positional"])
-def test_packed_text_accepts_ids_without_redundant_ple_ids(monkeypatch, input_mode):
+def test_packed_text_accepts_ids_without_redundant_ple_ids(input_mode):
     config = _small_config()
     config.text_config.layer_types = ["full_attention"] * 4
     owner = TurboQwen4ExpForConditionalGeneration(config).eval()
     text = owner.model.language_model
-    _patch_cpu_qsa(monkeypatch)
     ids = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]])
     kwargs = {
         "cu_seq_lens_q": torch.tensor([0, 3, 8], dtype=torch.int32),
@@ -226,12 +226,11 @@ def test_packed_text_accepts_ids_without_redundant_ple_ids(monkeypatch, input_mo
     torch.testing.assert_close(actual.last_hidden_state, expected)
 
 
-def test_packed_text_rejects_embeddings_without_token_ids(monkeypatch):
+def test_packed_text_rejects_embeddings_without_token_ids():
     config = _small_config()
     config.text_config.layer_types = ["full_attention"] * 4
     owner = TurboQwen4ExpForConditionalGeneration(config).eval()
     text = owner.model.language_model
-    _patch_cpu_qsa(monkeypatch)
     embeddings = text.embed_tokens(torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]]))
     kwargs = {
         "cu_seq_lens_q": torch.tensor([0, 3, 8], dtype=torch.int32),
@@ -527,12 +526,11 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
     current = {}
 
     def select(
-        indexer, hidden, positions, lengths, *, sp_group, sp_size, sp_rank, return_blocks
+        indexer, hidden, positions, lengths, *, sp_group, sp_size, sp_rank
     ):
         assert sp_group is current["group"]
         assert sp_size == current["size"]
         assert sp_rank == sp_size - 1
-        assert return_blocks
         calls.append("indexer")
         return torch.zeros(1, 4, 1, dtype=torch.int32)
 
@@ -557,8 +555,7 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
     monkeypatch.setattr(qsa, "qsa_indexer_forward", select)
     monkeypatch.setattr(qsa, "all_gather_sp_with_grad_reduce", gather)
     monkeypatch.setattr(
-        qsa, "get_ops_or_none",
-        lambda: SimpleNamespace(overrides={"qsa_attention": "example::attention"}, qsa_attention=attend),
+        qsa, "ops", SimpleNamespace(qsa_attention=attend),
     )
     for model, group, size in zip(models, groups, (2, 4)):
         current.update(group=group, size=size)
@@ -620,7 +617,7 @@ def test_qwen4_exp_meta_construction_registers_frozen_table_parameters() -> None
     assert all(not parameter.requires_grad for parameter in parameters.values())
 
 
-def test_latest_modeling_accepts_three_axis_mrope_positions(monkeypatch) -> None:
+def test_latest_modeling_accepts_three_axis_mrope_positions() -> None:
     position_ids = torch.tensor(
         [
             [[0, 1, 2, 0, 1]],
@@ -630,7 +627,6 @@ def test_latest_modeling_accepts_three_axis_mrope_positions(monkeypatch) -> None
     )
 
     model = TurboQwen4ExpForConditionalGeneration(_small_config()).eval()
-    _patch_cpu_qsa(monkeypatch)
     input_ids = torch.tensor([[1, 2, 3, 4, 5]])
     cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
     with torch.no_grad():
@@ -663,7 +659,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
         )
 
     monkeypatch.setattr(
-        "torchturbo.models.qwen4_exp.qsa.attention_forward",
+        "torchturbo.ops.providers.npu.qsa.flash_attention_forward",
         fake_varlen_attention,
     )
     query = torch.randn(1, 4, 4, 8, dtype=torch.double, requires_grad=True)
@@ -673,7 +669,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
         [[[0, -1, -1], [0, 1, -1], [0, 2, 3], [-1, -1, -1]]],
         dtype=torch.int32,
     )
-    output = qsa_attention_forward(
+    output = flash_qsa_attention(
         query,
         key,
         value,
@@ -716,7 +712,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
 def test_qsa_indexer_matches_packed_reference(monkeypatch, query_chunk_size) -> None:
     torch.manual_seed(1)
     monkeypatch.setattr(
-        "torchturbo.models.qwen4_exp.qsa._QSA_INDEXER_QUERY_CHUNK_SIZE",
+        "torchturbo.ops.providers.native.qsa._INDEXER_CHUNK_SIZE",
         query_chunk_size,
     )
     config = _small_config().text_config
@@ -734,12 +730,14 @@ def test_qsa_indexer_matches_packed_reference(monkeypatch, query_chunk_size) -> 
     ).unsqueeze(1)
 
     expected = indexer(hidden_states, (cos, sin), packed_causal, past_key_values=None)
-    token_ids = qsa_indexer_forward(indexer, hidden_states, (cos, sin), cu_seqlens)
+    blocks = qsa_indexer_forward(indexer, hidden_states, (cos, sin), cu_seqlens)
+    assert blocks.shape == (1, 26, indexer.block_topk)
+    token_ids = blocks_to_token_ids(
+        blocks, cu_seqlens, query_offset=0, block_size=indexer.compress_ratio,
+    )
 
     assert token_ids.dtype == torch.int32
     assert token_ids.shape == (1, 26, indexer.token_budget + indexer.compress_ratio - 1)
-    valid = token_ids >= 0
-    assert not (~valid[..., :-1] & valid[..., 1:]).any()
     actual = _token_ids_to_mask(token_ids, hidden_states.shape[1])
     torch.testing.assert_close(actual, expected)
     assert not (actual & ~packed_causal).any()
@@ -802,10 +800,9 @@ def test_qwen4_exp_rebuilds_meta_rotary_buffers(monkeypatch) -> None:
     assert model.model.visual.rotary_pos_emb.inv_freq.device.type == "cpu"
 
 
-def test_qwen4_exp_text_sft_forward_backward(monkeypatch) -> None:
+def test_qwen4_exp_text_sft_forward_backward() -> None:
     torch.manual_seed(1)
     model = TurboQwen4ExpForConditionalGeneration(_small_config()).float().train()
-    _patch_cpu_qsa(monkeypatch)
     input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
 
     outputs = model(
@@ -833,6 +830,7 @@ def test_qwen4_exp_text_sft_forward_backward(monkeypatch) -> None:
 
 def test_packed_qsa_ple_matches_independent_sequences(monkeypatch) -> None:
     """Packed execution must preserve the semantics of independent samples."""
+    _patch_cpu_qsa(monkeypatch)
     config = _small_config()
     config.text_config.layer_types = ["full_attention"] * 4
 
@@ -849,7 +847,6 @@ def test_packed_qsa_ple_matches_independent_sequences(monkeypatch) -> None:
             reference_embedding = reference_layer.ple.ple_embedding.ngram_embedding
             assert embedding.weight is not reference_embedding.weight
             torch.testing.assert_close(embedding.weight, reference_embedding.weight)
-    _patch_cpu_qsa(monkeypatch)
 
     first = torch.tensor([[11, 12, 13]])
     second = torch.tensor([[21, 22, 23, 24, 25]])

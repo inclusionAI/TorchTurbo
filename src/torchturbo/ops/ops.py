@@ -76,11 +76,6 @@ def get_ops() -> OpDispatcher:
     return _OPS
 
 
-def get_ops_or_none() -> OpDispatcher | None:
-    """Return the active dispatcher, if an engine has configured it."""
-    return _OPS
-
-
 class _OpsProxy:
     def __getattr__(self, name: str):
         return getattr(get_ops(), name)
@@ -92,4 +87,4 @@ class _OpsProxy:
 ops = _OpsProxy()
 
 
-__all__ = ["get_ops", "get_ops_or_none", "get_or_create_ops", "ops"]
+__all__ = ["get_ops", "get_or_create_ops", "ops"]

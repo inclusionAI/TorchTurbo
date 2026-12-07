@@ -11,7 +11,7 @@ from transformers import AutoModel, AutoModelForImageTextToText
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from torchturbo.engine.config import ParameterGroup
-from torchturbo.ops import get_ops_or_none, ops
+from torchturbo.ops import ops
 from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
@@ -34,15 +34,6 @@ from .ple import (
     ple_forward,
 )
 from .qsa import qsa_forward
-
-
-def _group_rms_norm(
-    module: Qwen4ExpTextRMSNorm, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """Normalize each group while leaving learned FP32 scaling to forward."""
-    rows = hidden_states.reshape(-1, module.group_size)
-    weight = hidden_states.new_ones(module.group_size)
-    return ops.rms_norm(rows, weight, module.eps).reshape_as(hidden_states)
 
 
 def _rms_norm_forward(module: Qwen4ExpTextRMSNorm, x: torch.Tensor) -> torch.Tensor:
@@ -169,14 +160,9 @@ class TurboQwen4ExpForConditionalGeneration(
         self.model.visual.register_forward_pre_hook(
             _filter_vision_packing_kwargs, with_kwargs=True
         )
-        dispatcher = get_ops_or_none()
-        overrides = dispatcher.overrides if dispatcher is not None else {}
         for module in self.modules():
             if isinstance(module, Qwen4ExpTextRMSNorm):
-                if "grouped_rms_norm" in overrides:
-                    module.forward = MethodType(_rms_norm_forward, module)
-                elif dispatcher is not None and module.group_size is not None:
-                    module._norm = MethodType(_group_rms_norm, module)
+                module.forward = MethodType(_rms_norm_forward, module)
         for layer in self.model.language_model.layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)

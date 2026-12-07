@@ -14,6 +14,8 @@ from torch.utils.checkpoint import checkpoint
 
 from torchturbo.models.qwen4_exp import qsa
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+from torchturbo.ops import qsa as qsa_ops
+from torchturbo.ops.providers.npu.qsa import flash_qsa_attention
 
 from ..flash_attention_fakes import lazy_flash_attention_kernels, process_flash_kwargs
 from .test_model import _small_config, _token_ids_to_mask
@@ -78,7 +80,7 @@ def flash_calls(monkeypatch):
 
 @pytest.mark.parametrize("input_kind", ["fp32_leaf", "fp32_nonleaf", "bf16_leaf"])
 def test_qsa_autocast_preserves_input_and_parameter_gradients(
-    monkeypatch, flash_calls, input_kind
+    monkeypatch, input_kind
 ) -> None:
     torch.manual_seed(803)
     config = _small_config().text_config
@@ -167,7 +169,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
     )
     # Two queries' worst-case KV expansion fits the budget.
     kv_bytes_per_query = 4 * (2 * 4 + 2 * 4) * query.element_size()
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 2 * kv_bytes_per_query)
+    monkeypatch.setattr(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", 2 * kv_bytes_per_query)
     input_storages = {
         tensor.untyped_storage().data_ptr() for tensor in (query, key, value)
     }
@@ -181,7 +183,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
     with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
         if outer_checkpoint:
             output = checkpoint(
-                qsa.qsa_attention_forward,
+                flash_qsa_attention,
                 query,
                 key,
                 value,
@@ -190,7 +192,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
                 softmax_scale=0.4,
             )
         else:
-            output = qsa.qsa_attention_forward(
+            output = flash_qsa_attention(
                 query,
                 key,
                 value,
@@ -227,7 +229,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
 def test_padding_only_qsa_retains_zero_gradients(flash_calls) -> None:
     inputs = [torch.randn(1, 3, 2, 4, requires_grad=True) for _ in range(3)]
     token_ids = torch.full((1, 3, 4), -1, dtype=torch.int32)
-    output = qsa.qsa_attention_forward(*inputs, token_ids)
+    output = flash_qsa_attention(*inputs, token_ids)
     torch.testing.assert_close(output, torch.zeros_like(output))
     gradients = torch.autograd.grad(output.sum(), inputs)
     for gradient in gradients:
@@ -253,8 +255,8 @@ def test_qsa_preserves_flash_dtype_correction(
     if padding_only:
         token_ids.fill_(-1)
     # Include a separate padding-only chunk as well as padding within a chunk.
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 256)
-    actual = qsa.qsa_attention_forward(
+    monkeypatch.setattr(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", 256)
+    actual = flash_qsa_attention(
         *inputs, token_ids, target_dtype=target_dtype
     )
     reference_inputs = [
@@ -288,9 +290,9 @@ def test_qsa_checkpoint_preserves_dropout_rng(monkeypatch, flash_calls) -> None:
     key = torch.randn(1, 4, 2, 4, dtype=torch.double, requires_grad=True)
     value = torch.randn_like(key, requires_grad=True)
     token_ids = torch.tensor([[[0, -1], [0, 1], [0, 2], [1, 3]]], dtype=torch.int32)
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 1)
+    monkeypatch.setattr(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", 1)
     torch.manual_seed(21)
-    output = qsa.qsa_attention_forward(query, key, value, token_ids, dropout=0.3)
+    output = flash_qsa_attention(query, key, value, token_ids, dropout=0.3)
 
     reference_inputs = [
         tensor.detach().clone().requires_grad_() for tensor in (query, key, value)
@@ -341,8 +343,8 @@ def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> 
         tensor.detach().to(device=device_type, dtype=torch.bfloat16).requires_grad_()
         for tensor in (query, key, value)
     ]
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 4096)
-    actual = qsa.qsa_attention_forward(*device_inputs, token_ids.to(device_type))
+    monkeypatch.setattr(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", 4096)
+    actual = flash_qsa_attention(*device_inputs, token_ids.to(device_type))
     expected = F.scaled_dot_product_attention(
         query.transpose(1, 2),
         key.repeat_interleave(2, dim=2).transpose(1, 2),

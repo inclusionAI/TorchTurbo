@@ -382,6 +382,23 @@ class OpDispatcher:
             impl=impl,
         )
 
+    def grouped_rms_norm(
+        self,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        group_size: int | None = None,
+        zero_centered_weight: bool = False,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Normalize channel groups and scale in FP32 before casting back."""
+        return self._dispatch(
+            "grouped_rms_norm", hidden_states, weight, eps,
+            group_size=group_size, zero_centered_weight=zero_centered_weight,
+            impl=impl,
+        )
+
     def grouped_matmul(
         self,
         x: torch.Tensor,
@@ -566,6 +583,44 @@ class OpDispatcher:
             output_final_state=output_final_state,
             packed_params=packed_params,
             impl=impl,
+        )
+
+    def qsa_indexer_blocks(
+        self,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        *,
+        query_start: int,
+        block_size: int,
+        topk: int,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Select complete blocks for one sample, using -1 for unused slots."""
+        return self._dispatch(
+            "qsa_indexer_blocks", query, keys, query_start=query_start,
+            block_size=block_size, topk=topk, impl=impl,
+        )
+
+    def qsa_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        block_ids: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        dropout: float = 0.0,
+        softmax_scale: float | None = None,
+        target_dtype: torch.dtype | None = None,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Attend to selected packed blocks and the causal tail in BSND layout."""
+        return self._dispatch(
+            "qsa_attention", query, key, value, block_ids, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size, dropout=dropout,
+            softmax_scale=softmax_scale, target_dtype=target_dtype, impl=impl,
         )
 
     def sparse_flash_mla(
