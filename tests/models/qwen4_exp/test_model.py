@@ -129,7 +129,7 @@ def _cpu_qsa_varlen_attention(
 
 def _patch_cpu_qsa(monkeypatch) -> None:
     monkeypatch.setattr(
-        "torchturbo.ops.qsa.flash_attention_forward",
+        "torchturbo.models.qwen4_exp.qsa.attention_forward",
         _cpu_qsa_varlen_attention,
     )
 
@@ -526,7 +526,9 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
     calls = []
     current = {}
 
-    def select(indexer, hidden, positions, lengths, *, sp_group, sp_size, sp_rank, return_blocks):
+    def select(
+        indexer, hidden, positions, lengths, *, sp_group, sp_size, sp_rank, return_blocks
+    ):
         assert sp_group is current["group"]
         assert sp_size == current["size"]
         assert sp_rank == sp_size - 1
@@ -554,7 +556,10 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
 
     monkeypatch.setattr(qsa, "qsa_indexer_forward", select)
     monkeypatch.setattr(qsa, "all_gather_sp_with_grad_reduce", gather)
-    monkeypatch.setattr(qsa, "get_ops_or_none", lambda: SimpleNamespace(qsa_attention=attend))
+    monkeypatch.setattr(
+        qsa, "get_ops_or_none",
+        lambda: SimpleNamespace(overrides={"qsa_attention": "example::attention"}, qsa_attention=attend),
+    )
     for model, group, size in zip(models, groups, (2, 4)):
         current.update(group=group, size=size)
         attention = model.model.language_model.layers[-1].self_attn
@@ -658,7 +663,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
         )
 
     monkeypatch.setattr(
-        "torchturbo.ops.qsa.flash_attention_forward",
+        "torchturbo.models.qwen4_exp.qsa.attention_forward",
         fake_varlen_attention,
     )
     query = torch.randn(1, 4, 4, 8, dtype=torch.double, requires_grad=True)
@@ -711,7 +716,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
 def test_qsa_indexer_matches_packed_reference(monkeypatch, query_chunk_size) -> None:
     torch.manual_seed(1)
     monkeypatch.setattr(
-        "torchturbo.ops.providers.native.qsa._INDEXER_CHUNK_SIZE",
+        "torchturbo.models.qwen4_exp.qsa._QSA_INDEXER_QUERY_CHUNK_SIZE",
         query_chunk_size,
     )
     config = _small_config().text_config

@@ -59,7 +59,7 @@ def test_packed_media_preserves_vision_metadata_and_gradients(
     monkeypatch.setattr(
         "transformers.integrations.flash_attention._flash_attention_forward", _cpu_flash
     )
-    monkeypatch.setattr("torchturbo.ops.qsa.flash_attention_forward", _cpu_flash)
+    monkeypatch.setattr("torchturbo.models.qwen4_exp.qsa.attention_forward", _cpu_flash)
     config = _small_config()
     config.text_config.layer_types = ["full_attention"] * 4
     config.image_token_id, config.video_token_id = 20, 22

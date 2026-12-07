@@ -55,7 +55,7 @@ def _check_full_model_sp(rank, init_file, modality, reentrant):
                 _cpu_flash,
             )
             monkeypatch.setattr(
-                "torchturbo.ops.qsa.flash_attention_forward", _cpu_flash
+                "torchturbo.models.qwen4_exp.qsa.attention_forward", _cpu_flash
             )
             _compare_full_model_sp(rank, modality, reentrant, monkeypatch)
     finally:
