@@ -33,7 +33,14 @@ from .ple import (
     install_ple_prefetch,
     ple_forward,
 )
-from .qsa import qsa_forward
+
+
+def qsa_forward(module: nn.Module, *args: Any, **kwargs: Any) -> Any:
+    return ops.qsa_forward(module, *args, **kwargs)
+
+
+def _rms_norm_forward(module: Qwen4ExpTextRMSNorm, x: torch.Tensor) -> torch.Tensor:
+    return ops.qwen4_rms_norm(module, x)
 
 
 def _group_rms_norm(
@@ -163,8 +170,10 @@ class TurboQwen4ExpForConditionalGeneration(
             _filter_vision_packing_kwargs, with_kwargs=True
         )
         for module in self.modules():
-            if isinstance(module, Qwen4ExpTextRMSNorm) and module.group_size is not None:
-                module._norm = MethodType(_group_rms_norm, module)
+            if isinstance(module, Qwen4ExpTextRMSNorm):
+                module.forward = MethodType(_rms_norm_forward, module)
+                if module.group_size is not None:
+                    module._norm = MethodType(_group_rms_norm, module)
         for layer in self.model.language_model.layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)
