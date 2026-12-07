@@ -20,3 +20,33 @@ class TorchRMSNorm(OpImpl):
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + eps)
         return weight * hidden_states.to(input_dtype)
+
+
+@register_op(
+    op_name="grouped_rms_norm",
+    impl_name="torch_grouped_rms_norm",
+    kind=OpImplKind.NATIVE,
+    priority=0,
+    devices=(),
+)
+class TorchGroupedRMSNorm(OpImpl):
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        group_size: int | None = None,
+        zero_centered_weight: bool = False,
+    ) -> torch.Tensor:
+        """Normalize contiguous channel groups, then scale in FP32."""
+        values = hidden_states.float()
+        if group_size is not None:
+            values = values.unflatten(-1, (-1, group_size))
+        normalized = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + eps)
+        if group_size is not None:
+            normalized = normalized.flatten(-2)
+        scale = weight.float()
+        if zero_centered_weight:
+            scale = 1.0 + scale
+        return (normalized * scale).to(hidden_states.dtype)

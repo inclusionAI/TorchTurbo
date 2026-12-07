@@ -11,7 +11,7 @@ from transformers import AutoModel, AutoModelForImageTextToText
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from torchturbo.engine.config import ParameterGroup
-from torchturbo.ops import ops
+from torchturbo.ops import get_ops_or_none
 from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
@@ -33,23 +33,17 @@ from .ple import (
     install_ple_prefetch,
     ple_forward,
 )
-
-
-def qsa_forward(module: nn.Module, *args: Any, **kwargs: Any) -> Any:
-    return ops.qsa_forward(module, *args, **kwargs)
+from .qsa import qsa_forward
 
 
 def _rms_norm_forward(module: Qwen4ExpTextRMSNorm, x: torch.Tensor) -> torch.Tensor:
-    return ops.qwen4_rms_norm(module, x)
-
-
-def _group_rms_norm(
-    module: Qwen4ExpTextRMSNorm, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """Normalize each group while leaving learned FP32 scaling to forward."""
-    rows = hidden_states.reshape(-1, module.group_size)
-    weight = hidden_states.new_ones(module.group_size)
-    return ops.rms_norm(rows, weight, module.eps).reshape_as(hidden_states)
+    dispatcher = get_ops_or_none()
+    if dispatcher is None:
+        return Qwen4ExpTextRMSNorm.forward(module, x)
+    return dispatcher.grouped_rms_norm(
+        x, module.weight, module.eps, group_size=module.group_size,
+        zero_centered_weight=True,
+    )
 
 
 def _filter_vision_packing_kwargs(
@@ -172,8 +166,6 @@ class TurboQwen4ExpForConditionalGeneration(
         for module in self.modules():
             if isinstance(module, Qwen4ExpTextRMSNorm):
                 module.forward = MethodType(_rms_norm_forward, module)
-                if module.group_size is not None:
-                    module._norm = MethodType(_group_rms_norm, module)
         for layer in self.model.language_model.layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)

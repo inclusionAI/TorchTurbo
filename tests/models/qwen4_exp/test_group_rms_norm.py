@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from torchturbo.models.qwen4_exp import model as model_module
-from torchturbo.models.qwen4_exp.model import _group_rms_norm
+from torchturbo.models.qwen4_exp.model import _rms_norm_forward
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 from torchturbo.ops import OpDispatcher, OpPolicy, registry
 from torchturbo.runtime.cpu import CpuRuntime
@@ -19,7 +19,7 @@ def test_group_norm_keeps_per_group_statistics_and_channel_weights(
     dispatcher = OpDispatcher(
         device_runtime=CpuRuntime(), registry=registry, default_policy=OpPolicy.NATIVE
     )
-    monkeypatch.setattr(model_module, "ops", dispatcher)
+    monkeypatch.setattr(model_module, "get_ops_or_none", lambda: dispatcher)
     torch.manual_seed(761)
     module = Qwen4ExpTextRMSNorm(groups * 16, group_size=16).to(dtype)
     with torch.no_grad():
@@ -31,7 +31,7 @@ def test_group_norm_keeps_per_group_statistics_and_channel_weights(
     gradient = torch.randn_like(value)
     expected = module(value)
     expected_grads = torch.autograd.grad(expected, (value, module.weight), gradient)
-    module._norm = MethodType(_group_rms_norm, module)
+    module.forward = MethodType(_rms_norm_forward, module)
     actual = module(value)
     actual_grads = torch.autograd.grad(actual, (value, module.weight), gradient)
     for result, reference in zip((actual, *actual_grads), (expected, *expected_grads)):

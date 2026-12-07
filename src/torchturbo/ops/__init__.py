@@ -7,7 +7,7 @@ from .base import (
     OpSpec,
 )
 from .dispatcher import OpDispatcher
-from .ops import get_ops, get_or_create_ops, ops
+from .ops import get_ops, get_ops_or_none, get_or_create_ops, ops
 from .plugins import OpBinding
 from .registry import OpRegistry, register_op, registry
 
@@ -20,6 +20,7 @@ __all__ = [
     "OpRegistry",
     "OpSpec",
     "get_ops",
+    "get_ops_or_none",
     "get_or_create_ops",
     "ops",
     "register_op",
