@@ -1,0 +1,81 @@
+python: "3.11"
+
+platforms:
+  cpu:
+    device: cpu
+    runner:
+      capacities: [8]
+      label: ubuntu-22.04-arm
+    images:
+      default:
+        kind: host
+
+  npu-a3:
+    device: npu
+    runner:
+      capacities: [2, 4, 6, 8, 16]
+      label_prefix: linux-aarch64-a3-800i
+    images:
+      cann90:
+        kind: container
+        build:
+          dockerfile: docker/npu/Dockerfile_aarch64
+          platform: linux/arm64
+          revision: 1
+          ci_build_args:
+            GIT_HTTP_USER_AGENT: git/2.56.1
+        publish:
+          ref: swr.cn-north-12.myhuaweicloud.com/ascend/torchturbo_npu:cann9.0.0-a3-base
+
+venvs:
+  default:
+    requirements: [scripts/ci/config/envs/default.txt]
+  qwen4_exp:
+    requirements: [scripts/ci/config/envs/qwen4_exp.txt]
+  lf:
+    requirements: [scripts/ci/config/envs/llamafactory_v0.txt]
+  swift:
+    requirements: [scripts/ci/config/envs/msswift.txt]
+    overrides: ["datasets==5.0.1"]
+  qwen4_exp_swift:
+    requirements: [scripts/ci/config/envs/msswift.txt]
+    overrides: ["datasets==5.0.1"]
+
+tests:
+  pytest:
+    timeout_minutes: {cpu: 40, npu: 90, gpu: 90}
+    overrides:
+      tests/unit_tests/models/bailing_moe_v3_vl/test_lf_image_parity.py:
+        venv: lf
+      tests/unit_tests/models/bailing_moe_v3_vl/test_lf_integration.py:
+        venv: lf
+      tests/unit_tests/models/bailing_moe_v3_vl/test_lf_text_parity.py:
+        venv: lf
+      tests/unit_tests/models/bailing_moe_v3_vl/test_swift_integration.py:
+        venv: swift
+
+  integration:
+    base_suite:
+      timeout_minutes: {cpu: 40, npu: 60, gpu: 60}
+      overrides:
+        bailing_v3/sft_16npu:
+          timeout_minutes: 90
+
+profiles:
+  pull_request:
+    - image: cpu-default
+      pytest_dirs: [engine, adapters]
+      integration_cases: [base_suite/qwen3_5_moe/sft_2cpu]
+
+    - image: npu-a3-cann90
+      pytest_dirs: [engine]
+      integration_cases: [base_suite/qwen3_5_moe/sft_2npu]
+
+  nightly:
+    - image: cpu-default
+      pytest_dirs: [all]
+      integration_cases: [all]
+
+    - image: npu-a3-cann90
+      pytest_dirs: [all]
+      integration_cases: [all]

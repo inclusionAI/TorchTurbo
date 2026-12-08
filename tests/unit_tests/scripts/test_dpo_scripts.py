@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import pytest
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.cpu
+
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load_script(name: str, path: Path):

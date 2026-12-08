@@ -183,7 +183,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path, help="Output directory of a successful run")
     parser.add_argument(
-        "golden", type=Path, help="golden_values_<platform>.json of the case"
+        "golden", type=Path, help="golden_values_<device>.json of the case"
     )
     parser.add_argument(
         "--update-golden",

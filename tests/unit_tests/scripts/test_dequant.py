@@ -10,7 +10,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 SCRIPT_DIR = (
-    Path(__file__).resolve().parents[2] / "scripts" / "dequant"
+    Path(__file__).resolve().parents[3] / "scripts" / "dequant"
 )
 sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -19,6 +19,10 @@ import dequantize  # noqa: E402
 import deepseekv4  # noqa: E402
 import deepseekv4_1  # noqa: E402
 import kimik26  # noqa: E402
+
+
+pytestmark = pytest.mark.cpu
+
 
 
 def _write_index(model_dir: Path, weight_map: dict[str, str]) -> None:

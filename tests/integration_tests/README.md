@@ -37,7 +37,7 @@ abs(actual - golden) <= atol + rtol * abs(golden)
 - `atol`：绝对容差，允许固定大小的误差，主要用于基准接近零的情况。
 - `rtol`：相对容差；`0.001` 表示 0.1%，`0.1` 表示 10%。
 例如 `golden=2`、`atol=1e-5`、`rtol=0.1`，允许的绝对误差为 `0.20001`。容差配置位于 `test_suite/base_suite.py`。
-CPU 要求逐步数值完全一致；NPU 使用近似比较。
+CPU 使用只覆盖 x86/ARM 浮点差异的极小容差；NPU 使用近似比较。
 ## 模型生成
 对新功能或 PR 进行快速端到端验证时，可以使用随机初始化的小模型：当 YAML 未提供模型路径，并配置了 `MODEL_ARGS` 时，`gen_init_checkpoint.py` 会从 TorchTurbo 注册表取得对应模型类，按指定结构在 CPU 上构建并保存权重。初始化使用 `TRAIN_ARGS.seed`。模型配置、seed 和依赖环境固定后，可重复生成完全一致的初始权重。
 下面是构建小模型的核心函数：
@@ -131,7 +131,7 @@ TestCaseSpec(
 | `test_name` / `test_descr` | 用例目录及运行时说明 |
 | `framework` / `mode` | 训练框架及执行模式；当前 mode 只支持 `train` |
 | `test_type` | 初始模型或训练状态从哪里来，见下节 |
-| `platform` / `ngpu` | 所需平台和设备数；CPU 用例的 ngpu 表示 rank 数 |
+| `device` / `ngpu` | 所需设备类型和设备数；CPU 用例的 ngpu 表示 rank 数 |
 | `compare` / `metrics` | 是否比较指标，以及每项指标的 atol、rtol |
 新增用例时，创建目录及 YAML，再加入对应的 suite
 ### 现有三个 case
@@ -157,20 +157,20 @@ TestCaseSpec(
 | 参数 | 含义 |
 | --- | --- |
 | `--suite` | suite 模块名，当前为 `base_suite` |
-| `--platform` | 选择 `cpu` 或 `npu` 用例 |
+| `--device` | 选择 `cpu` 或 `npu` 用例 |
 | `--ngpu` | 可用设备数，CPU 时表示可用 rank 数 |
 | `--test_name` | 精确用例名；默认 `all`，运行该平台下设备数满足要求的用例 |
 实际进程数取自 YAML 的 `LAUNCH_ARGS.nproc_per_node`；仅改 `--ngpu` 不会改变训练规模。当前串行执行用例，遇到失败即停止。
 ### CPU
 需要自行准备 cpu 侧运行环境：
 ```bash
-bash tests/integration_tests/run_tests.sh --suite base_suite --platform cpu --ngpu 2 --test_name qwen3_5_moe/sft_2cpu
+bash tests/integration_tests/run_tests.sh --suite base_suite --device cpu --ngpu 2 --test_name qwen3_5_moe/sft_2cpu
 ```
 ### NPU
 脚本会自行调用仓库里的 `internal/scripts/runs/<模型>/install_*_deps.sh` 安装依赖。
 Bailing 单机 16 卡：
 ```bash
-bash tests/integration_tests/run_tests.sh --suite base_suite --platform npu --ngpu 16 --test_name bailing_v3/sft_16npu
+bash tests/integration_tests/run_tests.sh --suite base_suite --device npu --ngpu 16 --test_name bailing_v3/sft_16npu
 ```
 Golden Value 比较通过后会打印输出 `Regression passed` 来说明数值对比通过。
 ## 现开发情况

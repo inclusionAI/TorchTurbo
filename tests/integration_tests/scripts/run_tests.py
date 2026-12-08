@@ -23,6 +23,14 @@ from typing import Any
 import yaml
 from gen_init_checkpoint import REPO_ROOT, asset_path, generate_checkpoint
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci.execution.consumer.runtime.model_dataset import (  # noqa: E402
+    allow_download_from_env,
+    resolve_model_dataset_args,
+)
+
 INTEGRATION_ROOT = Path(__file__).resolve().parents[1]
 TEST_CASES_ROOT = INTEGRATION_ROOT / "test_cases"
 
@@ -56,7 +64,7 @@ class TestCaseSpec:
     compare: bool
     metrics: dict[str, dict[str, float]]
     ngpu: int = 2
-    platform: str = "npu"
+    device: str = "npu"
 
     @property
     def config_path(self) -> Path:
@@ -140,9 +148,18 @@ def cli_args(args: dict[str, Any]) -> list[str]:
     return result
 
 
-def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
+def run_case(
+    spec: TestCaseSpec,
+    golden_path: Path,
+    *,
+    output_dir: Path,
+    skip_install: bool,
+    forbid_update_golden: bool,
+) -> Path:
     """Run one isolated case; never reuse logs or mutate input assets."""
     case = load_case(spec)
+    if forbid_update_golden and case["UPDATE_GOLDEN"]:
+        raise ValueError(f"{spec.test_name}: CI must not update golden values")
     framework = case["FRAMEWORK"]
     if framework == "swift":
         model_key = "model"
@@ -153,7 +170,8 @@ def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
     else:
         raise NotImplementedError(f"Training is not implemented for {framework}")
     validate_training(case, model_key)
-    install_dependencies(spec)
+    if not skip_install:
+        install_dependencies(spec)
     if case["COMPARE"] and not case["UPDATE_GOLDEN"] and not golden_path.is_file():
         raise FileNotFoundError(
             f"No {golden_path.name}; set UPDATE_GOLDEN to establish a baseline"
@@ -167,40 +185,41 @@ def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
     )
     # Apply environment before importing torch/tokenizers.
     os.environ.update(env)
+    args, resolved_inputs = resolve_model_dataset_args(
+        case["TRAIN_ARGS"],
+        framework=framework,
+        root=INTEGRATION_ROOT,
+        allow_download=allow_download_from_env(env),
+    )
+    resolved_case = {**case, "TRAIN_ARGS": args}
     from transformers import AutoTokenizer
 
-    args = dict(case["TRAIN_ARGS"])
     if args.get(model_key):
-        model_path = asset_path(args[model_key])
-        for name in ("config.json", "model.safetensors.index.json"):
-            if not (model_path / name).is_file():
-                raise ValueError(
-                    f"Existing model requires {model_path / name}; source assets are never modified"
-                )
-        tokenizer_path = model_path
+        model_path = Path(args[model_key])
+        tokenizer_path = Path(args["tokenizer"]) if args.get("tokenizer") else model_path
     else:
         model_path = None
-        tokenizer_path = asset_path(args["tokenizer"])
-    # An explicit model owns its tokenizer. Never fall back to assets/tokenizer.
+        tokenizer_path = Path(args["tokenizer"])
     AutoTokenizer.from_pretrained(
         tokenizer_path, local_files_only=True, trust_remote_code=False
     )
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = (
-        INTEGRATION_ROOT
-        / "outputs"
-        / spec.output_name
-        / f"{stamp}-{uuid.uuid4().hex[:8]}"
-    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = output_dir / spec.output_name / f"{stamp}-{uuid.uuid4().hex[:8]}"
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "config.yaml").write_text(yaml.safe_dump(case, sort_keys=False))
+    if resolved_inputs:
+        (run_dir / "resolved_inputs.json").write_text(
+            json.dumps({"inputs": list(resolved_inputs)}, indent=2) + "\n",
+            encoding="utf-8",
+        )
     engine_path = run_dir / "tt_config.yaml"
     engine_path.write_text(
         yaml.safe_dump({"engine_config": case["ENGINE_CONFIG"]}, sort_keys=False)
     )
     if model_path is None:
         model_path = generate_checkpoint(
-            case, run_dir / "initial_checkpoint", engine_path
+            resolved_case, run_dir / "initial_checkpoint", engine_path
         )
     args.pop("tokenizer", None)
     args.update(
@@ -320,10 +339,10 @@ def select_cases(
     for spec in specs:
         if args.test_name != "all" and spec.test_name != args.test_name:
             continue
-        if spec.platform != args.platform:
+        if spec.device != args.device:
             print(
-                f"Skip {spec.test_name}: declared platform is {spec.platform}, "
-                f"runner platform is {args.platform}",
+                f"Skip {spec.test_name}: declared device is {spec.device}, "
+                f"runner device is {args.device}",
                 flush=True,
             )
             continue
@@ -337,13 +356,34 @@ def select_cases(
     return selected
 
 
+def case_manifest(spec: TestCaseSpec) -> dict[str, Any]:
+    """Describe one case for CI without running it."""
+    case = load_case(spec)
+    golden_path = spec.config_path.parent / f"golden_values_{spec.device}.json"
+    manifest = {
+        "case_id": spec.test_name,
+        "model_type": spec.test_name.partition("/")[0],
+        "description": spec.test_descr,
+        "framework": spec.framework,
+        "device": spec.device,
+        "ranks": spec.ngpu,
+        "mode": spec.mode,
+        "test_type": spec.test_type,
+        "compare": spec.compare,
+        "update_golden": case["UPDATE_GOLDEN"],
+        "config": spec.config_path.relative_to(REPO_ROOT).as_posix(),
+        "golden": golden_path.relative_to(REPO_ROOT).as_posix(),
+    }
+    return manifest
+
+
 def install_dependencies(spec: TestCaseSpec) -> None:
     """Run the dependency installer this case needs for its model and framework."""
     # TEMPORARY: the installer chain sources deps/platform.sh, which exits
     # unless it finds an NPU or a GPU. CPU cases run against a hand-prepared
     # environment instead.
-    if spec.platform == "cpu":
-        print(f"Skip dependency install on {spec.platform}: prepare the env manually", flush=True)
+    if spec.device == "cpu":
+        print(f"Skip dependency install on {spec.device}: prepare the env manually", flush=True)
         return
     model_dir = spec.test_name.partition("/")[0]
     script_name = (
@@ -363,24 +403,66 @@ def main() -> None:
         required=True,
         help="Suite module name under test_suite/, e.g. base_suite",
     )
-    parser.add_argument("--platform", required=True, help="Platform this run targets")
-    parser.add_argument("--ngpu", type=int, required=True, help="Devices available")
+    parser.add_argument("--device", help="Device this run targets")
+    parser.add_argument("--ngpu", type=int, help="Devices available")
     parser.add_argument("--test_name", default="all", help="One case name, or all")
+    parser.add_argument(
+        "--list-cases", action="store_true", help="List suite cases as JSON"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Use JSON output with --list-cases"
+    )
+    parser.add_argument(
+        "--skip-install",
+        action="store_true",
+        help="Use the caller's prepared environment instead of installing dependencies",
+    )
+    parser.add_argument(
+        "--forbid-update-golden",
+        action="store_true",
+        help="Fail before training if the case would rewrite its golden baseline",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=INTEGRATION_ROOT / "outputs",
+        help="Directory for isolated case run outputs",
+    )
     args = parser.parse_args()
-    if args.ngpu < 1:
-        raise ValueError("--ngpu must be positive")
     # Import the selected suite from the integration test_suite directory.
     sys.path.insert(0, str(INTEGRATION_ROOT / "test_suite"))
     suite = importlib.import_module(args.suite)
+    if args.list_cases:
+        payload = {
+            "schema_version": 1,
+            "suite": args.suite,
+            "cases": [case_manifest(spec) for spec in suite.TEST_CASES],
+        }
+        if args.json or not sys.stdout.isatty():
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            for case in payload["cases"]:
+                print(f"{case['case_id']}\t{case['device']}\t{case['ranks']}")
+        return
+    if not args.device or args.ngpu is None:
+        parser.error("--device and --ngpu are required unless --list-cases is used")
+    if args.ngpu < 1:
+        raise ValueError("--ngpu must be positive")
     specs = select_cases(args, suite.TEST_CASES)
     if not specs:
         raise ValueError("No case matches the requested suite and filters")
     for spec in specs:
         golden_path = (
-            spec.config_path.parent / f"golden_values_{spec.platform}.json"
+            spec.config_path.parent / f"golden_values_{spec.device}.json"
         )
         print(f"\n===== {spec.test_descr} ({spec.test_name}) =====", flush=True)
-        run_case(spec, golden_path)
+        run_case(
+            spec,
+            golden_path,
+            output_dir=args.output_dir,
+            skip_install=args.skip_install,
+            forbid_update_golden=args.forbid_update_golden,
+        )
 
 
 if __name__ == "__main__":
