@@ -22,10 +22,6 @@ from ..native.qsa import TorchQsaAttention
     devices=(TurboDevice.NPU,),
 )
 class NpuFlashQsaAttention(TorchQsaAttention):
-    def __init__(self) -> None:
-        super().__init__()
-        self.attention_interface = self.flash_attention_forward
-
     @override
     def available(self) -> bool:
         try:
@@ -34,7 +30,8 @@ class NpuFlashQsaAttention(TorchQsaAttention):
             return False
         return True
 
-    def flash_attention_forward(
+    @override
+    def attention_forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,

@@ -111,10 +111,6 @@ class TorchQsaIndexer(OpImpl):
     devices=(),
 )
 class TorchQsaAttention(OpImpl):
-    def __init__(self) -> None:
-        super().__init__()
-        self.attention_interface = self.eager_attention_forward
-
     def __call__(
         self,
         query: torch.Tensor,
@@ -142,20 +138,20 @@ class TorchQsaAttention(OpImpl):
         needs_grad = torch.is_grad_enabled() and any(
             tensor.requires_grad for tensor in (query, key, value)
         )
-        attention_interface = self.attention_interface
+        attention_forward = self.attention_forward
         if needs_grad:
-            attention_interface = partial(checkpoint, attention_interface, use_reentrant=False)
+            attention_forward = partial(checkpoint, attention_forward, use_reentrant=False)
 
         outputs = []
         for start in range(0, query.shape[1], chunk_size):
             rows = slice(start, start + chunk_size)
-            outputs.append(attention_interface(
+            outputs.append(attention_forward(
                 query[:, rows], key, value, token_ids[:, rows],
                 dropout=dropout, softmax_scale=softmax_scale, target_dtype=target_dtype,
             ))
         return torch.cat(outputs, dim=1)
 
-    def eager_attention_forward(
+    def attention_forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
@@ -166,6 +162,7 @@ class TorchQsaAttention(OpImpl):
         softmax_scale: float | None,
         target_dtype: torch.dtype | None,
     ) -> torch.Tensor:
+        """Compute one QSA chunk with PyTorch SDPA."""
         if query.dtype == torch.float32 and target_dtype is not None:
             query, key, value = (tensor.to(target_dtype) for tensor in (query, key, value))
         batch_offsets = torch.arange(key.shape[0], device=key.device).view(-1, 1, 1) * key.shape[1]
