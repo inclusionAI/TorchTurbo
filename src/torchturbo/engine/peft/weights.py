@@ -240,26 +240,18 @@ def compute_lora_delta_linear(lora_module: Any, weight_key: str) -> torch.Tensor
 
 
 def get_effective_weight(module: nn.Module) -> torch.Tensor:
-    """Return a module's effective weight: base weight plus active LoRA deltas.
+    """Return the differentiable weight for a projection that reads it directly.
 
-    Serves forward paths that consume ``.weight`` directly (e.g. DeepSeek V4's
-    grouped o-projection absorption) instead of calling the module.  Unlike
-    :func:`compute_lora_delta_linear` this keeps autograd attached, so adapter
-    parameters receive gradients through the returned tensor.
-
-    Delegates to :func:`merge_lora_linear` so the forward-time effective
-    weight matches the save-time merge exactly, including DoRA magnitude
-    rescaling.  LoRA dropout cannot be expressed in a merged-weight view and
-    is skipped.
+    A PEFT LoRA Linear uses the same weight folding as export. Other
+    projections provide their own weight. The folded weight skips adapter
+    dropout.
     """
-    if isinstance(module, nn.Linear):
-        return module.weight
-    # Anything else is a PEFT-wrapped Linear (nn.Linear subclasses never get
-    # wrapped in place, peft.tuners.lora.Linear is a plain nn.Module).
-    weight = merge_lora_linear(module.base_layer.weight, module, "weight")
-    # merge_lora_linear accumulates in the adapter dtype; restore the base
-    # dtype that the absorption forward expects.
-    return weight.to(module.base_layer.weight.dtype)
+    from peft.tuners.lora import Linear as LoRALinear
+
+    if isinstance(module, LoRALinear):
+        base_weight = module.get_base_layer().weight
+        return merge_lora_linear(base_weight, module, "weight").to(base_weight.dtype)
+    return module.weight
 
 
 def merge_lora_linear(
