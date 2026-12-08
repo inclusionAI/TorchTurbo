@@ -31,7 +31,11 @@ from torchturbo.ops.providers.npu.qsa import NpuFlashQsaAttention
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
 
-flash_qsa_attention = NpuFlashQsaAttention()._attend_tokens
+def flash_qsa_attention(query, key, value, token_ids, **kwargs):
+    cu_seq_lens = torch.tensor([0, key.shape[1]], dtype=torch.int32, device=key.device)
+    return NpuFlashQsaAttention()(
+        query, key, value, token_ids, cu_seq_lens, query_offset=0, block_size=1, **kwargs,
+    )
 
 
 def _small_config() -> Qwen4ExpConfig:

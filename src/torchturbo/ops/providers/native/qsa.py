@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -127,69 +128,30 @@ class TorchQsaAttention(OpImpl):
         """Attend to the global KV rows selected by the packed indexer.
 
         Sequence metadata is available for providers using sample-local layouts.
+        Chunk the local queries to bound expanded KV activations.
         """
-        return self._attend_tokens(
-            query, key, value, token_ids, dropout=dropout,
-            softmax_scale=softmax_scale, target_dtype=target_dtype,
-        )
-
-    def _attend_tokens(
-        self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
-        value_states: torch.Tensor,
-        qsa_token_ids: torch.Tensor,
-        *,
-        dropout: float = 0.0,
-        softmax_scale: float | None = None,
-        target_dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        """Run local queries against selected global KV rows in BSND layout.
-
-        Selection already enforces causality and sample boundaries. Each query
-        and its selected KV rows form an independent varlen sequence. Selected-row
-        chunks are checkpointed to bound expanded KV activations.
-        """
-        key_bytes = key_states.shape[2] * key_states.shape[3] * key_states.element_size()
-        value_bytes = (
-            value_states.shape[2] * value_states.shape[3] * value_states.element_size()
-        )
-        tokens_per_query = query_states.shape[0] * qsa_token_ids.shape[-1]
+        key_bytes = key.shape[2] * key.shape[3] * key.element_size()
+        value_bytes = value.shape[2] * value.shape[3] * value.element_size()
+        tokens_per_query = query.shape[0] * token_ids.shape[-1]
         bytes_per_query = tokens_per_query * (key_bytes + value_bytes)
         chunk_size = max(1, _QSA_ATTENTION_MAX_KV_BYTES // bytes_per_query)
         needs_grad = torch.is_grad_enabled() and any(
-            tensor.requires_grad for tensor in (query_states, key_states, value_states)
+            tensor.requires_grad for tensor in (query, key, value)
         )
+        attention_interface = self.attention_interface
+        if needs_grad:
+            attention_interface = partial(checkpoint, attention_interface, use_reentrant=False)
+
         outputs = []
-        for start in range(0, query_states.shape[1], chunk_size):
-            query = query_states[:, start : start + chunk_size]
-            token_ids = qsa_token_ids[:, start : start + chunk_size]
-            if needs_grad:
-                output = checkpoint(
-                    self._attention_chunk,
-                    query,
-                    key_states,
-                    value_states,
-                    token_ids,
-                    use_reentrant=False,
-                    dropout=dropout,
-                    softmax_scale=softmax_scale,
-                    target_dtype=target_dtype,
-                )
-            else:
-                output = self._attention_chunk(
-                    query,
-                    key_states,
-                    value_states,
-                    token_ids,
-                    dropout=dropout,
-                    softmax_scale=softmax_scale,
-                    target_dtype=target_dtype,
-                )
-            outputs.append(output)
+        for start in range(0, query.shape[1], chunk_size):
+            rows = slice(start, start + chunk_size)
+            outputs.append(attention_interface(
+                query[:, rows], key, value, token_ids[:, rows],
+                dropout=dropout, softmax_scale=softmax_scale, target_dtype=target_dtype,
+            ))
         return torch.cat(outputs, dim=1)
 
-    def _attention_chunk(
+    def eager_attention_forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
@@ -217,3 +179,5 @@ class TorchQsaAttention(OpImpl):
             scale=softmax_scale, enable_gqa=query_rows.shape[1] != key.shape[1],
         )
         return output.masked_fill(~visible, 0).squeeze(2).unflatten(0, query.shape[:2])
+
+    attention_interface = eager_attention_forward

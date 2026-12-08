@@ -26,7 +26,7 @@ class NpuFlashQsaAttention(TorchQsaAttention):
             return False
         return True
 
-    def _attention_chunk(
+    def flash_attention_forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
@@ -100,3 +100,5 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         ).transpose(1, 2).flatten(1, 2)
         output = output.index_copy(0, query_indices, selected_output)
         return output.view(batch_size, query_length, *output.shape[1:])
+
+    attention_interface = flash_attention_forward
