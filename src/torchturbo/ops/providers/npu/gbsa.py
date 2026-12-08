@@ -223,9 +223,8 @@ def qsa_gbsa_attention(
     op_name="qsa_attention",
     impl_name="npu_gbsa_qsa_attention",
     kind=OpImplKind.CUSTOM,
-    priority=0,
+    priority=-10,
     devices=(TurboDevice.NPU,),
-    explicit_only=True,
 )
 class NpuGbsaQsaAttention(OpImpl):
     """Opt in by implementation name; prefer Flash and native for auto dispatch."""

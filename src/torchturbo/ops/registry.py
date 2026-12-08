@@ -70,7 +70,6 @@ def register_op(
     kind: OpImplKind,
     priority: int,
     devices: tuple[TurboDevice, ...],
-    explicit_only: bool = False,
 ):
     def decorator(cls: type[OpImpl]) -> type[OpImpl]:
         spec = OpSpec(
@@ -79,7 +78,6 @@ def register_op(
             kind=kind,
             priority=priority,
             devices=devices,
-            explicit_only=explicit_only,
         )
         cls.__op_spec__ = spec
         registry.register(spec)

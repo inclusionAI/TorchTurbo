@@ -233,7 +233,7 @@ class OpDispatcher:
             specs = [spec]
         else:
             def matches(spec: OpSpec) -> bool:
-                if spec.explicit_only or spec.op_name != op_name:
+                if spec.op_name != op_name:
                     return False
                 if spec.devices and device not in spec.devices:
                     return False
