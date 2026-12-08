@@ -13,6 +13,16 @@ from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
 
 
+def test_grouped_mlp_lora_rejects_virtual_experts():
+    config = MoEConfig(
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4, expert_model_parallel_size=2,
+        moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+    )
+    experts = GroupedMLP(2, use_te=False, config=config)
+    with pytest.raises(ValueError, match="Virtual-expert.*LoRA"):
+        GroupedMLPLoRA(experts, "default", r=2)
+
+
 @pytest.mark.parametrize("use_lora", [False, True])
 @pytest.mark.parametrize("num_tokens", [0, 3])
 def test_bf16_experts_weight_activations_before_fc2(monkeypatch, use_lora, num_tokens):
@@ -42,8 +52,8 @@ def test_bf16_experts_weight_activations_before_fc2(monkeypatch, use_lora, num_t
     actual, _ = candidate(x, counts, probs)
 
     ref_base = reference.base_layer if use_lora else reference
-    weight1 = ref_base.weight1.view(2, 4, 6)
-    weight2 = ref_base.weight2.view(2, 3, 4)
+    weight1 = ref_base.fc1_linear.weight.view(2, 4, 6)
+    weight2 = ref_base.fc2_linear.weight.view(2, 3, 4)
     contributions = []
     chunks = zip(ref_x.split(counts.tolist()), ref_probs.split(counts.tolist()))
     for expert, (tokens, weights) in enumerate(chunks):

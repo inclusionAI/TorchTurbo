@@ -176,6 +176,25 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
     assert cfg.activation_checkpointing.enabled is False
 
 
+def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
+    yaml_config = _engine_config("moe:\n  token_dispatcher: flex\n  virtual_expert_load_balance: true\n")
+    file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]
+
+    from_file = _build_from_argv(file_args).moe
+    assert (from_file.token_dispatcher, from_file.virtual_expert_load_balance) == ("flex", True)
+
+    overridden = _build_from_argv([
+        *file_args, "--tt_moe_token_dispatcher", "alltoall", "--tt_moe_virtual_expert_load_balance", "false",
+    ]).moe
+    assert (overridden.token_dispatcher, overridden.virtual_expert_load_balance) == ("alltoall", False)
+
+
+def test_environment_selects_plain_flex(monkeypatch):
+    monkeypatch.setenv("TORCH_TURBO_MOE_TOKEN_DISPATCHER", "flex")
+    moe = _build_from_argv([]).moe
+    assert (moe.token_dispatcher, moe.virtual_expert_load_balance) == ("flex", False)
+
+
 def test_build_from_json_with_engineconfig_wrapper(tmp_path):
     data = {
         "engine_config": {
@@ -745,6 +764,39 @@ def test_hf_export_can_be_seeded_on_torchturbo_args():
     checkpoint = build_from_args(TorchTurboArgs(hf_export="every")).checkpoint
 
     assert checkpoint.hf_export == "every"
+
+
+def test_lora_export_mode_comes_from_file_and_cli(tmp_path):
+    path = _write(
+        tmp_path,
+        "cfg.yaml",
+        _engine_config("checkpoint:\n  lora_export_mode: adapter\n"),
+    )
+
+    assert _build_from_argv(["--tt_config", path]).checkpoint.lora_export_mode == "adapter"
+    assert (
+        _build_from_argv(
+            ["--tt_config", path, "--tt_lora_export_mode", "merged"]
+        ).checkpoint.lora_export_mode
+        == "merged"
+    )
+
+
+def test_lora_export_mode_default_is_merged():
+    checkpoint = build_from_args(TorchTurboArgs()).checkpoint
+
+    assert checkpoint.lora_export_mode == "merged"
+
+
+def test_lora_export_mode_rejects_the_legacy_value(tmp_path):
+    path = _write(
+        tmp_path,
+        "cfg.yaml",
+        _engine_config("checkpoint:\n  lora_export_mode: merge\n"),
+    )
+
+    with pytest.raises(ValueError, match="lora_export_mode must be 'merged'"):
+        _build_from_argv(["--tt_config", path])
 
 
 def test_default_save_format_is_not_supported(tmp_path):

@@ -42,6 +42,7 @@ class OpRegistry:
         # Rank by priority first; at equal priority prefer device-specific
         # implementations (non-empty ``devices``) over device-agnostic fallback,
         # then prefer custom over native so auto selection stays deterministic.
+        specs.sort(key=lambda item: item.impl_name)
         specs.sort(
             key=lambda item: (
                 item.priority,

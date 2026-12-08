@@ -33,6 +33,7 @@ _MTP_LAYER_COUNT_PATHS = (
     ("mtp_num_hidden_layers",),
     ("text_config", "num_nextn_predict_layers"),
     ("text_config", "mtp_num_hidden_layers"),
+    ("text_config", "mtp", "num_hidden_layers"),
     ("llm_config", "num_nextn_predict_layers"),
 )
 
@@ -58,9 +59,9 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
         source_section = data
         runtime_section = runtime_config
         for parent in parents:
-            source_section = source_section.get(parent, {})
-            runtime_section = runtime_section.get(parent, {})
-        if key not in source_section:
+            source_section = source_section.get(parent) or {}
+            runtime_section = runtime_section.get(parent) or {}
+        if key not in source_section or key not in runtime_section:
             continue
         if source_section[key] != runtime_section[key]:
             source_section[key] = runtime_section[key]

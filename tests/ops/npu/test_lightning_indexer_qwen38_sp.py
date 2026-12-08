@@ -1,6 +1,7 @@
 """SP and packed-sample tests for the Qwen3.8 CANN LIv2 adapter."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,9 +12,9 @@ from torchturbo.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextConfig,
     Qwen4ExpTextQSAIndexer,
 )
-from torchturbo.models.qwen4_exp import npu as qwen_npu
+from torchturbo.ops.providers.native.qsa import TorchQsaIndexer
+from torchturbo.ops.providers.npu.liv2 import NpuLiv2QsaIndexer
 from torchturbo.models.qwen4_exp import qsa as qwen_qsa
-from torchturbo.models.qwen4_exp.npu import qsa_indexer_forward_cann
 from torchturbo.models.qwen4_exp.qsa import qsa_indexer_forward
 
 try:
@@ -74,13 +75,15 @@ def _check_rank(lengths, sp_size, sp_rank, hidden, rope, cu, device, indexer):
     start = sp_rank * local_length
     local_hidden = hidden[:, start : start + local_length].contiguous()
     local_rope = tuple(table[:, start : start + local_length].contiguous() for table in rope)
-    cann = qsa_indexer_forward_cann(
-        indexer, local_hidden, local_rope, cu, sp_size=sp_size, sp_rank=sp_rank
-    )
-    qwen_qsa._ENABLE_NPU_LI = False
-    reference = qsa_indexer_forward(
-        indexer, local_hidden, local_rope, cu, sp_size=sp_size, sp_rank=sp_rank
-    )
+    def select(provider):
+        with patch.object(qwen_qsa, "ops") as model_ops:
+            model_ops.qsa_indexer = provider
+            return qsa_indexer_forward(
+                indexer, local_hidden, local_rope, cu, sp_size=sp_size, sp_rank=sp_rank
+            )
+
+    cann = select(NpuLiv2QsaIndexer())
+    reference = select(TorchQsaIndexer())
     torch.npu.synchronize()
     ratio = indexer.compress_ratio
     for row in range(local_length):
@@ -118,13 +121,7 @@ def _mock_full_gather(monkeypatch, indexer, hidden, rope):
     def gather(tensor, **kwargs):
         return full.movedim(1, 0).contiguous()
 
-    monkeypatch.setattr(qwen_npu, "gather_from_sequence_parallel_region", gather)
     monkeypatch.setattr(qwen_qsa, "gather_from_sequence_parallel_region", gather)
-
-
-@pytest.fixture(autouse=True)
-def _force_torch_reference(monkeypatch):
-    monkeypatch.setattr(qwen_qsa, "_ENABLE_NPU_LI", False)
 
 
 @pytest.mark.parametrize("lengths", [[128], [128, 64], [128, 66, 64], [1, 2, 3, 122]])
@@ -149,25 +146,15 @@ def test_empty_rank_and_topk_boundary(monkeypatch):
     torch.npu.set_device(0)
     hidden, rope, cu = _full_inputs([128], "npu")
     empty_cu = torch.tensor([0, 64, 64], dtype=torch.int32, device="npu")
-    monkeypatch.setattr(
-        qwen_npu, "gather_from_sequence_parallel_region", lambda tensor, **kwargs: tensor
-    )
-    actual = qsa_indexer_forward_cann(
-        _make_indexer("npu"), hidden[:, 64:], tuple(t[:, 64:] for t in rope),
-        empty_cu, sp_size=2, sp_rank=1,
-    )
+    indexer = _make_indexer("npu")
+    _mock_full_gather(monkeypatch, indexer, hidden, rope)
+    with patch.object(qwen_qsa, "ops") as model_ops:
+        model_ops.qsa_indexer = NpuLiv2QsaIndexer()
+        actual = qsa_indexer_forward(
+            indexer, hidden[:, 64:], tuple(t[:, 64:] for t in rope),
+            empty_cu, sp_size=2, sp_rank=1,
+        )
     assert torch.equal(actual, torch.full_like(actual, -1))
-
-    monkeypatch.setattr(
-        qwen_npu,
-        "gather_from_sequence_parallel_region",
-        lambda tensor, **kwargs: tensor,
-    )
-    monkeypatch.setattr(
-        qwen_qsa,
-        "gather_from_sequence_parallel_region",
-        lambda tensor, **kwargs: tensor,
-    )
 
 
 def test_production_shape_sp2(monkeypatch):

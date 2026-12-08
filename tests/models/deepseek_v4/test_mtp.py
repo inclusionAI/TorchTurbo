@@ -408,8 +408,8 @@ def test_dspark_placeholder_blocks_do_not_train_router(
             }}),
         )
         moe = model.mtp[0].ffn
-        torch.nn.init.normal_(moe.experts.weight1, std=0.02)
-        torch.nn.init.normal_(moe.experts.weight2, std=0.02)
+        torch.nn.init.normal_(moe.experts.fc1_linear.weight, std=0.02)
+        torch.nn.init.normal_(moe.experts.fc2_linear.weight, std=0.02)
         if checkpoint_mode is not None:
             forward = model.mtp[0].forward
 

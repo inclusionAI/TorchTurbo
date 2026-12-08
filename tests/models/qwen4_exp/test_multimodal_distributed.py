@@ -54,9 +54,6 @@ def _check_full_model_sp(rank, init_file, modality, reentrant):
                 "transformers.integrations.flash_attention._flash_attention_forward",
                 _cpu_flash,
             )
-            monkeypatch.setattr(
-                "torchturbo.models.qwen4_exp.qsa.attention_forward", _cpu_flash
-            )
             _compare_full_model_sp(rank, modality, reentrant, monkeypatch)
     finally:
         dist.destroy_process_group()

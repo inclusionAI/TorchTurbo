@@ -160,8 +160,8 @@ def build_lora_delta_map(model: torch.nn.Module) -> dict[str, tuple]:
         * For standard ``lora.Linear``:
           ``"model.layers.0.q_proj.weight" → (module, "weight")``
         * For ``GroupedMLPLoRA``:
-          ``"model.layers.0.mlp.experts.weight1" → (module, "weight1")``
-          ``"model.layers.0.mlp.experts.weight2" → (module, "weight2")``
+          ``"model.layers.0.mlp.experts.fc1_linear.weight" → (module, "weight1")``
+          ``"model.layers.0.mlp.experts.fc2_linear.weight" → (module, "weight2")``
     """
     delta_map: dict[str, tuple] = {}
 
@@ -174,8 +174,8 @@ def build_lora_delta_map(model: torch.nn.Module) -> dict[str, tuple]:
         # --- GroupedMLPLoRA (MoE expert layer) ---
         if GroupedMLPLoRA is not None and isinstance(module, GroupedMLPLoRA):
             clean_prefix = strip_peft_prefix(module_name)
-            delta_map[f"{clean_prefix}.weight1"] = (module, "weight1")
-            delta_map[f"{clean_prefix}.weight2"] = (module, "weight2")
+            delta_map[f"{clean_prefix}.fc1_linear.weight"] = (module, "weight1")
+            delta_map[f"{clean_prefix}.fc2_linear.weight"] = (module, "weight2")
             continue
 
         # --- Standard lora.Linear (duck-typing) ---

@@ -10,7 +10,11 @@ from typing import Any, Callable
 import torch
 from torch.autograd.function import once_differentiable
 
-from ...logging import get_logger
+from torchturbo.logging import get_logger
+from torchturbo.runtime import TurboDevice
+
+from ...base import OpImpl, OpImplKind
+from ...registry import register_op
 
 logger = get_logger(__name__)
 
@@ -213,3 +217,23 @@ def qsa_gbsa_attention(
         zero = key[:, :0].sum() + value[:, :0].sum()
         outputs.append(query[0, active_rows:] * 0 + zero)
     return torch.cat(outputs, dim=0).unsqueeze(0)
+
+
+@register_op(
+    op_name="qsa_attention",
+    impl_name="npu_gbsa_qsa_attention",
+    kind=OpImplKind.CUSTOM,
+    priority=-10,
+    devices=(TurboDevice.NPU,),
+)
+class NpuGbsaQsaAttention(OpImpl):
+    """Opt in by implementation name; prefer Flash and native for auto dispatch."""
+
+    def available(self) -> bool:
+        try:
+            _load_gbsa_ops()
+        except (ImportError, OSError):
+            return False
+        return True
+
+    __call__ = staticmethod(qsa_gbsa_attention)

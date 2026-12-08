@@ -940,7 +940,7 @@ def test_grouped_experts_cap_activated_gate_like_checkpoint_mlp(monkeypatch):
             num_local_experts=2, use_te=False, config=moe_config, layer_number=0
         )
         with torch.no_grad():
-            experts.weight1.copy_(
+            experts.fc1_linear.weight.copy_(
                 torch.cat(
                     [
                         torch.cat((mlp.gate_proj.weight.T, mlp.up_proj.weight.T), 1)
@@ -948,7 +948,7 @@ def test_grouped_experts_cap_activated_gate_like_checkpoint_mlp(monkeypatch):
                     ]
                 )
             )
-            experts.weight2.copy_(
+            experts.fc2_linear.weight.copy_(
                 torch.cat([mlp.down_proj.weight.T for mlp in references])
             )
             outputs[clamp_gate_after_activation], _ = experts(

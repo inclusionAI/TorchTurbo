@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import timedelta
 import os
+import sys
 
 import pytest
 import torch
@@ -13,7 +14,10 @@ import torch.multiprocessing as mp
 from torch.utils.checkpoint import checkpoint
 
 from torchturbo.models.modules.attention.ulysses import all_gather_sp_with_grad_reduce
-from torchturbo.models.qwen4_exp import gbsa, qsa
+from torchturbo.models.qwen4_exp import qsa
+from torchturbo.ops import OpDispatcher, registry
+from torchturbo.ops.providers.npu import gbsa
+from torchturbo.runtime.npu import NpuRuntime
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
 
 from .test_model import _small_config, _token_ids_to_mask
@@ -153,7 +157,7 @@ def test_full_512_block_budget_still_keeps_three_tail_tokens():
     assert mask.all()
 
 
-def test_complete_samples_share_forward_but_keep_sample_backwards(fake_gbsa):
+def test_packed_samples_have_independent_forward_and_backward(fake_gbsa):
     torch.manual_seed(421)
     boundaries = [0, 3, 13, 29]
     ids = _selection(boundaries, 29)
@@ -164,7 +168,7 @@ def test_complete_samples_share_forward_but_keep_sample_backwards(fake_gbsa):
         block_size=4, softmax_scale=0.23,
     )
     assert output.shape == inputs[0].shape
-    assert fake_gbsa["metadata"] == fake_gbsa["forward"] == 1
+    assert fake_gbsa["metadata"] == fake_gbsa["forward"] == len(boundaries) - 1
     torch.autograd.grad(output, inputs, torch.randn_like(output))
     assert fake_gbsa["backward"] == len(boundaries) - 1
 
@@ -204,7 +208,10 @@ def test_packed_sp_slices_keep_outputs_and_gradients(fake_gbsa, offset, length, 
         assert fake_gbsa["backward"] > 0
 
 
-def test_qsa_forward_dispatches_to_gbsa_and_preserves_projection_grads(monkeypatch, fake_gbsa):
+def test_qsa_forward_dispatches_to_gbsa_and_preserves_projection_grads(monkeypatch, fake_gbsa, cpu_ops):
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+
+    monkeypatch.setattr(cpu_ops, "qsa_attention", dispatcher.qsa_attention)
     monkeypatch.setenv("TORCHTURBO_QSA_BACKEND", "gbsa")
     config = _small_config().text_config
     attention = Qwen4ExpTextAttention(config, layer_idx=3).bfloat16()
@@ -216,7 +223,7 @@ def test_qsa_forward_dispatches_to_gbsa_and_preserves_projection_grads(monkeypat
     )
     output.float().square().sum().backward()
     assert hidden.grad is not None and torch.count_nonzero(hidden.grad)
-    assert fake_gbsa["metadata"] == fake_gbsa["forward"] == 1
+    assert fake_gbsa["metadata"] == fake_gbsa["forward"] == 2
     assert fake_gbsa["backward"] == 2
     for name, parameter in attention.named_parameters():
         if name.startswith("indexer."):
@@ -266,7 +273,7 @@ def test_fp32_inputs_cast_to_target_dtype_without_losing_gradients(fake_gbsa):
 
 def _run_gbsa_sp(rank, init_file):
     torch.set_num_threads(1)
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank,
                             world_size=2, timeout=timedelta(seconds=60))
     try:

@@ -16,10 +16,7 @@ from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
 from ..modules.attention.gdn import build_gdn_sp_forward
-from ..modules.attention.ulysses import (
-    SequencePadding,
-    SequenceParallelInputSlicingSpec,
-)
+from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..registry import register_model
 from ..weight_converter import FusedExpertWeightConverter
 from .configuration_qwen4_exp import Qwen4ExpConfig
@@ -36,17 +33,14 @@ from .ple import (
     install_ple_prefetch,
     ple_forward,
 )
-from .npu import has_cann_liv2
 from .qsa import qsa_forward
 
 
-def _group_rms_norm(
-    module: Qwen4ExpTextRMSNorm, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """Normalize each group while leaving learned FP32 scaling to forward."""
-    rows = hidden_states.reshape(-1, module.group_size)
-    weight = hidden_states.new_ones(module.group_size)
-    return ops.rms_norm(rows, weight, module.eps).reshape_as(hidden_states)
+def _rms_norm_forward(module: Qwen4ExpTextRMSNorm, x: torch.Tensor) -> torch.Tensor:
+    return ops.grouped_rms_norm(
+        x, module.weight, module.eps, group_size=module.group_size,
+        zero_centered_weight=True,
+    )
 
 
 def _filter_vision_packing_kwargs(
@@ -137,15 +131,19 @@ class TurboQwen4ExpForConditionalGeneration(
     """Qwen4 experimental VLM integrated with TorchTurbo."""
 
     config_class = Qwen4ExpConfig
+    _text_model_cls = Qwen4ExpTextModel
+    _vision_model_cls = Qwen4ExpVisionModel
     base_model_prefix = "model"
     vision_tower_module_names = ("model.visual",)
     multi_modal_projector_module_names = ("model.visual.merger",)
     language_model_module_names = ("model.language_model",)
 
     def __init__(self, config: Qwen4ExpConfig) -> None:
-        AutoModel.register(type(config.text_config), Qwen4ExpTextModel, exist_ok=True)
         AutoModel.register(
-            type(config.vision_config), Qwen4ExpVisionModel, exist_ok=True
+            type(config.text_config), self._text_model_cls, exist_ok=True
+        )
+        AutoModel.register(
+            type(config.vision_config), self._vision_model_cls, exist_ok=True
         )
         # HF rejects flash_attention_2 on every submodel whose class does not
         # advertise support. The vendored dense-mask forward cannot run flash;
@@ -163,8 +161,8 @@ class TurboQwen4ExpForConditionalGeneration(
             _filter_vision_packing_kwargs, with_kwargs=True
         )
         for module in self.modules():
-            if isinstance(module, Qwen4ExpTextRMSNorm) and module.group_size is not None:
-                module._norm = MethodType(_group_rms_norm, module)
+            if isinstance(module, Qwen4ExpTextRMSNorm):
+                module.forward = MethodType(_rms_norm_forward, module)
         for layer in self.model.language_model.layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)
@@ -220,12 +218,9 @@ class TurboQwen4ExpForConditionalGeneration(
         return SequenceParallelInputSlicingSpec(
             self.model.language_model,
             Qwen4ExpTextModel.forward,
-            sliced_inputs=(("inputs_embeds", 1), ("position_ids", -1)),
-            padded_inputs=(
-                ("input_ids", SequencePadding.ZERO),
-                ("mm_token_type_ids", SequencePadding.ZERO),
-                ("labels", SequencePadding.IGNORE_INDEX),
-                ("position_ids", SequencePadding.POSITION),
+            padded_inputs=tuple(
+                (name, padding) for name, padding in SequenceParallelInputSlicingSpec.padded_inputs
+                if name != "text_position_ids"
             ),
         )
 
@@ -264,13 +259,6 @@ class TurboQwen4ExpForConditionalGeneration(
         self._ple_prefetch_hook = install_ple_prefetch(
             language_model, sp_size=sp_size, sp_rank=sp_rank
         )
-
-        if has_cann_liv2():
-            from torchturbo.logging import get_logger
-
-            get_logger(__name__).info(
-                "QSA indexer: CANN LightningIndexerV2 enabled"
-            )
 
         gdn_forward = build_gdn_sp_forward(
             sp_group, sp_size, sp_rank
