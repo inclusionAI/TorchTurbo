@@ -12,6 +12,8 @@ from torchturbo.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextConfig,
     Qwen4ExpTextQSAIndexer,
 )
+from torchturbo.ops import OpDispatcher, registry
+from torchturbo.runtime.npu import NpuRuntime
 from torchturbo.ops.providers.native.qsa import TorchQsaIndexer
 from torchturbo.ops.providers.npu.liv2 import NpuLiv2QsaIndexer
 from torchturbo.models.qwen4_exp import qsa as qwen_qsa
@@ -77,7 +79,10 @@ def _check_rank(lengths, sp_size, sp_rank, hidden, rope, cu, device, indexer):
     local_rope = tuple(table[:, start : start + local_length].contiguous() for table in rope)
     def select(provider):
         with patch.object(qwen_qsa, "ops") as model_ops:
-            model_ops.qsa_indexer = provider
+            model_ops.qsa_indexer = OpDispatcher(
+                device_runtime=NpuRuntime(), registry=registry,
+                overrides={"qsa_indexer": provider.op_spec().impl_name},
+            ).qsa_indexer
             return qsa_indexer_forward(
                 indexer, local_hidden, local_rope, cu, sp_size=sp_size, sp_rank=sp_rank
             )
@@ -149,7 +154,10 @@ def test_empty_rank_and_topk_boundary(monkeypatch):
     indexer = _make_indexer("npu")
     _mock_full_gather(monkeypatch, indexer, hidden, rope)
     with patch.object(qwen_qsa, "ops") as model_ops:
-        model_ops.qsa_indexer = NpuLiv2QsaIndexer()
+        model_ops.qsa_indexer = OpDispatcher(
+            device_runtime=NpuRuntime(), registry=registry,
+            overrides={"qsa_indexer": "npu_liv2_qsa_indexer"},
+        ).qsa_indexer
         actual = qsa_indexer_forward(
             indexer, hidden[:, 64:], tuple(t[:, 64:] for t in rope),
             empty_cu, sp_size=2, sp_rank=1,

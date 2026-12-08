@@ -41,7 +41,7 @@ def qsa_indexer_forward(
         (indexer.index_n_heads * head_dim, head_dim), dim=-1
     )
     query = indexer.q_layernorm(query.unflatten(-1, (indexer.index_n_heads, head_dim)))
-    query = apply_rotary_pos_emb(query, cos=cos, sin=sin, unsqueeze_dim=2).to(raw_keys.dtype)
+    query = apply_rotary_pos_emb(query, cos=cos, sin=sin, unsqueeze_dim=2)
 
     if sp_size > 1:
         raw_key_dtype = raw_keys.dtype
@@ -71,12 +71,12 @@ def qsa_indexer_forward(
         cos=cos.index_select(1, block_starts),
         sin=sin.index_select(1, block_starts),
         unsqueeze_dim=2,
-    )[0, :, 0].to(raw_keys.dtype)
+    )[0, :, 0]
 
     with torch.no_grad():
         return ops.qsa_indexer(
             query[0], block_keys, cu_seq_lens, query_offset=sp_rank * local_length,
-            block_size=ratio, topk=indexer.block_topk,
+            block_size=ratio, topk=indexer.block_topk, projection_dtype=raw_keys.dtype,
         )
 
 

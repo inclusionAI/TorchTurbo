@@ -29,6 +29,9 @@ def _load_liv2():
     devices=(TurboDevice.NPU,),
 )
 class NpuLiv2QsaIndexer(TorchQsaIndexer):
+    # CANN consumes the projection precision even when RoPE promotes Q/K to FP32.
+    requires_projection_dtype = True
+
     def available(self) -> bool:
         try:
             return callable(_load_liv2())

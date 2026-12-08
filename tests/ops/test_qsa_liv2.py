@@ -61,3 +61,23 @@ def test_qsa_overrides(monkeypatch, indexer, attention):
     default = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
     assert default.get_impl("qsa_indexer").op_spec().impl_name == "torch_qsa_indexer"
     assert default.get_impl("qsa_attention").op_spec().impl_name == "npu_flash_qsa_attention"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_promoted_rope_dtype_is_preserved_for_native(monkeypatch, dtype):
+    query = torch.tensor([[[1.0]]])
+    # Both scores round to one at projection precision; FP32 selects block 1.
+    keys = torch.tensor([[1.0], [1.0001]])
+    lengths = torch.tensor([0, 2])
+    kwargs = dict(query_offset=1, block_size=1, topk=1, projection_dtype=dtype)
+
+    def kernel(q, k, weights, topk, **options):
+        assert q.dtype == k.dtype == dtype
+        return (torch.zeros((1, 1, 1, topk), dtype=torch.int32),)
+
+    monkeypatch.setattr(liv2, "_load_liv2", lambda: kernel)
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+    assert dispatcher.qsa_indexer(query, keys, lengths, **kwargs).item() == 1
+    assert dispatcher.qsa_indexer(
+        query, keys, lengths, impl="npu_liv2_qsa_indexer", **kwargs
+    ).item() == 0
