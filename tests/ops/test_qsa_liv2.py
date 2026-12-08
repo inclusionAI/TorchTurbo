@@ -45,18 +45,19 @@ def test_liv2_packed_key_cursor_and_causal_tail(monkeypatch, offset, length):
     assert not expected_keys
     torch.testing.assert_close(actual, expected)
 
-@pytest.mark.parametrize("enabled,installed,expected", [
-    ("1", True, "npu_liv2_qsa_indexer"),
-    ("0", True, "torch_qsa_indexer"),
-    ("1", False, "torch_qsa_indexer"),
-])
-def test_liv2_dispatch(monkeypatch, enabled, installed, expected):
-    def load():
-        if not installed:
-            raise ImportError("missing CANN LIv2 package")
-        return lambda: None
 
-    monkeypatch.setattr(liv2, "_load_liv2", load)
-    monkeypatch.setenv("TORCHTURBO_ENABLE_NPU_LI", enabled)
-    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
-    assert dispatcher.get_impl("qsa_indexer").op_spec().impl_name == expected
+@pytest.mark.parametrize("indexer", ["torch_qsa_indexer", "npu_liv2_qsa_indexer"])
+@pytest.mark.parametrize("attention", ["npu_flash_qsa_attention", "npu_gbsa_qsa_attention"])
+def test_qsa_overrides(monkeypatch, indexer, attention):
+    from torchturbo.ops.providers.npu import gbsa, qsa
+
+    monkeypatch.setattr(liv2, "_load_liv2", lambda: lambda: None)
+    monkeypatch.setattr(gbsa, "_load_gbsa_ops", lambda: ())
+    monkeypatch.setattr(qsa.NpuFlashQsaAttention, "available", lambda self: True)
+    overrides = {"qsa_indexer": indexer, "qsa_attention": attention}
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry, overrides=overrides)
+    for op, impl in overrides.items():
+        assert dispatcher.get_impl(op).op_spec().impl_name == impl
+    default = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+    assert default.get_impl("qsa_indexer").op_spec().impl_name == "torch_qsa_indexer"
+    assert default.get_impl("qsa_attention").op_spec().impl_name == "npu_flash_qsa_attention"

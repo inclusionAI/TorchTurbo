@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import os
 from typing import Any
 
 import torch
@@ -132,10 +131,6 @@ def qsa_forward(
     )
     key, value = key_value.chunk(2, dim=-1)
 
-    backend_options = (
-        {"impl": "npu_gbsa_qsa_attention"}
-        if os.environ.get("TORCHTURBO_QSA_BACKEND") == "gbsa" else {}
-    )
     output = ops.qsa_attention(
         query, key, value, token_ids, cu_seq_lens,
         query_offset=sp_rank * hidden_states.shape[1],
@@ -143,7 +138,6 @@ def qsa_forward(
         dropout=self.attention_dropout if self.training else 0.0,
         softmax_scale=self.scaling,
         target_dtype=get_target_dtype(query, self),
-        **backend_options,
     )
     output = output.reshape(*input_shape, -1)
     output = output * torch.sigmoid(gate.reshape(*input_shape, -1))

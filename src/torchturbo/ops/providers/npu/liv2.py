@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import os
 
 import torch
 
@@ -28,11 +27,10 @@ def _load_liv2():
     kind=OpImplKind.CUSTOM,
     priority=100,
     devices=(TurboDevice.NPU,),
+    explicit_only=True,
 )
 class NpuLiv2QsaIndexer(TorchQsaIndexer):
     def available(self) -> bool:
-        if os.environ.get("TORCHTURBO_ENABLE_NPU_LI", "1") != "1":
-            return False
         try:
             return callable(_load_liv2())
         except (ImportError, AttributeError, OSError):

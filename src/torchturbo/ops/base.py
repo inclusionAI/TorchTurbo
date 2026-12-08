@@ -26,6 +26,7 @@ class OpSpec:
     kind: OpImplKind = OpImplKind.NATIVE
     priority: int = 0
     devices: tuple[TurboDevice, ...] = ()
+    explicit_only: bool = False
 
     def __post_init__(self) -> None:
         if not self.op_name:

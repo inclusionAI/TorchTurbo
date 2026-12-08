@@ -209,10 +209,10 @@ def test_packed_sp_slices_keep_outputs_and_gradients(fake_gbsa, offset, length, 
 
 
 def test_qsa_forward_dispatches_to_gbsa_and_preserves_projection_grads(monkeypatch, fake_gbsa, cpu_ops):
-    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry,
+                              overrides={"qsa_attention": "npu_gbsa_qsa_attention"})
 
     monkeypatch.setattr(cpu_ops, "qsa_attention", dispatcher.qsa_attention)
-    monkeypatch.setenv("TORCHTURBO_QSA_BACKEND", "gbsa")
     config = _small_config().text_config
     attention = Qwen4ExpTextAttention(config, layer_idx=3).bfloat16()
     hidden = torch.randn(1, 9, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
