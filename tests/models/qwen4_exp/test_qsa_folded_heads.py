@@ -5,14 +5,11 @@ from functools import partial
 import pytest
 import torch
 import torch.nn.functional as F
-import transformers.modeling_flash_attention_utils as flash_utils
 from torch.utils.checkpoint import checkpoint
 
 from torchturbo.ops.providers.native import qsa as native_qsa
 
-from ..flash_attention_fakes import lazy_flash_attention_kernels
-from .test_model import _token_ids_to_mask, flash_qsa_attention
-from .test_qsa_attention import _cpu_varlen_kernel, _flash_kwargs
+from .test_model import _patch_qsa_kernel, _token_ids_to_mask, flash_qsa_attention
 
 
 @pytest.mark.parametrize("heads_per_kv", [1, 4, 12])
@@ -22,8 +19,7 @@ from .test_qsa_attention import _cpu_varlen_kernel, _flash_kwargs
 def test_folded_varlen_matches_independent_dense_reference(
     monkeypatch, heads_per_kv, padding_only, batch_size, checkpoint_mode
 ):
-    kernels = lazy_flash_attention_kernels(None, _cpu_varlen_kernel)
-    monkeypatch.setattr(flash_utils, "lazy_import_flash_attention", lambda *a, **k: (kernels, _flash_kwargs))
+    _patch_qsa_kernel(monkeypatch)
     monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", batch_size * 5 * 2 * 2 * 8 * 8 * 3)
     torch.manual_seed(104)
     inputs = [torch.randn(batch_size, length, heads, 8, dtype=torch.float64, requires_grad=True)

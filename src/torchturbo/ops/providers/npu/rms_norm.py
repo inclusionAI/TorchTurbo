@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+from typing_extensions import override
 
 from torchturbo.runtime import TurboDevice
 
@@ -42,15 +43,14 @@ class NpuRMSNorm(OpImpl):
     devices=(TurboDevice.NPU,),
 )
 class NpuGroupedRMSNorm(TorchGroupedRMSNorm):
+    @override
     def available(self) -> bool:
         return _npu_rms_norm_available()
 
+    @override
     def _normalize(
-        self, values: torch.Tensor, eps: float, group_size: int | None
+        self, values: torch.Tensor, eps: float, group_size: int
     ) -> torch.Tensor:
-        if group_size is None:
-            return super()._normalize(values, eps, group_size)
-
         from torch_npu import npu_rms_norm
 
         rows = values.reshape(-1, group_size)

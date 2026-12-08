@@ -31,12 +31,11 @@ class TorchRMSNorm(OpImpl):
 )
 class TorchGroupedRMSNorm(OpImpl):
     def _normalize(
-        self, values: torch.Tensor, eps: float, group_size: int | None
+        self, values: torch.Tensor, eps: float, group_size: int
     ) -> torch.Tensor:
-        if group_size is not None:
-            values = values.unflatten(-1, (-1, group_size))
+        values = values.unflatten(-1, (-1, group_size))
         normalized = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + eps)
-        return normalized.flatten(-2) if group_size is not None else normalized
+        return normalized.flatten(-2)
 
     def __call__(
         self,
@@ -47,8 +46,15 @@ class TorchGroupedRMSNorm(OpImpl):
         group_size: int | None = None,
         zero_centered_weight: bool = False,
     ) -> torch.Tensor:
-        """Normalize contiguous channel groups, then scale in FP32."""
-        normalized = self._normalize(hidden_states.float(), eps, group_size)
+        """Normalize channel groups, or the full last dimension, and scale in FP32."""
+        values = hidden_states.float()
+        if group_size is None and values.numel() == 0:
+            normalized = values
+        else:
+            if group_size is None:
+                values = torch.atleast_1d(values)
+                group_size = values.shape[-1]
+            normalized = self._normalize(values, eps, group_size).reshape_as(hidden_states)
         scale = weight.float()
         if zero_centered_weight:
             scale = 1.0 + scale

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
+from typing_extensions import override
 
 from torchturbo.runtime import TurboDevice
 
@@ -23,6 +26,7 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         super().__init__()
         self.attention_interface = self.flash_attention_forward
 
+    @override
     def available(self) -> bool:
         try:
             from torch_npu import npu_fusion_attention  # noqa: F401
@@ -46,7 +50,6 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         valid_tokens = token_ids >= 0
         lengths = valid_tokens.sum(dim=-1).flatten()
         query_indices = torch.nonzero(lengths, as_tuple=False).flatten()
-        # Match HF's FP32 correction even when this chunk has no valid queries.
         output_dtype = query.dtype
         if query.dtype == torch.float32 and target_dtype is not None:
             output_dtype = target_dtype
@@ -67,7 +70,7 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         selected_query = query.flatten(0, 1).index_select(0, query_indices)
         selected_key = key.flatten(0, 1).index_select(0, key_indices)
         selected_value = value.flatten(0, 1).index_select(0, key_indices)
-        lengths = lengths.index_select(0, query_indices).to(torch.int32)
+        lengths = lengths.index_select(0, query_indices)
         num_queries = query_indices.numel()
         num_kv_heads = key.shape[2]
         heads_per_kv = query.shape[2] // num_kv_heads
@@ -75,30 +78,28 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         # heads into the query sequence preserves every score and KV derivative.
         selected_query = selected_query.unflatten(1, (num_kv_heads, heads_per_kv))
         selected_query = selected_query.transpose(1, 2).flatten(0, 1)
-        cu_query = torch.arange(
-            0, (num_queries + 1) * heads_per_kv, heads_per_kv,
-            dtype=torch.int32, device=query.device,
-        )
-        cu_key = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
+        query_ends = tuple(range(heads_per_kv, (num_queries + 1) * heads_per_kv, heads_per_kv))
+        key_ends = tuple(lengths.cumsum(0, dtype=torch.int32).tolist())
+        if query.dtype == torch.float32 and target_dtype is not None:
+            selected_query, selected_key, selected_value = (
+                tensor.to(target_dtype) for tensor in (selected_query, selected_key, selected_value)
+            )
+        if softmax_scale is None:
+            softmax_scale = 1.0 / math.sqrt(query.shape[-1])
 
-        from transformers.modeling_flash_attention_utils import _flash_attention_forward
+        from torch_npu import npu_fusion_attention
 
-        selected_output = _flash_attention_forward(
-            selected_query.unsqueeze(0),
-            selected_key.unsqueeze(0),
-            selected_value.unsqueeze(0),
-            None,
-            selected_query.shape[0],
-            False,
-            dropout=dropout,
-            softmax_scale=softmax_scale,
-            target_dtype=target_dtype,
-            cu_seq_lens_q=cu_query,
-            cu_seq_lens_k=cu_key,
-            max_length_q=heads_per_kv,
-            max_length_k=token_ids.shape[-1],
-            attn_implementation="flash_attention_2",
-        )
+        selected_output = npu_fusion_attention(
+            selected_query,
+            selected_key,
+            selected_value,
+            head_num=num_kv_heads,
+            input_layout="TND",
+            actual_seq_qlen=query_ends,
+            actual_seq_kvlen=key_ends,
+            scale=softmax_scale,
+            keep_prob=1.0 - dropout,
+        )[0]
         selected_output = selected_output.reshape(
             num_queries, heads_per_kv, num_kv_heads, value.shape[-1]
         ).transpose(1, 2).flatten(1, 2)

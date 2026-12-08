@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import copy
-import itertools
 
 import pytest
 import torch
 import torch.nn.functional as F
-import transformers.modeling_flash_attention_utils as flash_utils
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
@@ -16,48 +14,13 @@ from torchturbo.models.qwen4_exp import qsa
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
 from torchturbo.ops.providers.native import qsa as native_qsa
 
-from ..flash_attention_fakes import lazy_flash_attention_kernels, process_flash_kwargs
-from .test_model import _small_config, _token_ids_to_mask, flash_qsa_attention
-
-
-def _cpu_varlen_kernel(
-    query,
-    key,
-    value,
-    cu_seqlens_q,
-    cu_seqlens_k,
-    *,
-    causal,
-    softmax_scale=None,
-    dropout_p=0.0,
-    **kwargs,
-):
-    assert not causal
-    assert cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
-    assert int(cu_seqlens_q[-1]) == query.shape[0]
-    assert int(cu_seqlens_k[-1]) == key.shape[0] == value.shape[0]
-    outputs = []
-    repeats = query.shape[1] // key.shape[1]
-    for i, (start, stop) in enumerate(itertools.pairwise(cu_seqlens_k)):
-        q = query[cu_seqlens_q[i] : cu_seqlens_q[i + 1]].transpose(0, 1)
-        k = key[start:stop].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        v = value[start:stop].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        outputs.append(
-            F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                scale=softmax_scale,
-                dropout_p=dropout_p,
-            ).transpose(0, 1)
-        )
-    return torch.cat(outputs)
-
-
-def _flash_kwargs(**kwargs):
-    result = process_flash_kwargs(**kwargs)
-    result["dropout_p"] = kwargs["dropout"]
-    return result
+from .test_model import (
+    _cpu_qsa_fusion_attention,
+    _patch_qsa_kernel,
+    _small_config,
+    _token_ids_to_mask,
+    flash_qsa_attention,
+)
 
 
 @pytest.fixture
@@ -65,15 +28,10 @@ def flash_calls(monkeypatch):
     calls = []
 
     def varlen(query, key, value, **kwargs):
-        calls.append((kwargs["cu_seqlens_q"].numel() - 1, key.shape[0]))
-        return _cpu_varlen_kernel(query, key, value, **kwargs)
+        calls.append((len(kwargs["actual_seq_qlen"]), key.shape[0]))
+        return _cpu_qsa_fusion_attention(query, key, value, **kwargs)
 
-    kernels = lazy_flash_attention_kernels(None, varlen)
-    monkeypatch.setattr(
-        flash_utils,
-        "lazy_import_flash_attention",
-        lambda implementation: (kernels, _flash_kwargs),
-    )
+    _patch_qsa_kernel(monkeypatch, varlen)
     return calls
 
 
@@ -319,16 +277,10 @@ def test_qsa_checkpoint_preserves_dropout_rng(monkeypatch, flash_calls) -> None:
         torch.testing.assert_close(actual, reference)
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> None:
-    if device_type == "cuda":
-        if not torch.cuda.is_available():
-            pytest.skip("requires CUDA")
-        pytest.importorskip("flash_attn")
-    else:
-        pytest.importorskip("torch_npu")
-        if not torch.npu.is_available():
-            pytest.skip("requires an NPU")
+def test_qsa_npu_kernel_matches_dense_reference(monkeypatch) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU")
 
     torch.manual_seed(19)
     query = torch.randn(1, 17, 4, 32).to(torch.bfloat16).float().requires_grad_()
@@ -339,11 +291,11 @@ def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> 
         count = min(i + 1, 5)
         token_ids[0, i, :count] = torch.randperm(i + 1)[:count].int()
     device_inputs = [
-        tensor.detach().to(device=device_type, dtype=torch.bfloat16).requires_grad_()
+        tensor.detach().to(device="npu", dtype=torch.bfloat16).requires_grad_()
         for tensor in (query, key, value)
     ]
     monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 4096)
-    actual = flash_qsa_attention(*device_inputs, token_ids.to(device_type))
+    actual = flash_qsa_attention(*device_inputs, token_ids.to("npu"))
     expected = F.scaled_dot_product_attention(
         query.transpose(1, 2),
         key.repeat_interleave(2, dim=2).transpose(1, 2),
@@ -351,7 +303,7 @@ def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> 
         attn_mask=_token_ids_to_mask(token_ids, key.shape[1]),
     ).transpose(1, 2)
     probe = torch.randn_like(expected).to(torch.bfloat16).float()
-    actual.backward(probe.to(device=device_type, dtype=torch.bfloat16))
+    actual.backward(probe.to(device="npu", dtype=torch.bfloat16))
     expected.backward(probe)
 
     torch.testing.assert_close(actual.float().cpu(), expected, rtol=0.02, atol=0.02)

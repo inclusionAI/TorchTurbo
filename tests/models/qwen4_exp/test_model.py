@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -97,48 +99,44 @@ def _token_ids_to_mask(token_ids: torch.Tensor, key_length: int) -> torch.Tensor
     return selected[..., :key_length].unsqueeze(1)
 
 
-def _cpu_qsa_varlen_attention(
+def _cpu_qsa_fusion_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    _attention_mask: torch.Tensor | None,
-    _query_length: int,
-    _is_causal: bool,
-    dropout: float = 0.0,
-    softmax_scale: float | None = None,
     *,
-    cu_seq_lens_q: torch.Tensor,
-    cu_seq_lens_k: torch.Tensor,
-    **_kwargs,
-) -> torch.Tensor:
+    head_num: int,
+    input_layout: str,
+    actual_seq_qlen: tuple[int, ...],
+    actual_seq_kvlen: tuple[int, ...],
+    scale: float,
+    keep_prob: float,
+) -> tuple[torch.Tensor, None, None, None]:
+    assert input_layout == "TND"
+    assert query.shape[1] == key.shape[1] == value.shape[1] == head_num
+    assert actual_seq_qlen[-1] == query.shape[0]
+    assert actual_seq_kvlen[-1] == key.shape[0] == value.shape[0]
+    query_ranges = pairwise((0, *actual_seq_qlen))
+    key_ranges = pairwise((0, *actual_seq_kvlen))
     outputs = []
-    for query_idx in range(cu_seq_lens_q.numel() - 1):
-        q = query[:, cu_seq_lens_q[query_idx] : cu_seq_lens_q[query_idx + 1]].transpose(1, 2)
-        key_start = int(cu_seq_lens_k[query_idx])
-        key_stop = int(cu_seq_lens_k[query_idx + 1])
-        k = key[:, key_start:key_stop].transpose(1, 2)
-        v = value[:, key_start:key_stop].transpose(1, 2)
-        repeats = q.shape[1] // k.shape[1]
-        k = k.repeat_interleave(repeats, dim=1)
-        v = v.repeat_interleave(repeats, dim=1)
+    for (query_start, query_end), (key_start, key_end) in zip(query_ranges, key_ranges, strict=True):
+        q = query[query_start:query_end].transpose(0, 1)
+        k = key[key_start:key_end].transpose(0, 1)
+        v = value[key_start:key_end].transpose(0, 1)
         outputs.append(
             torch.nn.functional.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                dropout_p=dropout,
-                scale=softmax_scale,
-            ).transpose(1, 2)
+                q, k, v, dropout_p=1.0 - keep_prob, scale=scale,
+            ).transpose(0, 1)
         )
-    return torch.cat(outputs, dim=1)
+    return torch.cat(outputs), None, None, None
+
+
+def _patch_qsa_kernel(monkeypatch, kernel=_cpu_qsa_fusion_attention) -> None:
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=kernel))
 
 
 def _patch_cpu_qsa(monkeypatch) -> None:
     monkeypatch.setattr(get_ops(), "qsa_attention", NpuFlashQsaAttention())
-    monkeypatch.setattr(
-        "transformers.modeling_flash_attention_utils._flash_attention_forward",
-        _cpu_qsa_varlen_attention,
-    )
+    _patch_qsa_kernel(monkeypatch)
 
 
 def test_parallel_forwards_are_bound_per_model_instance() -> None:
@@ -650,24 +648,16 @@ def test_latest_modeling_accepts_three_axis_mrope_positions() -> None:
 def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> None:
     captured = {}
 
-    def fake_varlen_attention(
-        query, key, value, attention_mask, query_length, is_causal, **kwargs
-    ):
+    def fake_varlen_attention(query, key, value, **kwargs):
         captured.update(
             query=query,
             key=key,
-            cu_q=kwargs["cu_seq_lens_q"],
-            cu_k=kwargs["cu_seq_lens_k"],
-            is_causal=is_causal,
+            query_ends=kwargs["actual_seq_qlen"],
+            key_ends=kwargs["actual_seq_kvlen"],
         )
-        return _cpu_qsa_varlen_attention(
-            query, key, value, attention_mask, query_length, is_causal, **kwargs
-        )
+        return _cpu_qsa_fusion_attention(query, key, value, **kwargs)
 
-    monkeypatch.setattr(
-        "transformers.modeling_flash_attention_utils._flash_attention_forward",
-        fake_varlen_attention,
-    )
+    _patch_qsa_kernel(monkeypatch, fake_varlen_attention)
     query = torch.randn(1, 4, 4, 8, dtype=torch.double, requires_grad=True)
     key = torch.randn(1, 4, 2, 8, dtype=torch.double, requires_grad=True)
     value = torch.randn_like(key, requires_grad=True)
@@ -683,17 +673,10 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
         softmax_scale=8**-0.5,
     )
 
-    assert captured["query"].shape[1] == int(captured["cu_q"][-1])
-    assert captured["query"].shape[1] * captured["query"].shape[2] == 3 * 4
-    assert captured["key"].shape == (1, 6, 2, 8)
-    torch.testing.assert_close(
-        captured["cu_q"],
-        torch.arange(4, dtype=torch.int32) * (4 // captured["query"].shape[2]),
-    )
-    torch.testing.assert_close(
-        captured["cu_k"], torch.tensor([0, 1, 3, 6], dtype=torch.int32)
-    )
-    assert captured["is_causal"] is False
+    assert captured["query"].shape == (6, 2, 8)
+    assert captured["key"].shape == (6, 2, 8)
+    assert captured["query_ends"] == (2, 4, 6)
+    assert captured["key_ends"] == (1, 3, 6)
 
     reference_inputs = [
         tensor.detach().clone().requires_grad_() for tensor in (query, key, value)

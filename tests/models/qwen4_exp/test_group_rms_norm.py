@@ -13,15 +13,16 @@ from torchturbo.runtime.cpu import CpuRuntime
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("noncontiguous", [False, True])
 @pytest.mark.parametrize("groups", [2, 4])
+@pytest.mark.parametrize("group_size", [None, 16])
 def test_group_norm_keeps_per_group_statistics_and_channel_weights(
-    monkeypatch, dtype, noncontiguous, groups
+    monkeypatch, dtype, noncontiguous, groups, group_size
 ):
     dispatcher = OpDispatcher(
         device_runtime=CpuRuntime(), registry=registry, default_policy=OpPolicy.NATIVE
     )
     monkeypatch.setattr(model_module, "ops", dispatcher)
     torch.manual_seed(761)
-    module = Qwen4ExpTextRMSNorm(groups * 16, group_size=16).to(dtype)
+    module = Qwen4ExpTextRMSNorm(groups * 16, group_size=group_size).to(dtype)
     with torch.no_grad():
         module.weight.uniform_(-0.5, 0.5)
     value = torch.randn(2, 3, groups * 16, dtype=dtype)
