@@ -19,13 +19,11 @@ from torchturbo.models.modules.attention.ulysses import all_gather_sp_with_grad_
 from torchturbo.models.qwen4_exp import qsa
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
 from torchturbo.ops import OpPolicy, get_or_create_ops
-from torchturbo.ops import qsa as qsa_ops
 from torchturbo.ops.providers.native import qsa as native_qsa
-from torchturbo.ops.providers.npu.qsa import flash_qsa_attention
 from torchturbo.runtime.cpu import CpuRuntime
 from torchturbo.runtime.npu import NpuRuntime
 
-from .test_model import _small_config
+from .test_model import _small_config, flash_qsa_attention
 from .test_qsa_varlen import _reference_attention
 
 
@@ -139,7 +137,7 @@ def _run_qsa(rank: int, init_file: str, ratio12: bool) -> None:
         group_id = rank % 2
         with (
             patch.object(native_qsa, "_INDEXER_CHUNK_SIZE", 3),
-            patch.object(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", 8192),
+            patch.object(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 8192),
         ):
             # Cross-rank samples, an entirely padded rank, and no padding.
             checkpoint_modes = (None, False, True)

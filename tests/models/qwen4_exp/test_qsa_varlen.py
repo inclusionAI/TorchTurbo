@@ -12,11 +12,10 @@ import transformers.modeling_flash_attention_utils as flash_utils
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
-from torchturbo.ops import qsa as qsa_ops
-from torchturbo.ops.providers.npu.qsa import flash_qsa_attention
+from torchturbo.ops.providers.native import qsa as native_qsa
 
 from ..flash_attention_fakes import lazy_flash_attention_kernels
-from .test_model import _token_ids_to_mask
+from .test_model import _token_ids_to_mask, flash_qsa_attention
 from .test_qsa_attention import _cpu_varlen_kernel, _flash_kwargs
 
 
@@ -75,7 +74,7 @@ def test_varlen_chunks_preserve_selection_and_independent_gradients(
 
     kernels = lazy_flash_attention_kernels(None, varlen)
     monkeypatch.setattr(flash_utils, "lazy_import_flash_attention", lambda *a, **k: (kernels, _flash_kwargs))
-    monkeypatch.setattr(qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", batch_size * 2051 * 2 * 8 * 4 * 2 * 5)
+    monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", batch_size * 2051 * 2 * 8 * 4 * 2 * 5)
     inputs, ids = _inputs(batch_size, 17, torch.float32, padding_only, 8)
     reference = [t.detach().clone().requires_grad_() for t in inputs]
     function = partial(
@@ -112,7 +111,7 @@ def test_native_varlen_output_and_gradients(
 ):
     pytest.importorskip("torch_npu")
     monkeypatch.setattr(
-        qsa_ops, "_QSA_ATTENTION_MAX_KV_BYTES", batch_size * 2051 * 2 * 256 * 2 * 2 * 5
+        native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", batch_size * 2051 * 2 * 256 * 2 * 2 * 5
     )
     inputs, ids = _inputs(batch_size, key_length, dtype, padding_only, 256)
     device_inputs = [

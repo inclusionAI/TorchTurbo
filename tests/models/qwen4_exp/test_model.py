@@ -27,9 +27,12 @@ from torchturbo.models.qwen4_exp.modeling_qwen4_exp import (
 from torchturbo.models.qwen4_exp.qsa import qsa_indexer_forward
 from torchturbo.models.registry import get_model
 from torchturbo.ops import get_ops
-from torchturbo.ops.providers.npu.qsa import NpuFlashQsaAttention, flash_qsa_attention
-from torchturbo.ops.qsa import blocks_to_token_ids
+from torchturbo.ops.providers.native.qsa import TorchQsaAttention
+from torchturbo.ops.providers.npu.qsa import NpuFlashQsaAttention
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
+
+
+flash_qsa_attention = NpuFlashQsaAttention()._attend_tokens
 
 
 def _small_config() -> Qwen4ExpConfig:
@@ -130,7 +133,7 @@ def _cpu_qsa_varlen_attention(
 def _patch_cpu_qsa(monkeypatch) -> None:
     monkeypatch.setattr(get_ops(), "qsa_attention", NpuFlashQsaAttention())
     monkeypatch.setattr(
-        "torchturbo.ops.providers.npu.qsa.flash_attention_forward",
+        "transformers.modeling_flash_attention_utils._flash_attention_forward",
         _cpu_qsa_varlen_attention,
     )
 
@@ -659,7 +662,7 @@ def test_qsa_attention_matches_masked_reference_and_gradients(monkeypatch) -> No
         )
 
     monkeypatch.setattr(
-        "torchturbo.ops.providers.npu.qsa.flash_attention_forward",
+        "transformers.modeling_flash_attention_utils._flash_attention_forward",
         fake_varlen_attention,
     )
     query = torch.randn(1, 4, 4, 8, dtype=torch.double, requires_grad=True)
@@ -732,7 +735,7 @@ def test_qsa_indexer_matches_packed_reference(monkeypatch, query_chunk_size) -> 
     expected = indexer(hidden_states, (cos, sin), packed_causal, past_key_values=None)
     blocks = qsa_indexer_forward(indexer, hidden_states, (cos, sin), cu_seqlens)
     assert blocks.shape == (1, 26, indexer.block_topk)
-    token_ids = blocks_to_token_ids(
+    token_ids = TorchQsaAttention._blocks_to_token_ids(
         blocks, cu_seqlens, query_offset=0, block_size=indexer.compress_ratio,
     )
 
