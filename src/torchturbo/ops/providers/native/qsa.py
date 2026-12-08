@@ -111,6 +111,10 @@ class TorchQsaIndexer(OpImpl):
     devices=(),
 )
 class TorchQsaAttention(OpImpl):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attention_interface = self.eager_attention_forward
+
     def __call__(
         self,
         query: torch.Tensor,
@@ -179,5 +183,3 @@ class TorchQsaAttention(OpImpl):
             scale=softmax_scale, enable_gqa=query_rows.shape[1] != key.shape[1],
         )
         return output.masked_fill(~visible, 0).squeeze(2).unflatten(0, query.shape[:2])
-
-    attention_interface = eager_attention_forward

@@ -19,6 +19,10 @@ from ..native.qsa import TorchQsaAttention
     devices=(TurboDevice.NPU,),
 )
 class NpuFlashQsaAttention(TorchQsaAttention):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attention_interface = self.flash_attention_forward
+
     def available(self) -> bool:
         try:
             from torch_npu import npu_fusion_attention  # noqa: F401
@@ -100,5 +104,3 @@ class NpuFlashQsaAttention(TorchQsaAttention):
         ).transpose(1, 2).flatten(1, 2)
         output = output.index_copy(0, query_indices, selected_output)
         return output.view(batch_size, query_length, *output.shape[1:])
-
-    attention_interface = flash_attention_forward
