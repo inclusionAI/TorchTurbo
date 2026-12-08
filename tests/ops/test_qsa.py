@@ -12,10 +12,14 @@ def test_packed_qsa_attention_matches_dense_attention_and_gradients():
     query = torch.randn(1, 5, 4, 8, requires_grad=True)
     key = torch.randn(1, 8, 2, 8, requires_grad=True)
     value = torch.randn(1, 8, 2, 6, requires_grad=True)
-    blocks = torch.tensor([[[-1, 0], [-1, 0], [-1, 0], [-1, -1], [-1, -1]]], dtype=torch.int32)
+    token_ids = torch.tensor(
+        [[[-1, -1, 3, 4, -1], [-1, -1, 3, 4, 5], [-1, -1, 3, 4, -1],
+          [-1, -1, -1, -1, -1], [-1, -1, -1, -1, -1]]],
+        dtype=torch.int32,
+    )
     lengths = torch.tensor([0, 3, 7], dtype=torch.int32)
     actual = dispatcher.qsa_attention(
-        query, key, value, blocks, lengths, query_offset=4, block_size=2,
+        query, key, value, token_ids, lengths, query_offset=4, block_size=2,
     )
     mask = torch.tensor([
         [0, 0, 0, 1, 1, 0, 0, 0],

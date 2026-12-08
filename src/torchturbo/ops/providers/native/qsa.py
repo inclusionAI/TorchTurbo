@@ -18,79 +18,60 @@ _QSA_ATTENTION_MAX_KV_BYTES = 1 << 30
 
 
 @register_op(
-    op_name="qsa_indexer_blocks",
-    impl_name="torch_qsa_indexer_blocks",
+    op_name="qsa_indexer",
+    impl_name="torch_qsa_indexer",
     kind=OpImplKind.NATIVE,
     priority=0,
     devices=(),
 )
-class TorchQsaIndexerBlocks(OpImpl):
+class TorchQsaIndexer(OpImpl):
     def __call__(
         self,
         query: torch.Tensor,
         keys: torch.Tensor,
-        *,
-        query_start: int,
-        block_size: int,
-        topk: int,
-    ) -> torch.Tensor:
-        """Select visible complete blocks for [tokens, heads, width] queries.
-
-        Keys are the caller's [blocks, width] compressed keys for one sample.
-        Return sample-local int32 block IDs, followed by -1 for unused slots.
-        """
-        selected = torch.full((query.shape[0], topk), -1, device=query.device, dtype=torch.int32)
-        for first in range(0, query.shape[0], _INDEXER_CHUNK_SIZE):
-            last = min(first + _INDEXER_CHUNK_SIZE, query.shape[0])
-            num_blocks = min((query_start + last) // block_size, keys.shape[0])
-            if num_blocks == 0:
-                continue
-            complete = (torch.arange(first, last, device=query.device) + query_start + 1) // block_size
-            scores = query[first:last].float() @ keys[:num_blocks].float().transpose(0, 1)
-            scores = scores.relu().sum(1) / math.sqrt(query.shape[-1])
-            visible = torch.arange(num_blocks, device=query.device) < complete[:, None]
-            scores.masked_fill_(~visible, torch.finfo(scores.dtype).min)
-            count = min(topk, num_blocks)
-            block_ids = scores.topk(count, dim=-1).indices
-            selected[first:last, :count] = block_ids.masked_fill(block_ids >= complete[:, None], -1)
-        return selected
-
-
-@register_op(
-    op_name="qsa_attention",
-    impl_name="torch_qsa_attention",
-    kind=OpImplKind.NATIVE,
-    priority=0,
-    devices=(),
-)
-class TorchQsaAttention(OpImpl):
-    def __call__(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        block_ids: torch.Tensor,
         cu_seq_lens: torch.Tensor,
         *,
         query_offset: int,
         block_size: int,
-        dropout: float = 0.0,
-        softmax_scale: float | None = None,
-        target_dtype: torch.dtype | None = None,
+        topk: int,
     ) -> torch.Tensor:
-        """Attend to selected blocks and the causal tail in BSND layout."""
-        token_ids = self._blocks_to_token_ids(
-            block_ids, cu_seq_lens, query_offset=query_offset, block_size=block_size,
-        )
-        return self._attend_tokens(
-            query, key, value, token_ids, dropout=dropout,
-            softmax_scale=softmax_scale, target_dtype=target_dtype,
+        """Select global KV rows for local [tokens, heads, width] queries.
+
+        Compressed keys concatenate the complete blocks of each sample. The
+        output is [1, tokens, topk * block_size + block_size - 1]. Complete
+        blocks occupy the first slots, followed by the causal tail and padding.
+        """
+        boundaries = cu_seq_lens.tolist()
+        block_ids = query.new_full((1, query.shape[0], topk), -1, dtype=torch.int32)
+        key_offset = 0
+        for start, stop in itertools.pairwise(boundaries):
+            num_blocks = (stop - start) // block_size
+            sample_keys = keys[key_offset : key_offset + num_blocks]
+            key_offset += num_blocks
+            first = max(start - query_offset, 0)
+            last = min(stop - query_offset, query.shape[0])
+            for left in range(first, last, _INDEXER_CHUNK_SIZE):
+                right = min(left + _INDEXER_CHUNK_SIZE, last)
+                visible = min((query_offset + right - start) // block_size, num_blocks)
+                if visible == 0:
+                    continue
+                positions = torch.arange(left, right, device=query.device) + query_offset - start
+                complete = (positions + 1) // block_size
+                scores = query[left:right].float() @ sample_keys[:visible].float().transpose(0, 1)
+                scores = scores.relu().sum(1) / math.sqrt(query.shape[-1])
+                mask = torch.arange(visible, device=query.device) < complete[:, None]
+                scores.masked_fill_(~mask, torch.finfo(scores.dtype).min)
+                count = min(topk, visible)
+                ids = scores.topk(count, dim=-1).indices
+                block_ids[0, left:right, :count] = ids.masked_fill(ids >= complete[:, None], -1)
+        return self._blocks_to_token_ids(
+            block_ids, boundaries, query_offset=query_offset, block_size=block_size,
         )
 
     @staticmethod
     def _blocks_to_token_ids(
         block_ids: torch.Tensor,
-        cu_seq_lens: torch.Tensor,
+        boundaries: list[int],
         *,
         query_offset: int,
         block_size: int,
@@ -100,7 +81,7 @@ class TorchQsaAttention(OpImpl):
         block_width = budget * block_size
         token_ids = block_ids.new_full((batch, length, block_width + block_size - 1), -1)
         offsets = torch.arange(block_size, device=block_ids.device, dtype=block_ids.dtype)
-        for start, stop in itertools.pairwise(cu_seq_lens.tolist()):
+        for start, stop in itertools.pairwise(boundaries):
             first = max(start - query_offset, 0)
             last = min(stop - query_offset, length)
             for first_row in range(first, last, _BLOCK_EXPANSION_CHUNK_SIZE):
@@ -119,6 +100,38 @@ class TorchQsaAttention(OpImpl):
                 # provider leaves gaps in its selection.
                 ids[..., block_width:] = (tail + start).masked_fill(tail > positions[:, None], -1)
         return token_ids
+
+
+@register_op(
+    op_name="qsa_attention",
+    impl_name="torch_qsa_attention",
+    kind=OpImplKind.NATIVE,
+    priority=0,
+    devices=(),
+)
+class TorchQsaAttention(OpImpl):
+    def __call__(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_ids: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        dropout: float = 0.0,
+        softmax_scale: float | None = None,
+        target_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Attend to the global KV rows selected by the packed indexer.
+
+        Sequence metadata is available for providers using sample-local layouts.
+        """
+        return self._attend_tokens(
+            query, key, value, token_ids, dropout=dropout,
+            softmax_scale=softmax_scale, target_dtype=target_dtype,
+        )
 
     def _attend_tokens(
         self,

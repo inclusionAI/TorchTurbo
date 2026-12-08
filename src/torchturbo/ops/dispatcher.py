@@ -585,19 +585,20 @@ class OpDispatcher:
             impl=impl,
         )
 
-    def qsa_indexer_blocks(
+    def qsa_indexer(
         self,
         query: torch.Tensor,
         keys: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
         *,
-        query_start: int,
+        query_offset: int,
         block_size: int,
         topk: int,
         impl: str | None = None,
     ) -> torch.Tensor:
-        """Select complete blocks for one sample, using -1 for unused slots."""
+        """Select global packed KV rows with -1 for unused slots."""
         return self._dispatch(
-            "qsa_indexer_blocks", query, keys, query_start=query_start,
+            "qsa_indexer", query, keys, cu_seq_lens, query_offset=query_offset,
             block_size=block_size, topk=topk, impl=impl,
         )
 
@@ -606,7 +607,7 @@ class OpDispatcher:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        block_ids: torch.Tensor,
+        token_ids: torch.Tensor,
         cu_seq_lens: torch.Tensor,
         *,
         query_offset: int,
@@ -616,9 +617,9 @@ class OpDispatcher:
         target_dtype: torch.dtype | None = None,
         impl: str | None = None,
     ) -> torch.Tensor:
-        """Attend to selected packed blocks and the causal tail in BSND layout."""
+        """Attend to selected packed KV rows in BSND layout."""
         return self._dispatch(
-            "qsa_attention", query, key, value, block_ids, cu_seq_lens,
+            "qsa_attention", query, key, value, token_ids, cu_seq_lens,
             query_offset=query_offset, block_size=block_size, dropout=dropout,
             softmax_scale=softmax_scale, target_dtype=target_dtype, impl=impl,
         )

@@ -29,7 +29,7 @@ def qsa_indexer_forward(
     sp_size: int = 1,
     sp_rank: int = 0,
 ) -> torch.Tensor:
-    """Project and pool QSA keys, then select sample-local complete blocks."""
+    """Project and pool QSA keys, then select packed KV rows."""
     batch_size, local_length, _ = hidden_states.shape
     if batch_size != 1:
         raise ValueError("Packed QSA expects a single flattened batch row.")
@@ -57,41 +57,27 @@ def qsa_indexer_forward(
         raw_keys = raw_keys.to(raw_key_dtype)
 
     ratio = indexer.compress_ratio
-    block_ids = torch.full(
-        (batch_size, local_length, indexer.block_topk), -1,
-        dtype=torch.int32, device=hidden_states.device,
-    )
-    query_offset = sp_rank * local_length
-    for segment_start, segment_stop in itertools.pairwise(cu_seq_lens.tolist()):
-        query_start = max(segment_start, query_offset)
-        query_stop = min(segment_stop, query_offset + local_length)
-        if query_start >= query_stop:
-            continue
+    boundaries = cu_seq_lens.tolist()
+    starts = [
+        torch.arange(start, stop - (stop - start) % ratio, ratio, device=raw_keys.device)
+        for start, stop in itertools.pairwise(boundaries)
+    ]
+    block_starts = torch.cat(starts) if starts else query.new_empty(0, dtype=torch.long)
+    block_positions = block_starts[:, None] + torch.arange(ratio, device=raw_keys.device)
+    pooled = raw_keys[0].index_select(0, block_positions.flatten()).unflatten(0, (-1, ratio))
+    pooled = indexer.k_layernorm(pooled.float().mean(dim=1).to(raw_keys.dtype))
+    block_keys = apply_rotary_pos_emb(
+        pooled[None, :, None],
+        cos=cos.index_select(1, block_starts),
+        sin=sin.index_select(1, block_starts),
+        unsqueeze_dim=2,
+    )[0, :, 0]
 
-        # Later blocks cannot be visible to any query owned by this rank.
-        num_blocks = (query_stop - segment_start) // ratio
-        if not num_blocks:
-            continue
-        block_stop = segment_start + num_blocks * ratio
-        block_slice = slice(segment_start, block_stop, ratio)
-        pooled_keys = raw_keys[:, segment_start:block_stop].unflatten(
-            1, (num_blocks, ratio)
-        )
-        pooled_keys = indexer.k_layernorm(
-            pooled_keys.float().mean(dim=2).to(raw_keys.dtype)
-        )
-        block_keys = apply_rotary_pos_emb(
-            pooled_keys.unsqueeze(2), cos=cos[:, block_slice], sin=sin[:, block_slice],
-            unsqueeze_dim=2,
-        )[0, :, 0]
-
-        local_queries = slice(query_start - query_offset, query_stop - query_offset)
-        block_ids[0, local_queries] = ops.qsa_indexer_blocks(
-            query[0, local_queries], block_keys,
-            query_start=query_start - segment_start,
+    with torch.no_grad():
+        return ops.qsa_indexer(
+            query[0], block_keys, cu_seq_lens, query_offset=sp_rank * local_length,
             block_size=ratio, topk=indexer.block_topk,
         )
-    return block_ids
 
 
 def qsa_forward(
@@ -118,7 +104,7 @@ def qsa_forward(
             **kwargs,
         )
 
-    block_ids = qsa_indexer_forward(
+    token_ids = qsa_indexer_forward(
         self.indexer,
         hidden_states,
         position_embeddings,
@@ -146,7 +132,7 @@ def qsa_forward(
     key, value = key_value.chunk(2, dim=-1)
 
     output = ops.qsa_attention(
-        query, key, value, block_ids, cu_seq_lens,
+        query, key, value, token_ids, cu_seq_lens,
         query_offset=sp_rank * hidden_states.shape[1],
         block_size=self.indexer.compress_ratio,
         dropout=self.attention_dropout if self.training else 0.0,

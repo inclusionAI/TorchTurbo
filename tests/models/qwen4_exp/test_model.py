@@ -27,7 +27,6 @@ from torchturbo.models.qwen4_exp.modeling_qwen4_exp import (
 from torchturbo.models.qwen4_exp.qsa import qsa_indexer_forward
 from torchturbo.models.registry import get_model
 from torchturbo.ops import get_ops
-from torchturbo.ops.providers.native.qsa import TorchQsaAttention
 from torchturbo.ops.providers.npu.qsa import NpuFlashQsaAttention
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
@@ -535,7 +534,7 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
         assert sp_size == current["size"]
         assert sp_rank == sp_size - 1
         calls.append("indexer")
-        return torch.zeros(1, 4, 1, dtype=torch.int32)
+        return torch.zeros(1, 4, 7, dtype=torch.int32)
 
     def gather(tensor, dim, sp_group, sp_size):
         assert sp_group is current["group"]
@@ -548,7 +547,7 @@ def test_qsa_keeps_queries_local_and_gathers_kv_per_instance(monkeypatch) -> Non
     def attend(query, key, value, selected, lengths, *, query_offset, block_size, **kwargs):
         assert query.shape == (1, 4, 4, 16)
         assert key.shape == value.shape == (1, 4 * current["size"], 1, 16)
-        assert selected.shape == (1, 4, 1)
+        assert selected.shape == (1, 4, 7)
         assert query_offset == 4 * (current["size"] - 1)
         assert block_size == 4
         torch.testing.assert_close(lengths, torch.tensor([0, 4 * current["size"]], dtype=torch.int32))
@@ -733,11 +732,7 @@ def test_qsa_indexer_matches_packed_reference(monkeypatch, query_chunk_size) -> 
     ).unsqueeze(1)
 
     expected = indexer(hidden_states, (cos, sin), packed_causal, past_key_values=None)
-    blocks = qsa_indexer_forward(indexer, hidden_states, (cos, sin), cu_seqlens)
-    assert blocks.shape == (1, 26, indexer.block_topk)
-    token_ids = TorchQsaAttention._blocks_to_token_ids(
-        blocks, cu_seqlens, query_offset=0, block_size=indexer.compress_ratio,
-    )
+    token_ids = qsa_indexer_forward(indexer, hidden_states, (cos, sin), cu_seqlens)
 
     assert token_ids.dtype == torch.int32
     assert token_ids.shape == (1, 26, indexer.token_budget + indexer.compress_ratio - 1)
