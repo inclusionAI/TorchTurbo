@@ -25,7 +25,7 @@ def _load_liv2():
     op_name="qsa_indexer",
     impl_name="npu_liv2_qsa_indexer",
     kind=OpImplKind.CUSTOM,
-    priority=100,
+    priority=0,
     devices=(TurboDevice.NPU,),
     explicit_only=True,
 )

@@ -223,7 +223,7 @@ def qsa_gbsa_attention(
     op_name="qsa_attention",
     impl_name="npu_gbsa_qsa_attention",
     kind=OpImplKind.CUSTOM,
-    priority=-10,
+    priority=0,
     devices=(TurboDevice.NPU,),
     explicit_only=True,
 )
