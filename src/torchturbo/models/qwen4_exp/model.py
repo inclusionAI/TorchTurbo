@@ -36,13 +36,11 @@ from .ple import (
 from .qsa import qsa_forward
 
 
-def _group_rms_norm(
-    module: Qwen4ExpTextRMSNorm, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """Normalize each group while leaving learned FP32 scaling to forward."""
-    rows = hidden_states.reshape(-1, module.group_size)
-    weight = hidden_states.new_ones(module.group_size)
-    return ops.rms_norm(rows, weight, module.eps).reshape_as(hidden_states)
+def _rms_norm_forward(module: Qwen4ExpTextRMSNorm, x: torch.Tensor) -> torch.Tensor:
+    return ops.grouped_rms_norm(
+        x, module.weight, module.eps, group_size=module.group_size,
+        zero_centered_weight=True,
+    )
 
 
 def _filter_vision_packing_kwargs(
@@ -163,8 +161,8 @@ class TurboQwen4ExpForConditionalGeneration(
             _filter_vision_packing_kwargs, with_kwargs=True
         )
         for module in self.modules():
-            if isinstance(module, Qwen4ExpTextRMSNorm) and module.group_size is not None:
-                module._norm = MethodType(_group_rms_norm, module)
+            if isinstance(module, Qwen4ExpTextRMSNorm):
+                module.forward = MethodType(_rms_norm_forward, module)
         for layer in self.model.language_model.layers:
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)

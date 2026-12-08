@@ -12,18 +12,18 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import transformers.modeling_flash_attention_utils as flash_utils
 from torch.utils.checkpoint import checkpoint
 
 import torchturbo.runtime.runtime as runtime_impl
 from torchturbo.models.modules.attention.ulysses import all_gather_sp_with_grad_reduce
 from torchturbo.models.qwen4_exp import qsa
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+from torchturbo.ops import OpPolicy, get_or_create_ops
+from torchturbo.ops.providers.native import qsa as native_qsa
+from torchturbo.runtime.cpu import CpuRuntime
 from torchturbo.runtime.npu import NpuRuntime
 
-from ..flash_attention_fakes import lazy_flash_attention_kernels
-from .test_model import _small_config
-from .test_qsa_attention import _cpu_varlen_kernel, _flash_kwargs
+from .test_model import _small_config, flash_qsa_attention
 from .test_qsa_varlen import _reference_attention
 
 
@@ -119,6 +119,7 @@ def _check_qsa(
 
 
 def _run_qsa(rank: int, init_file: str, ratio12: bool) -> None:
+    get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
     torch.set_num_threads(1)
     os.environ.setdefault(
         "GLOO_SOCKET_IFNAME",
@@ -134,15 +135,9 @@ def _run_qsa(rank: int, init_file: str, ratio12: bool) -> None:
     try:
         groups = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
         group_id = rank % 2
-        kernels = lazy_flash_attention_kernels(None, _cpu_varlen_kernel)
         with (
-            patch.object(
-                flash_utils,
-                "lazy_import_flash_attention",
-                return_value=(kernels, _flash_kwargs),
-            ),
-            patch.object(qsa, "_QSA_INDEXER_QUERY_CHUNK_SIZE", 3),
-            patch.object(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 8192),
+            patch.object(native_qsa, "_INDEXER_CHUNK_SIZE", 3),
+            patch.object(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 8192),
         ):
             # Cross-rank samples, an entirely padded rank, and no padding.
             checkpoint_modes = (None, False, True)
@@ -232,7 +227,7 @@ def _check_native_qsa_varlen(
             torch.cat((key, value), dim=-1), 1, dist.group.WORLD, 2
         )
         global_key, global_value = key_value.chunk(2, dim=-1)
-        output = qsa.qsa_attention_forward(query, global_key, global_value, local_ids)
+        output = flash_qsa_attention(query, global_key, global_value, local_ids)
         # Production QSA gates every local row before its output projection.
         # Retain that activation dependency on padding-only ranks too, so
         # non-reentrant checkpointing recomputes the collective on both peers.
