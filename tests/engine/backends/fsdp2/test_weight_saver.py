@@ -7,6 +7,7 @@ from types import SimpleNamespace
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
 import pytest
+import torch
 import torch.distributed as dist
 from transformers import PretrainedConfig
 
@@ -14,11 +15,13 @@ from torchturbo.engine.backends.fsdp2.checkpoint.weight_saver import (
     ShardedParamManager,
     _sync_mtp_layer_count,
 )
-from torchturbo.engine.config import EngineConfig
+from torchturbo.engine.config import EngineConfig, MTPConfig
 from torchturbo.models.bailing_moe_v3_vl.configuration_bailing_moe_v3_vl import (
     BailingMoeV3VLConfig,
 )
 from torchturbo.models.base import TurboModel
+from torchturbo.models.glm5_next.configuration_glm5_next import Glm5NextConfig
+from torchturbo.models.glm5_next.model import TurboGlm5NextForConditionalGeneration
 from torchturbo.models.kimi_k25.configuration_kimi_k25 import KimiK25Config
 from torchturbo.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -108,6 +111,29 @@ def test_mtp_layer_count_is_read_where_the_source_declares_it(tmp_path):
     _sync_mtp_layer_count(config_path, config.to_dict())
 
     assert config_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("enable_mtp", [False, True])
+def test_glm5_next_exports_without_mtp(tmp_path, enable_mtp):
+    config = Glm5NextConfig(
+        text_config={"num_hidden_layers": 1, "num_nextn_predict_layers": 1},
+        vision_config={"depth": 0},
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.to_dict()))
+    engine_config = EngineConfig(mtp=MTPConfig(enabled=enable_mtp))
+
+    with TurboGlm5NextForConditionalGeneration.init_context(config, engine_config):
+        assert config.text_config.num_nextn_predict_layers == 0
+        with torch.device("meta"):
+            model = TurboGlm5NextForConditionalGeneration._from_config(config)
+
+    assert len(model.model.language_model.layers) == config.text_config.num_hidden_layers
+    assert model.config.text_config.num_nextn_predict_layers == 0
+
+    _sync_mtp_layer_count(config_path, model.config.to_dict())
+
+    assert json.loads(config_path.read_text())["text_config"]["num_nextn_predict_layers"] == 0
 
 
 def test_hf_export_copies_the_source_config(tmp_path):

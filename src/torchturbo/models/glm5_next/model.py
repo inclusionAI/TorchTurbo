@@ -1,14 +1,15 @@
 """TorchTurbo registration and lifecycle hooks for GLM-5.3-Flash."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor
 
-from ...engine.config import ParameterGroup
+from ...engine.config import EngineConfig, ParameterGroup
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..base import TurboVLMModel
 from ..registry import register_model
@@ -112,7 +113,6 @@ class Glm5NextWeightConverter(BaseWeightConverter):
         config.pop("quantization_config", None)
         if "text_config" in config:
             config["text_config"].pop("quantization_config", None)
-            config["text_config"]["num_nextn_predict_layers"] = 0
         config["architectures"] = ["Glm5NextForConditionalGeneration"]
         path.write_text(json.dumps(config, indent=2) + "\n")
 
@@ -127,6 +127,16 @@ class TurboGlm5NextForConditionalGeneration(
         "model.visual.merger",
     )
     language_model_module_names = ("model.language_model", "lm_head")
+
+    @classmethod
+    @contextmanager
+    def init_context(
+        cls, config: Glm5NextConfig, engine_config: EngineConfig
+    ) -> Iterator[None]:
+        # GLM5 Next builds only the main decoder layers.
+        config.text_config.num_nextn_predict_layers = 0
+        with super().init_context(config, engine_config):
+            yield
 
     @property
     def visual(self):
