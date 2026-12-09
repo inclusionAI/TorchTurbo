@@ -7,7 +7,7 @@ import json
 import os
 import socket
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import math
 import torch
@@ -15,6 +15,9 @@ import torch.nn as nn
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
+
+if TYPE_CHECKING:
+    from .dp_rebalance import StepRebalancePlanner
 
 from ..logging import get_logger
 from .backend_registry import get_available_backends, get_backend
@@ -65,7 +68,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         shuffle: bool = True,
         seed: int = 0,
         drop_last: bool = True,
-        step_planner: Callable[[list[list[int]]], list[list[int]]] | None = None,
+        step_planner: StepRebalancePlanner | None = None,
     ) -> None:
         # Let DistributedSampler handle defaults for num_replicas / rank
         super().__init__(
