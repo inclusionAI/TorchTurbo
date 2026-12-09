@@ -16,6 +16,7 @@ import torch.nn.functional as F
 import transformers.modeling_flash_attention_utils as flash_utils
 from torch import Tensor
 
+from torchturbo.adapters.rl import packed
 from torchturbo.models.modules.attention import interface
 from torchturbo.models.modules.attention.qk_clip import QKClipState
 from torchturbo.models.modules.attention.ulysses.ulysses import (
@@ -154,7 +155,99 @@ def _check_packed_attention(
         torch.testing.assert_close(state.max_logits, expected_maxima, msg=failure_message)
 
 
-def _run_packed_attention(rank: int, init_file: str) -> None:
+def _check_hybrid_mtp(rank: int) -> None:
+    from torchturbo.models.bailing_hybrid.configuration_bailing_moe_v3 import BailingMoeV3Config
+    from torchturbo.models.bailing_hybrid.model import TurboBailingMoeV3ForCausalLM
+    from torchturbo.models.modules.attention.ulysses import (
+        patch_forward_for_sp_input_slicing,
+        ulysses_pad_inputs,
+    )
+
+    torch.manual_seed(42)
+    config = BailingMoeV3Config(
+        vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=4,
+        qk_nope_head_dim=2, qk_rope_head_dim=2, kv_lora_rank=4, v_head_dim=4,
+        num_experts=2, num_experts_per_tok=1, n_group=1, topk_group=1,
+        moe_intermediate_size=8, moe_shared_expert_intermediate_size=8,
+        pad_token_id=0, eos_token_id=1, layer_group_size=1, use_cache=False,
+        num_nextn_predict_layers=2,
+        attn_implementation="eager",
+    )
+    # Keep native RMSNorm for the CPU reference and distributed model.
+    del config.mtp_detach_from_backbone
+    with patch.object(TurboBailingMoeV3ForCausalLM, "_pre_init_patches"):
+        model = TurboBailingMoeV3ForCausalLM(config).train()
+
+    assert not model.should_detach_mtp_head()
+    model.config.mtp_detach_from_backbone = True
+    ids = torch.tensor([[2, 3, 4, 5, 6, 7, 8]])
+    samples = [model(input_ids=sample) for sample in ids.split([2, 5], dim=1)]
+    reference = [torch.cat(pair, dim=1) for pair in zip(*(o.mtp_logits for o in samples))]
+    labels = torch.tensor([
+        [[-100, -100, 6, 7, 8, -100, -100]],
+        [[-100, -100, 7, 8, -100, -100, -100]],
+    ])
+    expected_loss = F.cross_entropy(
+        torch.stack(reference).flatten(0, 2), labels.flatten(), reduction="sum"
+    )
+    expected_loss.backward()
+    expected_grads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+
+    model.model._use_flash_attention_2 = True
+    model.register_sp_attention_interface({"sp_group": dist.group.WORLD, "sp_size": 2})
+    spec = model.get_sequence_parallel_input_slicing_spec()
+    patch_forward_for_sp_input_slicing(spec, dist.group.WORLD, 2, rank)
+    cu = torch.tensor([0, 2, 7], dtype=torch.int32)
+    inputs = ulysses_pad_inputs(dict(
+        input_ids=ids, position_ids=torch.tensor([[0, 1, 0, 1, 2, 3, 4]]),
+        cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=5, max_length_k=5,
+    ), spec, 2)
+    embedded = []
+    model.model.word_embeddings.register_forward_pre_hook(
+        lambda module, args: embedded.append(args[0])
+    )
+    actual = model(**inputs).mtp_logits
+    shard = slice(rank * 4, rank * 4 + 4)
+    expected_ids = torch.tensor([
+        [2, 3, 4, 5, 6, 7, 8, 0],
+        [3, 0, 5, 6, 7, 8, 0, 0],
+        [0, 0, 6, 7, 8, 0, 0, 0],
+    ])
+    torch.testing.assert_close(torch.cat(embedded), expected_ids[:, shard])
+    for logits, expected in zip(actual, reference, strict=True):
+        valid = expected[:, shard]
+        torch.testing.assert_close(logits[:, :valid.size(1)], valid)
+    losses = []
+    for logits, targets in zip(actual, labels, strict=True):
+        loss, count = packed.compute_ce_loss_sp(
+            logits, targets, sp_size=2, sp_group=dist.group.WORLD, sp_rank=rank, sp_pad_size=1
+        )
+        assert count == targets.ne(-100).sum()
+        losses.append(loss)
+    total = sum(losses)
+    torch.testing.assert_close(total, expected_loss)
+    total.backward()
+    for name, param in model.named_parameters():
+        if name in expected_grads:
+            # Match FSDP averaging after the differentiable SP sum.
+            dist.all_reduce(param.grad)
+            param.grad.div_(dist.get_world_size())
+            torch.testing.assert_close(param.grad, expected_grads[name], atol=1e-5, rtol=1e-4)
+        else:
+            assert param.grad is None
+
+
+def _check_attention_cases(rank: int) -> None:
+    # Cover an entirely padded rank, a sequence crossing ranks, and no padding.
+    for num_valid_tokens, is_causal, collect_maxima in product(
+        (3, 7, 8), (False, True), (False, True),
+    ):
+        _check_packed_attention(rank, num_valid_tokens, is_causal, collect_maxima)
+
+
+def _run_packed_attention(rank: int, init_file: str, check) -> None:
     torch.set_num_threads(1)
     os.environ.setdefault(
         "GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo",
@@ -168,16 +261,13 @@ def _run_packed_attention(rank: int, init_file: str) -> None:
         flash_kernels = lazy_flash_attention_kernels(None, _cpu_varlen_attention)
         with (
             patch.object(interface, "ops", cpu_ops),
+            patch.object(packed, "ops", cpu_ops),
             patch.object(
                 flash_utils, "lazy_import_flash_attention",
                 return_value=(flash_kernels, process_flash_kwargs),
             ),
         ):
-            # Cover an entirely padded rank, a sequence crossing ranks, and no padding.
-            for num_valid_tokens, is_causal, collect_maxima in product(
-                (3, 7, 8), (False, True), (False, True),
-            ):
-                _check_packed_attention(rank, num_valid_tokens, is_causal, collect_maxima)
+            check(rank)
     finally:
         dist.destroy_process_group()
 
@@ -186,10 +276,11 @@ def _run_packed_attention(rank: int, init_file: str) -> None:
     not (dist.is_available() and dist.is_gloo_available()),
     reason="requires torch.distributed with Gloo support",
 )
-def test_packed_ulysses_matches_independent_samples_across_ranks(tmp_path) -> None:
+@pytest.mark.parametrize("check", [_check_attention_cases, _check_hybrid_mtp], ids=["attention", "hybrid_mtp"])
+def test_packed_ulysses_matches_independent_samples_across_ranks(tmp_path, check) -> None:
     mp.spawn(
         _run_packed_attention,
-        args=(str(tmp_path / "packed-attention"),),
+        args=(str(tmp_path / "packed-attention"), check),
         nprocs=2,
         join=True,
     )

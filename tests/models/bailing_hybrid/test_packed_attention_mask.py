@@ -143,6 +143,7 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
             use_cache=False,
             use_return_dict=True,
             layer_group_size=2,
+            mtp_detach_from_backbone=False,
         ),
         gradient_checkpointing=use_checkpoint,
         _gradient_checkpointing_func=partial(checkpoint, use_reentrant=True),
@@ -156,7 +157,9 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         layers=[Layer(), Layer(mtp=True)],
     )
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
-    output = modeling.BailingMoeV3Model.forward(
+    from torchturbo.models.bailing_hybrid.mtp import decoder_forward
+
+    output = decoder_forward(
         model,
         input_ids=torch.tensor([[1, 2, 3, 4, 5, 0]]),
         position_ids=torch.tensor([[0, 1, 0, 1, 2, 0]]),
