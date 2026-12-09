@@ -29,12 +29,15 @@ class AscendCCausalConv1d(OpImpl):
                 ascendc_causal_conv1d,
             )
         except Exception as exc:  # pragma: no cover - diagnostic
+            import traceback
+
             from torchturbo.logging import get_logger
 
             get_logger(__name__).warning_rank0(
                 "ascendc_causal_conv1d unavailable (will fall back to fla "
                 "under auto): %r\n%s",
                 exc,
+                traceback.format_exc(),
             )
             return False
         return True
