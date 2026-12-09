@@ -13,12 +13,12 @@ from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..base import TurboVLMModel
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
-from .configuration_glm5_3_flash import (
+from .configuration_glm5_next import (
     Glm5NextConfig,
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
-from .modeling_glm5_3_flash import (
+from .modeling_glm5_next import (
     Glm5NextForConditionalGeneration,
     Glm5NextTextLinearAttention,
     Glm5NextTextAttention,
@@ -117,7 +117,6 @@ class Glm5NextWeightConverter(BaseWeightConverter):
         path.write_text(json.dumps(config, indent=2) + "\n")
 
 
-@register_model("glm5_3_flash")
 @register_model("glm5_next", config_cls=Glm5NextConfig, auto_class=AutoModelForCausalLM)
 class TurboGlm5NextForConditionalGeneration(
     TurboVLMModel, Glm5NextForConditionalGeneration
@@ -168,7 +167,7 @@ class TurboGlm5NextForConditionalGeneration(
         return Glm5NextWeightConverter(self, parallel_context, model_path)
 
     def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
-        from .modeling_glm5_3_flash import Glm5NextTextModel
+        from .modeling_glm5_next import Glm5NextTextModel
 
         # GLM slices hidden states after media fusion and global segment parsing.
         return SequenceParallelInputSlicingSpec(
@@ -198,7 +197,7 @@ AutoConfig.register("glm5_next_vision", Glm5NextVisionConfig, exist_ok=True)
 try:
     from transformers import Glm5NextProcessor
 except ImportError:
-    from .processing_glm5_3_flash import Glm5NextProcessor
+    from .processing_glm5_next import Glm5NextProcessor
 AutoProcessor.register(Glm5NextConfig, Glm5NextProcessor, exist_ok=True)
 try:
     from transformers import AutoModelForImageTextToText

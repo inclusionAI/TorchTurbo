@@ -21,7 +21,7 @@ from torchturbo.ops.providers.npu.mhc_pre_sinkhorn_premix import (
     has_mhc_pre_sinkhorn_premix,
 )
 
-from .modeling_glm5_3_flash import (
+from .modeling_glm5_next import (
     Glm5NextTextAttention,
     Glm5NextTextDecoderLayer,
     Glm5NextTextLinearAttention,
@@ -224,7 +224,7 @@ def _get_npu_chunk_kda():
     except ImportError as error:
         raise ImportError(
             "GLM-5.3-Flash NPU KDA requires the fixed-workspace FLA 0.6.0 build "
-            "and Triton-Ascend (see docs/glm5_3_flash_npu_kda.md); "
+            "and Triton-Ascend. "
             "kda_backend='torch' selects the reference implementation."
         ) from error
 

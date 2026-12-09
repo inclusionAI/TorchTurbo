@@ -1,9 +1,9 @@
-from .configuration_glm5_3_flash import (
+from .configuration_glm5_next import (
     Glm5NextConfig,
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
-from .modeling_glm5_3_flash import Glm5NextForConditionalGeneration
+from .modeling_glm5_next import Glm5NextForConditionalGeneration
 from .model import TurboGlm5NextForConditionalGeneration
 
 __all__ = [

@@ -1,27 +1,27 @@
 #!/bin/bash
-# GLM-5.3-Flash SFT with TorchTurbo and ms-swift.
+# GLM-5.3-Flash SFT training with TorchTurbo and LlamaFactory
 #
 # Usage:
-#   bash scripts/runs/glm5_3_flash/install_swift_deps.sh
-#   MODEL=your-model-id bash scripts/runs/glm5_3_flash/swift_sft.sh
+#   bash scripts/runs/glm5_next/install_lf_deps.sh
+#   bash scripts/runs/glm5_next/lf_sft.sh
 
-set -eo pipefail
+set -o pipefail
 set -eux
 
 # model name or path
 MODEL=${MODEL:-/models/GLM5-3-Flash}
 # output directory
-OUTPUT_DIR=${OUTPUT_DIR:-/tmp/tbswift-sft/$(basename "$MODEL")}
+OUTPUT_DIR=${OUTPUT_DIR:-/tmp/tblf-sft/$(basename "$MODEL")}
 # sequence length
 SEQ_LEN=${SEQ_LEN:-65536}
 # finetuning type
 FINETUNING_TYPE=${FINETUNING_TYPE:-full}
 # training dataset (must be registered in ${DATASET_DIR}/dataset_info.json)
-DATASET=${DATASET:-/datasets/AM-Thinking-v1-Distilled/science.jsonl}
-# Use glm5_next for image/video datasets too.
+DATASET=${DATASET:-science}
+# Use glm5_next_vl for image/video datasets.
 TEMPLATE=${TEMPLATE:-glm5_next}
 # Turbo engine flags live in the sibling YAML.
-TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/swift_sft.yaml"}
+TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/lf_sft.yaml"}
 
 export HCCL_CONNECT_TIMEOUT=7200
 export HCCL_EXEC_TIMEOUT=7200
@@ -50,9 +50,10 @@ CUR_TIME=$(date "+%Y%m%d-%H%M%S")
 LOG_FILE=${LOG_FILE_PREFIX:-$OUTPUT_DIR/rank$NODE_RANK}-$CUR_TIME.log
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-RUN_SWIFT="$REPO_ROOT/scripts/runs/run_swift.py"
-SWIFT_SRC_DIR="${SWIFT_SRC_DIR:-/code/ms-swift}"
-export PYTHONPATH="${REPO_ROOT}/src:${SWIFT_SRC_DIR}:${PYTHONPATH:-}"
+RUN_LF="${REPO_ROOT}/scripts/runs/run_lf.py"
+DATASET_DIR="${DATASET_DIR:-${REPO_ROOT}/dataset}"
+LLAMAFACTORY_SRC_DIR="${LLAMAFACTORY_SRC_DIR:-/code/LLaMA-Factory/src}"
+export PYTHONPATH="${REPO_ROOT}/src:${LLAMAFACTORY_SRC_DIR}:${PYTHONPATH:-}"
 
 DISTRIBUTED_ARGS="
     --nproc_per_node $NPUS_PER_NODE \
@@ -66,46 +67,39 @@ mkdir -p $OUTPUT_DIR
 echo $CUR_TIME >> $LOG_FILE
 echo $OUTPUT_DIR >> $LOG_FILE
 
-torchrun $DISTRIBUTED_ARGS "$RUN_SWIFT" sft \
+torchrun $DISTRIBUTED_ARGS $RUN_LF \
     --tt_config "$TT_CONFIG" \
-    --model "$MODEL" \
-    --model_type turbo_glm5_next \
-    --template "$TEMPLATE" \
-    --check_model false \
-    --attn_impl flash_attn \
-    --dataset "$DATASET" \
-    --dataset_shuffle false \
-    --add_non_thinking_prefix true \
-    --loss_scale ignore_empty_think \
-    --train_dataloader_shuffle false \
-    --split_dataset_ratio 0 \
-    --dataset_num_proc 16 \
-    --load_from_cache_file false \
-    --max_length "$SEQ_LEN" \
-    --truncation_strategy delete \
-    --packing true \
-    --packing_length "$SEQ_LEN" \
-    --packing_num_proc 16 \
-    --padding_free true \
-    --tuner_type "$FINETUNING_TYPE" \
-    --bf16 true \
+    --report_to tensorboard \
+    --disable_shuffling \
+    --stage sft \
+    --model_name_or_path $MODEL \
+    --do_train \
+    --flash_attn fa2 \
+    --dataset_dir ${DATASET_DIR} \
+    --dataset $DATASET \
+    --preprocessing_num_workers 16 \
+    --cutoff_len ${SEQ_LEN} \
+    --template ${TEMPLATE} \
+    --finetuning_type ${FINETUNING_TYPE} \
+    --output_dir $OUTPUT_DIR \
+    --overwrite_output_dir \
     --num_train_epochs 1 \
     --per_device_train_batch_size 1 \
     --gradient_accumulation_steps 1 \
-    --average_tokens_across_devices true \
-    --learning_rate 1.25e-5 \
-    --adam_beta2 0.999 \
-    --weight_decay 0.0 \
-    --lr_scheduler_type cosine \
-    --warmup_steps 0 \
-    --logging_steps 1 \
     --eval_strategy no \
+    --gradient_checkpointing \
+    --lr_scheduler_type cosine \
+    --logging_steps 1 \
+    --overwrite_cache \
     --save_strategy "steps" \
     --save_steps 200000000 \
+    --warmup_ratio 0.0 \
+    --learning_rate 1.25e-5 \
     --save_total_limit 1 \
-    --add_version false \
-    --report_to tensorboard \
+    --plot_loss \
     --seed 42 \
     --ddp_timeout 1800000000 \
-    --output_dir "$OUTPUT_DIR" \
-    "$@" 2>&1 | tee -a "$LOG_FILE"
+    --bf16 \
+    --neat_packing \
+    --trust_remote_code \
+    "$@" 2>&1 | tee $LOG_FILE

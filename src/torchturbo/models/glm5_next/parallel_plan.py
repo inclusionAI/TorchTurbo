@@ -12,7 +12,7 @@ from ..modules.moe.moe_utils import (
     compute_routing_scores_for_aux_loss,
     mask_padding_tokens,
 )
-from .modeling_glm5_3_flash import Glm5NextTextMoE
+from .modeling_glm5_next import Glm5NextTextMoE
 
 
 class Glm5NextGroupedRouter(TopKRouter):

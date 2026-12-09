@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from ...engine.metrics.flops import BaseModelFlops, Component
 
-from .configuration_glm5_3_flash import Glm5NextConfig
+from .configuration_glm5_next import Glm5NextConfig
 
 
 class Glm5NextFlops(BaseModelFlops):
