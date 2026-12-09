@@ -142,7 +142,7 @@ def test_complete_blocks_exclude_causal_tail(block_size):
     boundaries = [0, 3, 21]
     ids = _selection(boundaries, 24, block_size)
     segment = ids[0, 3:21]
-    indices, counts = gbsa._selected_blocks(segment, 3, block_size, 2)
+    indices, counts = gbsa._selected_blocks(segment, 3, block_size, 2, 3)
     reconstructed = _block_mask(indices, counts, 18, 18, block_size)
     expected = _token_ids_to_mask(ids, 24)[0, 0, 3:21, 3:21]
     torch.testing.assert_close(reconstructed, expected, rtol=0, atol=0)
@@ -150,7 +150,7 @@ def test_complete_blocks_exclude_causal_tail(block_size):
 
 def test_full_512_block_budget_still_keeps_three_tail_tokens():
     ids = torch.arange(2051, dtype=torch.int32).unsqueeze(0)
-    indices, counts = gbsa._selected_blocks(ids, 0, 4, 2)
+    indices, counts = gbsa._selected_blocks(ids, 0, 4, 2, 2050)
     assert indices.shape == (2, 1, 512)
     torch.testing.assert_close(counts, torch.full((2, 1), 512, dtype=torch.int32))
     mask = _block_mask(indices, counts, 1, 2051, 4)
@@ -323,3 +323,11 @@ def _run_gbsa_sp(rank, init_file):
 @pytest.mark.skipif(not (dist.is_available() and dist.is_gloo_available()), reason="requires Gloo")
 def test_gbsa_sp_collectives_keep_remote_kv_gradients_and_padding_ranks(tmp_path):
     mp.spawn(_run_gbsa_sp, args=(str(tmp_path / "gbsa-sp"),), nprocs=2, join=True)
+
+@pytest.mark.parametrize("row,pos", [
+    ([0, 2, -1], 3), ([1, 2, -1], 3), ([2, 3, -1], 2),
+    ([0, 1, -1], 2), ([0, 1, 0, 1, -1], 3),
+])
+def test_unrepresentable_selection_fails(row, pos):
+    with pytest.raises(ValueError, match="exact causal tail"):
+        gbsa._selected_blocks(torch.tensor([row]), 0, 2, 1, pos)

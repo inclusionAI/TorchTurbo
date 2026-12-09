@@ -38,6 +38,7 @@ def _selected_blocks(
     segment_start: int,
     block_size: int,
     kv_heads: int,
+    query_start: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build sorted sample-local block IDs. GBSA handles the causal tail separately."""
     budget = token_ids.shape[-1] - block_size + 1
@@ -46,6 +47,29 @@ def _selected_blocks(
     blocks = (grouped[..., 0] - segment_start) // block_size
     sentinel = torch.iinfo(torch.int32).max
     blocks = blocks.masked_fill(~valid, sentinel).sort(dim=-1).values
+    # Every explicit group must encode exactly one complete causal block.
+    positions = torch.arange(query_start, query_start + len(token_ids), device=token_ids.device)
+    prefix = positions - segment_start + 1
+    tail_size = prefix % block_size
+    tail_start = positions + 1 - tail_size
+    starts = grouped[..., 0]
+    offsets = torch.arange(block_size, device=token_ids.device)
+    bad_group = valid & (
+        (starts < segment_start) | ((starts - segment_start) % block_size != 0)
+        | (starts + block_size > tail_start[:, None])
+        | (grouped != starts[..., None] + offsets).any(dim=-1)
+    )
+    repeated = (blocks[:, 1:] == blocks[:, :-1]) & (blocks[:, 1:] != sentinel)
+    # Check the remaining slots against the implicit tail, including compact tails.
+    residual_ids = token_ids.clone()
+    residual_ids[:, :budget].view_as(grouped).masked_fill_(valid[..., None], -1)
+    present = residual_ids >= 0
+    ordinal = present.cumsum(dim=-1, dtype=torch.int32) - 1
+    bad_tail = present & (residual_ids != tail_start[:, None] + ordinal)
+    invalid = (bad_group.any() | repeated.any() | bad_tail.any()
+               | (present.sum(dim=-1) != tail_size).any())
+    if invalid.item():
+        raise ValueError("GBSA requires aligned complete causal blocks and the exact causal tail.")
     counts = valid.sum(dim=-1, dtype=torch.int32)
     blocks = blocks.masked_fill(blocks == sentinel, 0).to(torch.int32)
     return (
@@ -188,7 +212,7 @@ def qsa_gbsa_attention(
             continue
         local_start, local_stop = query_start - query_offset, query_stop - query_offset
         indices, counts = _selected_blocks(
-            token_ids[0, local_start:local_stop], segment_start, block_size, key.shape[2],
+            token_ids[0, local_start:local_stop], segment_start, block_size, key.shape[2], query_start,
         )
         output = _GBSAAttention.apply(
             query[0, local_start:local_stop].contiguous(),

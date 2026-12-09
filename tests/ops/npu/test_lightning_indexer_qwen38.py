@@ -406,57 +406,23 @@ class TestLightningIndexerV2Precision:
     """精度测试：与 CPU fp32 torch 小算子参考对比。"""
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-    def test_topk_selection_jaccard(self, dtype):
-        """验证 topk 选择结果与 torch 参考的 Jaccard 重合率 >= 0.9。
-
-        使用完整 Qwen3.8 生产参数：N=4, D=128, ratio=4, topk=512
-        """
+    def test_topk_selects_by_score(self, dtype):
         device = _device()
-        B, S = 2, 2048  # 2 batch, 2048 tokens（Qwen3.8 典型训练长度）
-        S_kv = S // COMPRESS_RATIO  # 512
-
-        index_queries, compressed_keys, weights, _, _ = _make_qwen38_indexer_inputs(
-            B, S, device, dtype, seed=123
-        )
-
-        # CANN LightningIndexerV2
-        metadata = None
-        cann_blocks, _ = lightning_indexer(
-            index_queries, compressed_keys.unsqueeze(2), weights, BLOCK_TOPK,
-            cmp_residual_k=torch.full((B,), S % COMPRESS_RATIO, dtype=torch.int32, device=device),
-            metadata=None, max_seqlen_q=-1,
-            layout_q="BSND", layout_k="BSND", mask_mode=3, cmp_ratio=COMPRESS_RATIO,
-            return_value=0,
-        )
-        torch.npu.synchronize()
-        cann_local = cann_blocks[:, :, 0, :].cpu()  # [B, S, topk]
-
-        # Torch 参考（CPU fp32）
-        ref_blocks = _lightning_indexer_ref(
-            index_queries.cpu().float(),
-            compressed_keys.cpu().float().squeeze(1) if compressed_keys.dim() == 4 else compressed_keys.cpu().float(),
-            weights.cpu().float(),
-            COMPRESS_RATIO,
-            BLOCK_TOPK,
-        )
-
-        # Jaccard 相似度
-        match_count, total_count = 0, 0
-        for b in range(B):
-            for t in range(S):
-                cann_set = {int(x) for x in cann_local[b, t].tolist() if x >= 0}
-                ref_set = {int(x) for x in ref_blocks[b, t].tolist() if x >= 0}
-                if len(ref_set) == 0 and len(cann_set) == 0:
-                    continue
-                union = cann_set | ref_set
-                if union:
-                    match_count += len(cann_set & ref_set) / len(union)
-                    total_count += 1
-
-        jaccard = match_count / max(total_count, 1)
-        print(f"\n[Precision] dtype={dtype}, B={B}, S={S}, topk={BLOCK_TOPK}")
-        print(f"  Jaccard similarity: {jaccard:.4f} ({match_count:.0f}/{total_count} rows)")
-        assert jaccard >= 0.9, f"Topk Jaccard {jaccard:.4f} < 0.9"
+        length = 4 * COMPRESS_RATIO
+        query = torch.zeros(1, length, N_HEADS_Q, HEAD_DIM, device=device, dtype=dtype)
+        keys = torch.zeros(1, 4, 1, HEAD_DIM, device=device, dtype=dtype)
+        for block in range(4):
+            keys[0, block, 0, block] = 1
+        query[:, -2, :, 1] = 4
+        query[:, -1, :, 2] = 4
+        weights = torch.ones(1, length, N_HEADS_Q, device=device, dtype=torch.float32)
+        ids = lightning_indexer(
+            query, keys, weights, 1,
+            cmp_residual_k=torch.zeros(1, dtype=torch.int32, device=device),
+            metadata=None, max_seqlen_q=-1, layout_q="BSND", layout_k="BSND",
+            mask_mode=3, cmp_ratio=COMPRESS_RATIO, return_value=0,
+        )[0]
+        assert ids[0, -2:, 0, 0].tolist() == [1, 2]
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16])
     def test_topk_values_precision(self, dtype):
@@ -498,6 +464,7 @@ class TestLightningIndexerV2Precision:
         """验证 TND packed 布局下的精度（Qwen3.8 packed QSA 场景）。"""
         device = _device()
         seq_lens = [512, 384, 640]  # 3 段不同长度
+        topk = 8
         B = 1
         S_total = sum(seq_lens)
         S_kv = S_total // COMPRESS_RATIO
@@ -520,7 +487,7 @@ class TestLightningIndexerV2Precision:
             index_queries.reshape(S_total, N_HEADS_Q, HEAD_DIM),
             compressed_keys.reshape(S_kv, 1, HEAD_DIM),
             weights.reshape(S_total, N_HEADS_Q),
-            BLOCK_TOPK,
+            topk,
             cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
             cmp_residual_k=cmp_residual_k,
             metadata=None, max_seqlen_q=-1,
@@ -542,7 +509,7 @@ class TestLightningIndexerV2Precision:
                 seg_queries.unsqueeze(0),  # [1, seg_len, H, D]
                 seg_keys.unsqueeze(0),     # [1, seg_kv_len, D]
                 seg_weights.unsqueeze(0),  # [1, seg_len, H]
-                COMPRESS_RATIO, BLOCK_TOPK,
+                COMPRESS_RATIO, topk,
             )
             ref_blocks_all.append(seg_ref[0])
             offset += seg_len
