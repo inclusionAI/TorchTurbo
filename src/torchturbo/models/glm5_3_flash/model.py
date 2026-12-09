@@ -87,11 +87,6 @@ class Glm5NextWeightConverter(BaseWeightConverter):
             return torch.float32
         return self.dtype
 
-    def is_persist_buffer(self, name):
-        return super().is_persist_buffer(name) or name.endswith(
-            ".gate.e_score_correction_bias"
-        )
-
     def decode_checkpoint_tensor(
         self, name: str, tensor: torch.Tensor,
         read_tensor: Callable[[str], torch.Tensor],
