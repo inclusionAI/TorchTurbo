@@ -1,4 +1,4 @@
-"""Packed QSA using CANN GBSA forward and QSAG pattern-zero backward."""
+"""Packed QSA with CANN GBSA forward and GBSAG backward."""
 
 from __future__ import annotations
 
@@ -10,18 +10,14 @@ from typing import Any, Callable
 import torch
 from torch.autograd.function import once_differentiable
 
-from torchturbo.logging import get_logger
 from torchturbo.runtime import TurboDevice
 
 from ...base import OpImpl, OpImplKind
 from ...registry import register_op
 
-logger = get_logger(__name__)
-
-
 @lru_cache(maxsize=1)
 def _load_gbsa_ops() -> tuple[Callable, Callable, Callable]:
-    """Import optional dependencies only when the GBSA backend is selected."""
+    """Load the CANN metadata, forward, and backward operators."""
     from cann_ops_transformer_qwen4_gbsa.ops.attention.generic_block_sparse_attention import (
         generic_block_sparse_attention,
         generic_block_sparse_attention_metadata,
@@ -30,7 +26,6 @@ def _load_gbsa_ops() -> tuple[Callable, Callable, Callable]:
         generic_block_sparse_attention_grad,
     )
 
-    logger.info_rank0("QSA backend: native CANN GBSA forward and QSAG pattern-0 backward.")
     return (
         generic_block_sparse_attention_metadata,
         generic_block_sparse_attention,
@@ -44,12 +39,7 @@ def _selected_blocks(
     block_size: int,
     kv_heads: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert complete selected token groups to sorted sample-local blocks.
-
-    The indexer packs complete blocks first and a partial causal block last.
-    GBSA residual_block_mode=1 reconstructs that partial block itself, so it
-    must not appear in the explicit sparse list.
-    """
+    """Build sorted sample-local block IDs. GBSA handles the causal tail separately."""
     budget = token_ids.shape[-1] - block_size + 1
     grouped = token_ids[:, :budget].unflatten(-1, (-1, block_size))
     valid = (grouped >= 0).all(dim=-1)
@@ -151,12 +141,8 @@ def qsa_gbsa_attention(
     softmax_scale: float | None = None,
     target_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Run packed local Q against global KV without per-query KV expansion.
-
-    Packed samples are separate GBSA calls. A sample crossing an SP boundary
-    uses the local query slice and the KV prefix ending at its last local
-    query. Right-aligned causality then matches the global query positions.
-    The existing outer K/V collective remains responsible for SP gradients.
+    """Run GBSA per packed sample. End each KV prefix at the last local query
+    so right-aligned causality preserves global positions across SP ranks.
     """
     if dropout != 0:
         raise ValueError("GBSA QSA does not support attention dropout.")
@@ -227,8 +213,6 @@ def qsa_gbsa_attention(
     devices=(TurboDevice.NPU,),
 )
 class NpuGbsaQsaAttention(OpImpl):
-    """Opt in by implementation name; prefer Flash and native for auto dispatch."""
-
     def available(self) -> bool:
         try:
             _load_gbsa_ops()
