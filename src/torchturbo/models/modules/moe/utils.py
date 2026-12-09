@@ -230,6 +230,13 @@ def topk_softmax_with_capacity(
     topk_masked_gates = torch.zeros_like(logits).scatter(1, top_indices, probs)
     topk_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
 
+    # Sort the returned ids into ascending expert-id order to make
+    # floating-point accumulation deterministic; a float argsort is faster
+    # than an int sort.
+    if topk > 1:
+        order = top_indices.float().argsort(dim=-1)
+        top_indices = torch.gather(top_indices, dim=1, index=order)
+
     return topk_masked_gates, topk_map, top_indices
 
 
