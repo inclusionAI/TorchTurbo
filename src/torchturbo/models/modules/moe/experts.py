@@ -6,18 +6,22 @@
   #
   # Modified by the TorchTurbo contributors.
 
+import weakref
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+from .grouped_linear import grouped_linear
 from .moe_config import MoEConfig
 from torchturbo.ops import ops
 from torchturbo.logging import get_logger
 
 if TYPE_CHECKING:
     from torchturbo.engine.optimizers import MuonParameterSpec
+    from .virtual_expert_load_balancer import VirtualExpertLoadBalancer
 
 logger = get_logger(__name__)
 
@@ -30,6 +34,30 @@ except ImportError:
 def transformer_engine_is_available():
     """Check if transformer_engine is available."""
     return GroupedLinear is not None
+
+
+class NativeGroupedLinear(torch.nn.Module):
+    """Grouped linear projection with one packed parameter for its experts."""
+
+    def __init__(self, num_experts: int, in_features: int, out_features: int, dtype: torch.dtype):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = Parameter(torch.empty(num_experts * in_features, out_features, dtype=dtype))
+
+    def forward(
+        self, hidden: torch.Tensor, counts: torch.Tensor, *,
+        weight: torch.Tensor | tuple[torch.Tensor, ...] | None = None,
+        wgrad_counts: torch.Tensor | None = None,
+        wgrad_store: Callable[[torch.Tensor], None] | None = None,
+    ) -> torch.Tensor:
+        if weight is None:
+            weight = self.weight.view(-1, self.in_features, self.out_features)
+        return grouped_linear(
+            hidden, counts, weight=weight,
+            wgrad_store=wgrad_store if self.weight.requires_grad else None,
+            wgrad_counts=wgrad_counts,
+        )
 
 
 class GroupedMLP(torch.nn.Module):
@@ -46,7 +74,13 @@ class GroupedMLP(torch.nn.Module):
         layer_number: int = None,
     ):
         super().__init__()
+        if config.moe_virtual_expert_load_balance and use_te:
+            raise ValueError(
+                "Virtual-expert load balancing does not support TE experts; "
+                "use fused-weight GroupedMLP."
+            )
         self.config = config
+        self._load_balancer: VirtualExpertLoadBalancer | None = None
         self.num_local_experts = num_local_experts
         self.layer_number = layer_number
         limit_list = getattr(config, "moe_swiglu_limit", None)
@@ -124,20 +158,19 @@ class GroupedMLP(torch.nn.Module):
             )
         else:
             logger.debug_rank0("Using fused op grouped_matmul.")
-            self.weight1 = Parameter(
-                torch.empty(
-                    self.config.hidden_size * self.num_local_experts,
-                    fc1_output_size_per_partition,
-                    dtype=config.params_dtype,
-                )
+            self.fc1_linear = NativeGroupedLinear(
+                self.num_local_experts, config.hidden_size, fc1_output_size_per_partition, config.params_dtype,
             )
-            self.weight2 = Parameter(
-                torch.empty(
-                    fc2_input_size_per_partition,
-                    self.config.hidden_size,
-                    dtype=config.params_dtype,
-                )
+            self.fc2_linear = NativeGroupedLinear(
+                self.num_local_experts, config.moe_ffn_hidden_size, config.hidden_size, config.params_dtype,
             )
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        if isinstance(self.fc1_linear, NativeGroupedLinear):
+            for old, new in (("weight1", "fc1_linear.weight"), ("weight2", "fc2_linear.weight")):
+                if prefix + old in state_dict and prefix + new not in state_dict:
+                    state_dict[prefix + new] = state_dict.pop(prefix + old)
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def get_muon_parameter_specs(self) -> dict[str, "MuonParameterSpec"]:
         """Describe the independent matrices packed into fused expert storage."""
@@ -154,8 +187,8 @@ class GroupedMLP(torch.nn.Module):
             return {}
 
         for name, parameter, matrix_rows in (
-            ("weight1", self.weight1, self.config.hidden_size),
-            ("weight2", self.weight2, self.config.moe_ffn_hidden_size),
+            ("fc1_linear.weight", self.fc1_linear.weight, self.config.hidden_size),
+            ("fc2_linear.weight", self.fc2_linear.weight, self.config.moe_ffn_hidden_size),
         ):
             if parameter.shape[0] % matrix_rows:
                 raise ValueError(
@@ -163,17 +196,17 @@ class GroupedMLP(torch.nn.Module):
                     f"{tuple(parameter.shape)}"
                 )
         return {
-            "weight1": MuonParameterSpec(
+            "fc1_linear.weight": MuonParameterSpec(
                 compute_placement=Shard(0),
                 compute_view=ExpertUpComputeView(
-                    num_experts=self.weight1.shape[0] // self.config.hidden_size,
+                    num_experts=self.fc1_linear.weight.shape[0] // self.config.hidden_size,
                     fused_gate_up=self.config.gated_linear_unit,
                 ),
             ),
-            "weight2": MuonParameterSpec(
+            "fc2_linear.weight": MuonParameterSpec(
                 compute_placement=Shard(0),
                 compute_view=ExpertDownComputeView(
-                    num_experts=self.weight2.shape[0] // self.config.moe_ffn_hidden_size,
+                    num_experts=self.fc2_linear.weight.shape[0] // self.config.moe_ffn_hidden_size,
                 ),
             ),
         }
@@ -185,6 +218,35 @@ class GroupedMLP(torch.nn.Module):
         hidden_states = self.activation_func(hidden_states)
         return (hidden_states * probs).to(hidden_states.dtype)
 
+    def bind_virtual_experts(self, load_balancer: "VirtualExpertLoadBalancer") -> None:
+        """Use the packed native weight and the shared replica slots for each projection."""
+        self._load_balancer = weakref.proxy(load_balancer)
+        virtual_experts = weakref.proxy(load_balancer.virtual_experts)
+        storage = virtual_experts.storage
+        num_owned = storage.num_local_experts
+
+        def bind_fc(fc_layer, forward):
+            native = load_balancer.runtime_weights(fc_layer)[0]
+
+            def store_wgrad(dw):
+                virtual_experts._on_grouped_wgrad_ready(fc_layer, dw)
+
+            def project(hidden, counts):
+                # HybridEP's host counts list the occupied replica slots first.
+                num_replicas = int(counts[num_owned:].count_nonzero())
+                return forward(
+                    hidden,
+                    counts,
+                    weight=(native, storage.slot_weight_view(fc_layer)),
+                    wgrad_counts=counts[:num_owned + num_replicas],
+                    wgrad_store=store_wgrad,
+                )
+
+            return project
+
+        for fc_layer, linear in enumerate((self.fc1_linear, self.fc2_linear)):
+            linear.forward = bind_fc(fc_layer, linear.forward)
+
     def forward(
         self,
         permuted_local_hidden_states: torch.Tensor,
@@ -192,75 +254,20 @@ class GroupedMLP(torch.nn.Module):
         permuted_probs: torch.Tensor,
     ) -> tuple[torch.Tensor, None]:
         """Apply routing probabilities inside each expert before its second linear."""
+        hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
+        # CUDA grouped_gemm reads host splits, including during checkpoint replay.
+        if isinstance(counts, torch.Tensor) and counts.is_cuda:
+            counts = counts.cpu()
+        manager = self._load_balancer
+        if manager is not None:
+            hidden, probs = manager.virtual_experts.wrap_expert_inputs(manager, hidden, probs)
+        elif transformer_engine_is_available() and self.use_te:
+            counts = counts.tolist()
+        probs = probs.unsqueeze(-1)
         if self.config.moe_apply_probs_on_input:
-            assert (
-                self.config.moe_router_topk == 1
-            ), "`moe_apply_probs_on_input` only works with `moe_router_topk`=1."
-            original_dtype = permuted_local_hidden_states.dtype
-            permuted_local_hidden_states = (
-                permuted_probs.unsqueeze(-1) * permuted_local_hidden_states
-            )
-            permuted_local_hidden_states = permuted_local_hidden_states.to(
-                original_dtype
-            )
-            # Probs already applied, so reset to 1.
-            permuted_probs = torch.ones_like(permuted_probs)
-
-        activation_probs = permuted_probs.unsqueeze(-1)
-
-        # `tokens_per_expert` is the per-expert token count used as the grouped-GEMM
-        # `batch_sizes`. The grouped_gemm C++ kernel hard-requires it on CPU
-        # (`assert batch_sizes.is_cpu()`). During normal forward the AlltoAll token
-        # dispatcher moves it to CPU via an async side-stream + sync point; but under
-        # activation-checkpoint recompute (driven by autograd in backward) that side
-        # stream/sync timing is not reliably hit, so the GPU tensor can leak through
-        # and trip the is_cpu() assert. Pin it to CPU here at the call site instead of
-        # relying on the dispatcher's async DtoH, so forward and recompute behave the
-        # same. (The TE branch already does the equivalent via .tolist() below.)
-        if isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.is_cuda:
-            tokens_per_expert = tokens_per_expert.cpu()
-
-        if transformer_engine_is_available() and self.use_te:
-            # TE also handles empty inputs and keeps its expert weights in the graph.
-            m_splits = tokens_per_expert.tolist()
-            # First grouped linear: hidden_size -> fc1_output_size
-            fc1_output = self.fc1_linear(permuted_local_hidden_states, m_splits)
-
-            # Apply activation function
-            intermediate_parallel = self.activation_func_with_probs(
-                fc1_output, activation_probs
-            )
-
-            # Second grouped linear: fc2_input_size -> hidden_size
-            fc2_output = self.fc2_linear(intermediate_parallel, m_splits)
-        elif permuted_local_hidden_states.nelement() != 0:
-            # Fall back to the grouped_matmul op registry.
-            # Reshape the weights for the grouped GEMMs.
-            w1 = self.weight1.view(
-                self.num_local_experts, self.config.hidden_size, -1
-            )
-            w2 = self.weight2.view(
-                self.num_local_experts, -1, self.config.hidden_size
-            )
-
-            fc1_output = ops.grouped_matmul(
-                permuted_local_hidden_states, w1, tokens_per_expert, trans_b=False
-            )
-            intermediate_parallel = self.activation_func_with_probs(
-                fc1_output, activation_probs
-            )
-            fc2_output = ops.grouped_matmul(
-                intermediate_parallel, w2, tokens_per_expert, trans_b=False
-            )
-        else:
-            # No token is allocated for local experts.
-            assert torch.count_nonzero(tokens_per_expert) == 0
-
-            # Make sure params of experts still have gradients even given zero tokens.
-            w1 = self.weight1.view(self.config.hidden_size, -1)
-            w2 = self.weight2.view(-1, self.config.hidden_size)
-            h = torch.matmul(permuted_local_hidden_states, w1)
-            h = self.activation_func_with_probs(h, activation_probs)
-            fc2_output = torch.matmul(h, w2)
-
-        return fc2_output, None
+            assert self.config.moe_router_topk == 1, "`moe_apply_probs_on_input` requires top-k 1."
+            hidden = (hidden * probs).to(hidden.dtype)
+            probs = torch.ones_like(probs)
+        intermediate = self.fc1_linear(hidden, counts)
+        intermediate = self.activation_func_with_probs(intermediate, probs)
+        return self.fc2_linear(intermediate, counts), None

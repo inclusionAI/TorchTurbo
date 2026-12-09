@@ -3,60 +3,24 @@
 from __future__ import annotations
 
 import copy
-import itertools
 
 import pytest
 import torch
 import torch.nn.functional as F
-import transformers.modeling_flash_attention_utils as flash_utils
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from torchturbo.models.qwen4_exp import qsa
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+from torchturbo.ops.providers.native import qsa as native_qsa
 
-from ..flash_attention_fakes import lazy_flash_attention_kernels, process_flash_kwargs
-from .test_model import _small_config, _token_ids_to_mask
-
-
-def _cpu_varlen_kernel(
-    query,
-    key,
-    value,
-    cu_seqlens_q,
-    cu_seqlens_k,
-    *,
-    causal,
-    softmax_scale=None,
-    dropout_p=0.0,
-    **kwargs,
-):
-    assert not causal
-    assert cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
-    assert int(cu_seqlens_q[-1]) == query.shape[0]
-    assert int(cu_seqlens_k[-1]) == key.shape[0] == value.shape[0]
-    outputs = []
-    repeats = query.shape[1] // key.shape[1]
-    for i, (start, stop) in enumerate(itertools.pairwise(cu_seqlens_k)):
-        q = query[cu_seqlens_q[i] : cu_seqlens_q[i + 1]].transpose(0, 1)
-        k = key[start:stop].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        v = value[start:stop].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        outputs.append(
-            F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                scale=softmax_scale,
-                dropout_p=dropout_p,
-            ).transpose(0, 1)
-        )
-    return torch.cat(outputs)
-
-
-def _flash_kwargs(**kwargs):
-    result = process_flash_kwargs(**kwargs)
-    result["dropout_p"] = kwargs["dropout"]
-    return result
+from .test_model import (
+    _cpu_qsa_fusion_attention,
+    _patch_qsa_kernel,
+    _small_config,
+    _token_ids_to_mask,
+    flash_qsa_attention,
+)
 
 
 @pytest.fixture
@@ -64,21 +28,16 @@ def flash_calls(monkeypatch):
     calls = []
 
     def varlen(query, key, value, **kwargs):
-        calls.append((kwargs["cu_seqlens_q"].numel() - 1, key.shape[0]))
-        return _cpu_varlen_kernel(query, key, value, **kwargs)
+        calls.append((len(kwargs["actual_seq_qlen"]), key.shape[0]))
+        return _cpu_qsa_fusion_attention(query, key, value, **kwargs)
 
-    kernels = lazy_flash_attention_kernels(None, varlen)
-    monkeypatch.setattr(
-        flash_utils,
-        "lazy_import_flash_attention",
-        lambda implementation: (kernels, _flash_kwargs),
-    )
+    _patch_qsa_kernel(monkeypatch, varlen)
     return calls
 
 
 @pytest.mark.parametrize("input_kind", ["fp32_leaf", "fp32_nonleaf", "bf16_leaf"])
 def test_qsa_autocast_preserves_input_and_parameter_gradients(
-    monkeypatch, flash_calls, input_kind
+    monkeypatch, input_kind
 ) -> None:
     torch.manual_seed(803)
     config = _small_config().text_config
@@ -167,7 +126,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
     )
     # Two queries' worst-case KV expansion fits the budget.
     kv_bytes_per_query = 4 * (2 * 4 + 2 * 4) * query.element_size()
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 2 * kv_bytes_per_query)
+    monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 2 * kv_bytes_per_query)
     input_storages = {
         tensor.untyped_storage().data_ptr() for tensor in (query, key, value)
     }
@@ -181,7 +140,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
     with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
         if outer_checkpoint:
             output = checkpoint(
-                qsa.qsa_attention_forward,
+                flash_qsa_attention,
                 query,
                 key,
                 value,
@@ -190,7 +149,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
                 softmax_scale=0.4,
             )
         else:
-            output = qsa.qsa_attention_forward(
+            output = flash_qsa_attention(
                 query,
                 key,
                 value,
@@ -227,7 +186,7 @@ def test_chunked_qsa_preserves_gradients_without_saving_expanded_kv(
 def test_padding_only_qsa_retains_zero_gradients(flash_calls) -> None:
     inputs = [torch.randn(1, 3, 2, 4, requires_grad=True) for _ in range(3)]
     token_ids = torch.full((1, 3, 4), -1, dtype=torch.int32)
-    output = qsa.qsa_attention_forward(*inputs, token_ids)
+    output = flash_qsa_attention(*inputs, token_ids)
     torch.testing.assert_close(output, torch.zeros_like(output))
     gradients = torch.autograd.grad(output.sum(), inputs)
     for gradient in gradients:
@@ -253,8 +212,8 @@ def test_qsa_preserves_flash_dtype_correction(
     if padding_only:
         token_ids.fill_(-1)
     # Include a separate padding-only chunk as well as padding within a chunk.
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 256)
-    actual = qsa.qsa_attention_forward(
+    monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 256)
+    actual = flash_qsa_attention(
         *inputs, token_ids, target_dtype=target_dtype
     )
     reference_inputs = [
@@ -288,9 +247,9 @@ def test_qsa_checkpoint_preserves_dropout_rng(monkeypatch, flash_calls) -> None:
     key = torch.randn(1, 4, 2, 4, dtype=torch.double, requires_grad=True)
     value = torch.randn_like(key, requires_grad=True)
     token_ids = torch.tensor([[[0, -1], [0, 1], [0, 2], [1, 3]]], dtype=torch.int32)
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 1)
+    monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 1)
     torch.manual_seed(21)
-    output = qsa.qsa_attention_forward(query, key, value, token_ids, dropout=0.3)
+    output = flash_qsa_attention(query, key, value, token_ids, dropout=0.3)
 
     reference_inputs = [
         tensor.detach().clone().requires_grad_() for tensor in (query, key, value)
@@ -318,16 +277,10 @@ def test_qsa_checkpoint_preserves_dropout_rng(monkeypatch, flash_calls) -> None:
         torch.testing.assert_close(actual, reference)
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> None:
-    if device_type == "cuda":
-        if not torch.cuda.is_available():
-            pytest.skip("requires CUDA")
-        pytest.importorskip("flash_attn")
-    else:
-        pytest.importorskip("torch_npu")
-        if not torch.npu.is_available():
-            pytest.skip("requires an NPU")
+def test_qsa_npu_kernel_matches_dense_reference(monkeypatch) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU")
 
     torch.manual_seed(19)
     query = torch.randn(1, 17, 4, 32).to(torch.bfloat16).float().requires_grad_()
@@ -338,11 +291,11 @@ def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> 
         count = min(i + 1, 5)
         token_ids[0, i, :count] = torch.randperm(i + 1)[:count].int()
     device_inputs = [
-        tensor.detach().to(device=device_type, dtype=torch.bfloat16).requires_grad_()
+        tensor.detach().to(device="npu", dtype=torch.bfloat16).requires_grad_()
         for tensor in (query, key, value)
     ]
-    monkeypatch.setattr(qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 4096)
-    actual = qsa.qsa_attention_forward(*device_inputs, token_ids.to(device_type))
+    monkeypatch.setattr(native_qsa, "_QSA_ATTENTION_MAX_KV_BYTES", 4096)
+    actual = flash_qsa_attention(*device_inputs, token_ids.to("npu"))
     expected = F.scaled_dot_product_attention(
         query.transpose(1, 2),
         key.repeat_interleave(2, dim=2).transpose(1, 2),
@@ -350,7 +303,7 @@ def test_qsa_device_kernel_matches_dense_reference(monkeypatch, device_type) -> 
         attn_mask=_token_ids_to_mask(token_ids, key.shape[1]),
     ).transpose(1, 2)
     probe = torch.randn_like(expected).to(torch.bfloat16).float()
-    actual.backward(probe.to(device=device_type, dtype=torch.bfloat16))
+    actual.backward(probe.to(device="npu", dtype=torch.bfloat16))
     expected.backward(probe)
 
     torch.testing.assert_close(actual.float().cpu(), expected, rtol=0.02, atol=0.02)

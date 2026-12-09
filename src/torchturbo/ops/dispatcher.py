@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from torchturbo.logging import get_logger
 from torchturbo.runtime import DeviceRuntime, TurboDevice
 
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
-from .moe import MoEPermutation, get_expert_indices
+from .moe import HybridEPHandle, MoEPermutation, VirtualExpertPlannerWorkspace, get_expert_indices
 from .packed_params import get_packed_params
+from .plugins import OpPluginSpec
 from .providers import iter_provider_modules
 from .registry import OpRegistry
 
@@ -35,7 +38,24 @@ class OpDispatcher:
         registry: OpRegistry,
         default_policy: OpPolicy = OpPolicy.AUTO,
         overrides: Mapping[str, str] | None = None,
+        plugin_specs: list[OpPluginSpec] | None = None,
     ) -> None:
+        """Initialize operator selection for a device.
+
+        Args:
+            device_runtime: Runtime used to select compatible implementations.
+            registry: Global operator metadata. Additional implementations are
+                registered in this same registry, alongside built-in providers.
+            default_policy: Implementation category used for automatic selection.
+            overrides: Explicit implementation names keyed by logical op name.
+            plugin_specs: Plugin declarations whose bindings are built and
+                registered alongside built-in implementations. Duplicate names
+                and operator names shadowing dispatcher APIs are rejected.
+
+        Raises:
+            ValueError: Implementation names collide or operator names shadow
+                the dispatcher's control API.
+        """
         if not isinstance(default_policy, OpPolicy):
             raise TypeError("default_policy must be an OpPolicy.")
         self.registry = registry
@@ -55,7 +75,7 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure()
+        self._configure(plugin_specs if plugin_specs is not None else [])
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -69,7 +89,7 @@ class OpDispatcher:
     def overrides(self) -> dict[str, str]:
         return dict(self._overrides)
 
-    def _index_provider_module(
+    def _index_impl_module(
         self,
         module: ModuleType,
         impl_classes: dict[str, type[OpImpl]],
@@ -96,19 +116,72 @@ class OpDispatcher:
                 )
             impl_classes[spec.impl_name] = value
 
-    def _load_provider_impl_classes(
+    def _collect_provider_impl_sources(
         self, device: TurboDevice
     ) -> dict[str, type[OpImpl]]:
+        """Build the provider source selected by this dispatcher's registry.
+
+        Provider modules register metadata during discovery. A custom registry
+        may intentionally expose only a subset of those implementations.
+        """
         impl_classes: dict[str, type[OpImpl]] = {}
         for module_name in iter_provider_modules(device):
             module = importlib.import_module(module_name)
-            self._index_provider_module(module, impl_classes)
+            self._index_impl_module(module, impl_classes)
+        return {
+            spec.impl_name: impl_classes[spec.impl_name]
+            for spec in self.registry.list()
+            if spec.impl_name in impl_classes
+        }
+
+    def _load_impl_classes(
+        self, *sources: Mapping[str, type[OpImpl]]
+    ) -> dict[str, type[OpImpl]]:
+        """Check shared naming constraints and merge peer implementation sources.
+
+        Each source owns discovery and source-specific validation. Operator names
+        and cross-source duplicates are checked here regardless of source kind,
+        including implementations whose metadata is already registered.
+        """
+        registered_specs = {spec.impl_name: spec for spec in self.registry.list()}
+        reserved_names = {name for name in vars(self) if not name.startswith("_")}
+        # get_impl accepts an impl override to look up an operator.
+        reserved_names.add("get_impl")
+        for name, member in inspect.getmembers(type(self)):
+            if name.startswith("_"):
+                continue
+            # Public operator facades expose the dispatcher-reserved impl keyword.
+            if inspect.isfunction(member) and "impl" in inspect.signature(member).parameters:
+                continue
+            reserved_names.add(name)
+        impl_classes: dict[str, type[OpImpl]] = {}
+        for source in sources:
+            for impl_name, impl_cls in source.items():
+                if impl_name in impl_classes:
+                    raise ValueError(f"Duplicate op implementation {impl_name!r}.")
+                spec = registered_specs.get(impl_name)
+                if spec is None:
+                    spec = impl_cls.op_spec()
+                if spec.op_name in reserved_names:
+                    raise ValueError(
+                        f"Op implementation op_name {spec.op_name!r} "
+                        "conflicts with the dispatcher API."
+                    )
+                impl_classes[impl_name] = impl_cls
+
         return impl_classes
 
-    def _configure(self) -> None:
+    def _configure(self, plugin_specs: list[OpPluginSpec]) -> None:
         device = self._device_runtime.turbo_device
 
-        self._impl_classes = self._load_provider_impl_classes(device)
+        impl_sources = [self._collect_provider_impl_sources(device)]
+        plugin_names: set[str] = set()
+        for plugin in plugin_specs:
+            if plugin.name in plugin_names:
+                raise ValueError(f"Duplicate operator plugin ID {plugin.name!r}.")
+            plugin_names.add(plugin.name)
+            impl_sources.append(plugin.register_impls(registry=self.registry))
+        self._impl_classes = self._load_impl_classes(*impl_sources)
         specs = self.registry.list(
             spec_filter=lambda spec: not spec.devices or device in spec.devices
         )
@@ -207,8 +280,15 @@ class OpDispatcher:
                 f"No OpImpl class registered for impl_name {spec.impl_name!r}."
             )
         impl = impl_cls()
+        impl._device_runtime = self._device_runtime
         self._impls[spec.impl_name] = impl
         return impl
+
+    def get_impl(self, op_name: str, *, impl: str | None = None) -> OpImpl:
+        """Resolve an implementation using this dispatcher's policy and overrides."""
+        if impl is None:
+            impl = self._overrides.get(op_name)
+        return self._candidate_impl(op_name, self._device_runtime.turbo_device, impl=impl)
 
     def log_ops_selection(self) -> None:
         """Log the selected ops for this dispatcher."""
@@ -283,13 +363,7 @@ class OpDispatcher:
         impl: str | None = None,
         **kwargs: Any,
     ):
-        device = self._device_runtime.turbo_device
-        selected_impl = (
-            impl
-            if impl is not None
-            else self._overrides.get(op_name)
-        )
-        impl_obj = self._candidate_impl(op_name, device, impl=selected_impl)
+        impl_obj = self.get_impl(op_name, impl=impl)
         return impl_obj(*args, **kwargs)
 
     def rms_norm(
@@ -308,15 +382,33 @@ class OpDispatcher:
             impl=impl,
         )
 
+    def grouped_rms_norm(
+        self,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        group_size: int | None = None,
+        zero_centered_weight: bool = False,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Normalize channel groups and scale in FP32 before casting back."""
+        return self._dispatch(
+            "grouped_rms_norm", hidden_states, weight, eps,
+            group_size=group_size, zero_centered_weight=zero_centered_weight,
+            impl=impl,
+        )
+
     def grouped_matmul(
         self,
-        x,
-        weight,
+        x: torch.Tensor,
+        weight: torch.Tensor | tuple[torch.Tensor, ...],
         group_list,
         *,
         trans_b: bool = False,
         impl: str | None = None,
     ):
+        """Multiply expert-ordered tokens by one or more banks of expert weights."""
         return self._dispatch(
             "grouped_matmul",
             x,
@@ -343,6 +435,18 @@ class OpDispatcher:
             transpose_lhs=transpose_lhs,
             impl=impl,
         )
+
+    def grouped_matmul_add(
+        self,
+        accumulator: torch.Tensor,
+        x: torch.Tensor,
+        dy: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        *,
+        impl: str | None = None,
+    ) -> None:
+        """Add each expert's X.T @ dY to its accumulator slice in place."""
+        self._dispatch("grouped_matmul_add", accumulator, x, dy, tokens_per_expert, impl=impl)
 
     def gated_activation(
         self,
@@ -481,6 +585,45 @@ class OpDispatcher:
             impl=impl,
         )
 
+    def qsa_indexer(
+        self,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        topk: int,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Select global packed KV rows with -1 for unused slots."""
+        return self._dispatch(
+            "qsa_indexer", query, keys, cu_seq_lens, query_offset=query_offset,
+            block_size=block_size, topk=topk, impl=impl,
+        )
+
+    def qsa_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_ids: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        dropout: float = 0.0,
+        softmax_scale: float | None = None,
+        target_dtype: torch.dtype | None = None,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Attend to selected packed KV rows in BSND layout."""
+        return self._dispatch(
+            "qsa_attention", query, key, value, token_ids, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size, dropout=dropout,
+            softmax_scale=softmax_scale, target_dtype=target_dtype, impl=impl,
+        )
+
     def sparse_flash_mla(
         self,
         query,
@@ -530,14 +673,14 @@ class OpDispatcher:
     def moe_permutation(
         self,
         tokens: torch.Tensor,
-        routing_map: torch.Tensor,
+        routing_map: torch.Tensor | None = None,
         probs: torch.Tensor | None = None,
         num_out_tokens: int | None = None,
         expert_indices: torch.Tensor | None = None,
         *,
         impl: str | None = None,
     ) -> MoEPermutation:
-        """Duplicate and group token assignments by expert without weighting.
+        """Duplicate and group compact token assignments without weighting.
 
         Every source token selects the same number of distinct experts. Each
         assignment produces one output row, ordered by expert ID, then source
@@ -545,22 +688,16 @@ class OpDispatcher:
 
         Args:
             tokens: Source features of shape [num_tokens, hidden_size].
-            routing_map: Boolean assignment mask of shape
-                [num_tokens, num_experts] on the token device. Each row must
-                contain exactly topk selected experts; token dropping is
-                unsupported.
-            probs: Optional dense routing weights of shape
-                [num_tokens, num_experts] on the token device. Selected weights
-                are gathered into packed row order, retaining their dtype.
-                They are not multiplied into token features by this operator.
-            num_out_tokens: Optional output row count. Must equal
-                num_tokens * topk; when omitted, derive it from the assignments.
-            expert_indices: Optional int64 tensor of shape [num_tokens, topk]
-                on the token device. Each row must contain the selected expert
-                IDs in ascending order and match routing_map. Providing it
-                avoids deriving the IDs from the mask. For empty inputs,
-                pass shape [0, topk] to retain the known topk; otherwise the
-                inferred index shape is [0, 0].
+            routing_map: Boolean mask [num_tokens, num_experts], or compact
+                int32/int64 IDs [num_tokens, topk] on the token device.
+                Each row selects the same number of distinct experts.
+            probs: Optional routing weights with the same shape and slot order
+                as routing_map, or as expert_indices for keyword-only compact
+                input. Packing retains their dtype.
+            num_out_tokens: Optional output row count, equal to num_tokens * topk.
+            expert_indices: Optional cached IDs for a boolean mask, including
+                shape [0, topk] for empty inputs. When routing_map is omitted,
+                this argument supplies the compact IDs directly.
             impl: Optional explicit implementation name. When omitted, use
                 the configured operator override or dispatch policy.
 
@@ -569,24 +706,43 @@ class OpDispatcher:
             and provider-independent row/expert indices for unpermutation.
 
         Raises:
-            ValueError: If deriving indices reveals nonuniform topk, or
+            ValueError: If compact input shapes or index dtype are invalid, or
                 num_out_tokens differs from the number of assignments.
         """
+        dense_mask = routing_map is not None and routing_map.dtype == torch.bool
+        if dense_mask:
+            if routing_map.ndim != 2 or routing_map.shape[0] != tokens.shape[0]:
+                raise ValueError("Routing mask must have shape [num_tokens, num_experts].")
+            if probs is not None and probs.shape != routing_map.shape:
+                raise ValueError("Routing mask and dense probabilities must have the same shape.")
+            if expert_indices is None:
+                expert_indices = get_expert_indices(routing_map)
+        elif routing_map is not None:
+            if expert_indices is not None:
+                raise ValueError("Pass compact expert indices only once.")
+            expert_indices = routing_map
         if expert_indices is None:
-            expert_indices = get_expert_indices(routing_map)
+            raise ValueError("Permutation requires a routing map or compact expert indices.")
+        if expert_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Compact expert indices must have dtype int32 or int64.")
+        if expert_indices.ndim != 2 or expert_indices.shape[0] != tokens.shape[0]:
+            raise ValueError("Compact expert indices must have shape [num_tokens, topk].")
+        expert_indices = expert_indices.long()
+        if not dense_mask and probs is not None and probs.shape != expert_indices.shape:
+            raise ValueError("Compact expert indices and probabilities must have the same shape.")
         expected_tokens = expert_indices.numel()
         if num_out_tokens is not None and num_out_tokens != expected_tokens:
             raise ValueError(
                 "num_out_tokens must equal num_tokens * topk; token dropping is unsupported."
             )
+        if dense_mask:
+            return self._dispatch(
+                "moe_permutation", tokens, routing_map, probs=probs,
+                num_out_tokens=expected_tokens, expert_indices=expert_indices, impl=impl,
+            )
         return self._dispatch(
-            "moe_permutation",
-            tokens,
-            routing_map,
-            probs=probs,
-            num_out_tokens=expected_tokens,
-            expert_indices=expert_indices,
-            impl=impl,
+            "moe_permutation", tokens, expert_indices, probs=probs,
+            num_out_tokens=expected_tokens, impl=impl,
         )
 
     def moe_unpermutation(
@@ -657,6 +813,159 @@ class OpDispatcher:
             sorted_idxs,
             probs=probs,
             impl=impl,
+        )
+
+    def plan_virtual_expert_routes(
+        self,
+        top_indices: torch.Tensor,
+        *,
+        workspace: VirtualExpertPlannerWorkspace,
+        impl: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Plan global virtual-expert placement and map local routes.
+
+        Args:
+            top_indices: Int32/int64 [num_tokens, topk] logical expert IDs in
+                [0, num_experts).
+            workspace: Caller-owned planner buffers. Its group and histogram
+                shape define the EP ranks and number of logical experts.
+            impl: Optional explicit implementation name.
+
+        Returns:
+            Runtime expert IDs in input top-k order and a copy table of shape
+            [ep_size, num_local_experts] (-1 for unused slots).
+        """
+        if workspace is None:
+            raise TypeError("plan_virtual_expert_routes requires a workspace")
+        return self._dispatch(
+            "plan_virtual_expert_routes",
+            top_indices,
+            workspace=workspace,
+            impl=impl,
+        )
+
+    def hybrid_ep_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        routing_map: torch.Tensor | None,
+        probs: torch.Tensor,
+        ep_group: dist.ProcessGroup,
+        num_local_experts: int,
+        router_topk: int,
+        expert_indices: torch.Tensor | None = None,
+        *,
+        impl: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, HybridEPHandle]:
+        """Permute tokens, exchange across EP, and sort by local expert.
+
+        The native provider performs packing and chunk sorting directly in PyTorch.
+
+        Args:
+            hidden_states: Source token features of shape [num_tokens, hidden_size].
+            routing_map: Boolean mask [num_tokens, num_experts], compact integer
+                expert IDs [num_tokens, router_topk], or None when expert_indices
+                supplies the routes. Integer IDs use -1 for padded assignments.
+            probs: Full [num_tokens, num_experts] weights for a boolean mask or
+                separate expert_indices. An integer routing_map takes matching
+                [num_tokens, router_topk] weights in route-slot order.
+            ep_group: Expert-parallel communication group.
+            num_local_experts: Number of local expert slots on each EP rank.
+            router_topk: Number of experts selected per token.
+            expert_indices: Top-k expert IDs for full-width probabilities.
+                May also supply cached IDs for a boolean routing mask.
+            impl: Optional explicit implementation name.
+
+        Returns:
+            A tuple ``(dispatched_hidden, dispatched_probs, tokens_per_expert, handle)``.
+        """
+        return self._dispatch(
+            "hybrid_ep_dispatch",
+            hidden_states,
+            routing_map,
+            probs,
+            ep_group,
+            num_local_experts,
+            router_topk,
+            expert_indices=expert_indices,
+            impl=impl,
+        )
+
+    def hybrid_ep_combine(
+        self,
+        hidden_states: torch.Tensor,
+        handle: HybridEPHandle,
+        *,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Restore chunk order, exchange across EP, and unpermute to source rows.
+
+        The native provider performs chunk sorting and merging directly in PyTorch.
+
+        Args:
+            hidden_states: Expert output features in local expert order.
+            handle: Opaque state returned by ``hybrid_ep_dispatch``.
+            impl: Optional explicit implementation name.
+
+        Returns:
+            Combined features with the source 2D token shape.
+        """
+        return self._dispatch(
+            "hybrid_ep_combine",
+            hidden_states,
+            handle,
+            impl=impl,
+        )
+
+    def virtual_expert_weight_exchange(
+        self,
+        fc1_ptrs: torch.Tensor,
+        fc2_ptrs: torch.Tensor,
+        context: torch.Tensor,
+        *,
+        ep_group: dist.ProcessGroup | None = None,
+        out: tuple[torch.Tensor, torch.Tensor],
+        buffer_handle: object,
+        ptr_dtype: torch.dtype,
+        impl: str | None = None,
+    ) -> None:
+        """Push the FC1 and FC2 matrices selected by the copy plan into peer slots.
+
+        Each FC supplies one contiguous int64 address row in local expert order.
+        The addressed matrices have dtype ptr_dtype and the per-expert shape of
+        their corresponding slots in out. The caller keeps them alive on the
+        push stream. buffer_handle maps the shared arena backing both FCs' slots.
+        context has shape [ep_size, num_local_experts], with one row per destination.
+        """
+        self._dispatch(
+            "virtual_expert_weight_exchange", fc1_ptrs, fc2_ptrs, context,
+            ep_group=ep_group, out=out, buffer_handle=buffer_handle, ptr_dtype=ptr_dtype, impl=impl,
+        )
+
+    def virtual_expert_grad_reduce(
+        self,
+        grad_ptrs: torch.Tensor,
+        replica_grad: torch.Tensor,
+        context: torch.Tensor,
+        *,
+        ep_group: dist.ProcessGroup | None = None,
+        grad_buffer: torch.Tensor,
+        arena_offset: int = 0,
+        buffer_handle: object,
+        ptr_dtype: torch.dtype,
+        impl: str | None = None,
+    ) -> None:
+        """Add replica gradients to one FC's owner gradients in place.
+
+        grad_ptrs is a contiguous int64 address row in local expert order. Each
+        target has dtype ptr_dtype and replica_grad's per-expert shape. The
+        caller keeps the targets alive on the reduction stream. replica_grad
+        holds this rank's contributions in copy-plan order and may omit unused
+        trailing slots. arena_offset locates the FC in grad_buffer, in elements.
+        """
+        self._dispatch(
+            "virtual_expert_grad_reduce", grad_ptrs, replica_grad, context, ep_group=ep_group,
+            grad_buffer=grad_buffer, arena_offset=arena_offset,
+            buffer_handle=buffer_handle, ptr_dtype=ptr_dtype, impl=impl,
         )
 
     def __getattr__(self, name: str):

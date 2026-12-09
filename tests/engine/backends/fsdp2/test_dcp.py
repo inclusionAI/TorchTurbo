@@ -54,6 +54,35 @@ def _saved_model_keys(model_dir: str) -> set[str]:
     return set(metadata.state_dict_metadata)
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "checkpointed"])
+def test_load_legacy_expert_weights_and_adam_state(tmp_path, wrapped):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+    from torchturbo.models.modules.moe.experts import GroupedMLP
+    from torchturbo.models.modules.moe.moe_config import MoEConfig
+
+    legacy = nn.Module()
+    legacy.weight1 = nn.Parameter(torch.ones(8, 3))
+    legacy.weight2 = nn.Parameter(torch.ones(6, 4))
+    old_optimizer = torch.optim.AdamW(legacy.parameters())
+    for index, parameter in enumerate(legacy.parameters(), start=1):
+        parameter.grad = torch.full_like(parameter, float(index))
+    old_optimizer.step()
+
+    checkpoint = _checkpoint()
+    model_dir, optim_dir = str(tmp_path / "model"), str(tmp_path / "optim")
+    checkpoint.save_model(legacy, model_dir)
+    checkpoint.save_optimizer(old_optimizer, legacy, optim_dir)
+
+    experts = GroupedMLP(2, False, MoEConfig(hidden_size=4, moe_ffn_hidden_size=3))
+    model = checkpoint_wrapper(experts) if wrapped else experts
+    optimizer = torch.optim.AdamW(model.parameters())
+    checkpoint.load_model(model, model_dir)
+    checkpoint.load_optimizer(optimizer, model, optim_dir)
+    for old, new in ((legacy.weight1, experts.fc1_linear.weight), (legacy.weight2, experts.fc2_linear.weight)):
+        torch.testing.assert_close(new, old)
+        torch.testing.assert_close(optimizer.state[new], old_optimizer.state[old])
+
+
 def test_load_adamw_checkpoint_without_parameter_names(tmp_path):
     torch.manual_seed(7)
     reference_model = nn.Sequential(nn.Linear(3, 4), nn.Tanh(), nn.Linear(4, 2))

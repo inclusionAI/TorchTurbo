@@ -74,8 +74,8 @@ def _model(engine_config, sp_info):
         moe_submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         engine_config=engine_config,
     )
-    torch.nn.init.normal_(layer.mlp.experts.weight1, std=0.02)
-    torch.nn.init.normal_(layer.mlp.experts.weight2, std=0.02)
+    torch.nn.init.normal_(layer.mlp.experts.fc1_linear.weight, std=0.02)
+    torch.nn.init.normal_(layer.mlp.experts.fc2_linear.weight, std=0.02)
     return model
 
 

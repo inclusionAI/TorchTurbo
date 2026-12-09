@@ -335,16 +335,6 @@ def _run_sp_aux_loss_test(rank: int, world_size: int, init_file: str) -> None:
         torch.testing.assert_close(reported_loss, reference_loss)
         torch.testing.assert_close(weight.grad, reference_weight.grad)
 
-        router = TopKRouter(
-            _router_config(hidden_size=3),
-            sp_group=dist.group.WORLD,
-        )
-        router.weight.data.copy_(initial_weight.T)
-        probs, _, _, _ = router(local_hidden_states.unsqueeze(1))
-        (probs * 0.0).sum().backward()
-        dist.all_reduce(router.weight.grad, op=dist.ReduceOp.SUM)
-        router.weight.grad.div_(world_size)
-
         reference_router = TopKRouter(_router_config(hidden_size=3))
         reference_weight = initial_weight.T.clone().requires_grad_()
         reference_aux = _compute_token_aux_loss(
@@ -352,7 +342,20 @@ def _run_sp_aux_loss_test(rank: int, world_size: int, init_file: str) -> None:
         )
         (reference_aux * 0.1).backward()
 
-        torch.testing.assert_close(router.weight.grad, reference_weight.grad)
+        for dispatcher in ("alltoall", "flex"):
+            router = TopKRouter(
+                _router_config(
+                    expert_model_parallel_size=world_size, moe_token_dispatcher_type=dispatcher,
+                    moe_virtual_expert_load_balance=dispatcher == "flex",
+                ),
+                sp_group=dist.group.WORLD,
+            )
+            with torch.no_grad():
+                router.weight.copy_(initial_weight.T)
+            probs, _, _, _ = router(local_hidden_states.unsqueeze(1))
+            (probs * 0.0).sum().backward()
+            dist.all_reduce(router.weight.grad)
+            torch.testing.assert_close(router.weight.grad / world_size, reference_weight.grad)
     finally:
         dist.destroy_process_group()
 

@@ -1,0 +1,21 @@
+engine_config:
+  parallel_plan:
+    sp_size: 4
+    ep_size: 4
+
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
+
+  backend_config:
+    cpu_offload:
+      enabled: false
+
+  checkpoint:
+    hf_export: final
+
+  moe:
+    aux_loss_coeff: 0.0
+
+  mfu:
+    enabled: true
