@@ -1,0 +1,15 @@
+--- a/torchao/prototype/moe_training/kernels/mxfp8/quant.py
++++ b/torchao/prototype/moe_training/kernels/mxfp8/quant.py
+@@ -32,7 +32,11 @@
+ 
+ 
+ def _is_sm_10x() -> bool:
+-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
++    return (
++        torch.version.cuda is not None
++        and torch.cuda.is_available()
++        and torch.cuda.get_device_capability()[0] == 10
++    )
+ 
+ 
+ def _to_scale_calculation_mode(scaling_mode: str) -> ScaleCalculationMode:

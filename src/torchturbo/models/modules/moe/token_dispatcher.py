@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 from torchturbo.ops import ops
 from torchturbo.ops.moe import HybridEPHandle, MoEPermutation, get_expert_indices
-from torchturbo.runtime import get_device_runtime
+from torchturbo.runtime import TurboDevice, get_device_runtime
 
 from ..comm.comm import all_to_all, gather_from_sequence_parallel_region
 from .moe_config import MoEConfig
@@ -106,7 +106,11 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 "local_expert_indices must be continuous"
             )
 
+        self.requires_expert_splits = False
+        self.global_counts: torch.Tensor | None = None
+        self.global_expert_splits: np.ndarray | None = None
         self.device_runtime = get_device_runtime()
+        self._keep_expert_counts_on_device = self.device_runtime.turbo_device == TurboDevice.NPU
         index_device = self.device_runtime.device
         input_chunk_idxs = torch.arange(self.num_experts, device=index_device)
         self.sort_input_by_local_experts = input_chunk_idxs.reshape(
@@ -119,9 +123,11 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         # Start DtoH before source permutation, then wait at the first host user.
         if self.ep_size > 1:
             self.sync_point = "before_ep_alltoall"
+        elif self._keep_expert_counts_on_device:
+            self.sync_point = None
         else:
             self.sync_point = "before_finish"
-        self.dtoh_stream = self.device_runtime.new_stream()
+        self.dtoh_stream = self.device_runtime.new_stream() if self.sync_point is not None else None
 
         self.hidden_shape: torch.Size | None = None
         self.hidden_shape_before_permute: torch.Size | None = None
@@ -147,6 +153,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             local_counts = indices.new_zeros(self.num_experts).scatter_add_(
                 0, indices, torch.ones_like(indices),
             )
+        self.global_expert_splits = None
         self.input_splits = None
         self.output_splits = None
         if self.ep_size > 1:
@@ -156,6 +163,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             global_counts = gather_from_sequence_parallel_region(
                 local_counts, group=self.ep_group
             ).reshape(self.ep_size, self.num_experts)
+            self.global_counts = global_counts
             received_counts = global_counts[
                 :, self.local_expert_indices[0] : self.local_expert_indices[-1] + 1
             ].contiguous()
@@ -163,6 +171,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             tokens_per_expert = received_counts.sum(dim=0)
         else:
             received_counts = local_counts.reshape(1, self.num_local_experts)
+            self.global_counts = received_counts
             tokens_per_expert = local_counts
         self.num_global_tokens_per_local_expert = received_counts
         return tokens_per_expert
@@ -257,6 +266,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         self.num_global_tokens_per_local_expert = None
 
     def _maybe_dtoh_and_synchronize(self, point: str) -> None:
+        if self.sync_point is None:
+            return
         if point == "before_permutation_1":
             current_stream = self.device_runtime.current_stream()
             on_side_stream = (
@@ -267,9 +278,14 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             if on_side_stream:
                 self.dtoh_stream.wait_stream(current_stream)
             with self.device_runtime.stream(self.dtoh_stream):
-                self.tokens_per_expert = maybe_move_tensor_to_cpu(
-                    self.tokens_per_expert, record_stream=on_side_stream,
-                )
+                if self.requires_expert_splits:
+                    self.global_expert_splits = maybe_move_tensor_to_cpu(
+                        self.global_counts, as_numpy=True, record_stream=on_side_stream,
+                    )
+                if not self._keep_expert_counts_on_device:
+                    self.tokens_per_expert = maybe_move_tensor_to_cpu(
+                        self.tokens_per_expert, record_stream=on_side_stream,
+                    )
                 self.input_splits = maybe_move_tensor_to_cpu(
                     self.input_splits, as_numpy=True, record_stream=on_side_stream,
                 )

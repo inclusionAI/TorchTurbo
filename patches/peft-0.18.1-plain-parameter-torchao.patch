@@ -1,0 +1,13 @@
+--- a/peft/tuners/lora/torchao.py
++++ b/peft/tuners/lora/torchao.py
+@@ -147,6 +147,10 @@
+     if not is_torchao_available():
+         return new_module
+ 
++    # Ordinary Parameters do not use torchao's tensor-subclass LoRA dispatch.
++    if type(target_base_layer.weight) is torch.nn.Parameter:
++        return new_module
++
+     from torchao.dtypes import AffineQuantizedTensor
+     from torchao.quantization import LinearActivationQuantizedTensor
+ 
