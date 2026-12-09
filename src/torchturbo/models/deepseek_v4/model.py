@@ -140,14 +140,8 @@ class TurboDeepseekV4ForCausalLM(TurboModel, DeepseekV4ForCausalLM):
         if noop_lm_head is lm_head:
             return self._forward_mtp.forward(self, *args, **kwargs)
 
-        def head_forward(hidden_states, hc_fn, hc_scale, hc_base, norm):
-            hidden_states = lm_head._hc_head(
-                hidden_states,
-                hc_fn,
-                hc_scale,
-                hc_base,
-            )
-            return noop_lm_head(norm(hidden_states).float())
+        def head_forward(*args, **kwargs):
+            return noop_lm_head(lm_head.projection_input(*args, **kwargs))
 
         object.__setattr__(self, "head", head_forward)
         try:
