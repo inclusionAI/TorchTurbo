@@ -163,14 +163,12 @@ engine_config:
   dp_rebalance:
     # Master switch.
     enabled: false
-    # Pack cost model: none | ffd_tokens | ffd_squares | ffd_hybrid.
-    cost_model: ffd_squares
+    # Pack cost model (required): linear | quadratic (default) | hybrid.
+    cost_model: quadratic
     # Re-pack recipe datasets per step window; rebalance atomic ones as whole packs.
     # Extra tokens allowed beyond the packed dataset's capacity per repacked pack.
     capacity_margin: 1024
-    # ffd_hybrid cost weights; null uses model-provided hints or defaults.
+    # hybrid cost weights; null uses model-provided hints or defaults.
     alpha: null
     beta: null
     gamma: null
-    # Example of an active configuration:
-    # enabled: true

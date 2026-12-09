@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
@@ -18,15 +19,19 @@ logger = get_logger(__name__)
 # Configuration
 # ---------------------------------------------------------------------------
 
-_COST_MODELS = ("none", "ffd_tokens", "ffd_squares", "ffd_hybrid")
+_COST_MODELS = ("linear", "quadratic", "hybrid")
 
 
 @dataclass
 class DPRebalanceConfig:
-    """Configuration for attention-cost-aware DP rebalance."""
+    """Configuration for attention-cost-aware DP rebalance.
+
+    ``cost_model`` must name one of the scoring models; it cannot be
+    ``None``/empty and defaults to ``"quadratic"``.
+    """
 
     enabled: bool = False
-    cost_model: str = "ffd_squares"
+    cost_model: str = "quadratic"
     alpha: float | None = None
     beta: float | None = None
     gamma: float | None = None
@@ -34,11 +39,13 @@ class DPRebalanceConfig:
 
     def __post_init__(self) -> None:
         self.enabled = self._parse_bool(self.enabled)
-        self.cost_model = str(self.cost_model).strip().lower()
-        if self.cost_model not in _COST_MODELS:
+        cost_model = str(self.cost_model or "").strip().lower()
+        if cost_model not in _COST_MODELS:
             raise ValueError(
-                f"dp_rebalance.cost_model must be one of {_COST_MODELS}, got {self.cost_model!r}."
+                f"dp_rebalance.cost_model is required and must be one of "
+                f"{_COST_MODELS}, got {self.cost_model!r}."
             )
+        self.cost_model = cost_model
         self.capacity_margin = self._parse_nonnegative_int(self.capacity_margin)
         for name in ("alpha", "beta", "gamma"):
             value = getattr(self, name)
@@ -48,7 +55,7 @@ class DPRebalanceConfig:
     @property
     def active(self) -> bool:
         """Balancing is on."""
-        return self.enabled and self.cost_model != "none"
+        return self.enabled
 
     @staticmethod
     def _parse_bool(value: Any) -> bool:
@@ -82,7 +89,14 @@ class PackedCost:
     capacity: int
 
     def score(self, *, alpha: float, beta: float, gamma: float) -> float:
-        """alpha * quadratic(FA/MLA) + beta * linear(KDA/FFN) + gamma * segment tails."""
+        """Hybrid pack score: alpha * sum(len^2) + beta * sum(len) + gamma * segments.
+
+        ``alpha`` weights the quadratic full-attention term (FA/MLA), ``beta``
+        the linear token term (KDA/GDN linear attention, fixed-width sparse
+        attention such as local window or constant top-k, and FFN), and
+        ``gamma`` a fixed overhead added per packed segment regardless of its
+        length.
+        """
         return (
             alpha * float(self.squared_lengths)
             + beta * float(self.tokens)
@@ -101,7 +115,7 @@ class CostModel:
             )
         self._name = dp_rebalance.cost_model
         profile: dict[str, Any] = {}
-        hook = getattr(model, "get_dp_rebalance_cost_profile", None)
+        hook = getattr(model, "get_cost_profile", None)
         if callable(hook):
             try:
                 proposed = hook()
@@ -109,7 +123,7 @@ class CostModel:
                     profile = {k: v for k, v in proposed.items() if v is not None}
             except Exception:  # noqa: BLE001 - hooks must never break scheduling
                 logger.warning_rank0(
-                    "Model dp-rebalance cost profile hook failed; using config defaults.",
+                    "Model cost profile hook failed; using config defaults.",
                     exc_info=True,
                 )
 
@@ -123,7 +137,7 @@ class CostModel:
 
         self._alpha = pick(dp_rebalance.alpha, "alpha", 1.0)
         self._beta = pick(dp_rebalance.beta, "beta", 0.0)
-        self._gamma = pick(dp_rebalance.gamma, "gamma", 64.0)
+        self._gamma = pick(dp_rebalance.gamma, "gamma", 0.0)
 
     @property
     def name(self) -> str:
@@ -135,22 +149,22 @@ class CostModel:
 
     def pack_score(self, cost: PackedCost) -> float:
         """Score of one pack under the configured cost model."""
-        if self._name == "ffd_tokens":
+        if self._name == "linear":
             return float(cost.tokens)
-        if self._name == "ffd_squares":
+        if self._name == "quadratic":
             return float(cost.squared_lengths)
-        if self._name == "ffd_hybrid":
+        if self._name == "hybrid":
             return cost.score(alpha=self._alpha, beta=self._beta, gamma=self._gamma)
         raise ValueError(f"Unknown dp rebalance cost model for scoring: {self._name!r}")
 
     def segment_score(self, size: int) -> float:
         """Return the cost-model score of one segment length."""
         size = int(size)
-        if self._name == "ffd_tokens":
+        if self._name == "linear":
             return float(size)
-        if self._name == "ffd_squares":
+        if self._name == "quadratic":
             return float(size * size)
-        if self._name == "ffd_hybrid":
+        if self._name == "hybrid":
             return (
                 self._alpha * float(size * size)
                 + self._beta * float(size)
@@ -700,6 +714,19 @@ class RepackableView:
             if isinstance(packed_length, list):
                 for index, length in packed_length_updates.items():
                     packed_length[index] = length
+            # Conservation guard: after a successful re-pack the window must
+            # contain exactly the same sub-sequences as before (same multiset;
+            # no segment duplicated or dropped).
+            before = Counter(local_to_global)
+            after = Counter(
+                segment
+                for index in indices
+                for segment in self._dataset.packed_idx[index]
+            )
+            assert after == before, (
+                "re-packing changed the window's sub-sequences: "
+                f"extra={dict(after - before)} missing={dict(before - after)}"
+            )
             self._last_error = None
             return new_scores
         except ValueError as exc:
