@@ -102,6 +102,11 @@ class TurboBailingMoeV3VLForConditionalGeneration(
         )
         return groups
 
+    def on_optimizer_prepared(self, optimizer: torch.optim.Optimizer) -> None:
+        from .optimizer_recipe import register_expert_bias_update
+
+        register_expert_bias_update(self, optimizer)
+
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str
     ) -> BailingVLWeightConverter:

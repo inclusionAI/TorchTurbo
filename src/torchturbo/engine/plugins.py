@@ -153,9 +153,44 @@ class DatasetPrepareContext:
 
 
 class DatasetPlugin(Plugin):
-    """Supplies a training dataset per name: build the complete dataset, or supply
-    raw rows. Provided datasets are pack-grouped (default collator) or one packed
-    row per item; the latter override :meth:`get_collate_fn`."""
+    """Supply raw rows, finite datasets, or plugin-owned training streams.
+
+    Finite provided datasets are pack-grouped (default collator) or one packed
+    row per item; the latter override :meth:`get_collate_fn`. Plugins that own
+    sampling and committed read positions supply :meth:`get_dataloader` and
+    the corresponding state hooks.
+    """
+
+    def validate_training_config(
+        self, config: Any, *, micro_batch_size: int, max_length: int
+    ) -> None:
+        """Check data settings against effective training settings before building.
+
+        Plugins without training-specific data constraints keep the default no-op.
+        """
+        return None
+
+    def get_dataloader(self, dataset: Any) -> Any | None:
+        """Return a plugin-owned loader, or None to keep the framework loader.
+
+        A custom loader yields trainer-ready batches and owns sampling and
+        packing. Construction must not consume records or start producers:
+        checkpoint state is restored before the first read. Override save_state
+        and load_state for this path; close releases any owned workers.
+        """
+        return None
+
+    def save_state(self, dataset: Any, checkpoint_dir: str, global_step: int) -> None:
+        """Save committed read positions on all ranks after a trainer checkpoint."""
+        raise NotImplementedError
+
+    def load_state(self, dataset: Any, checkpoint_dir: str) -> None:
+        """Restore read positions before the first batch, without batch skipping."""
+        raise NotImplementedError
+
+    def close(self, dataset: Any) -> None:
+        """Release plugin-owned workers after training, including failures."""
+        return None
 
     def get_collate_fn(self) -> Callable[[list], dict] | None:
         """Batch collator for the provided dataset; ``None`` keeps the framework
@@ -166,6 +201,12 @@ class DatasetPlugin(Plugin):
         raise NotImplementedError
 
     def dataset_info(self, name: str) -> dict[str, Any]:
+        """Describe the dataset's URI, columns, tags and optional loss groups.
+
+        Provided datasets can declare an ordered ``loss_groups`` tuple. All
+        ranks must use the same tuple, and each batch identifies its group
+        with ``dataset_name``. Omitting it keeps ordinary loss reporting.
+        """
         raise NotImplementedError
 
     def provides_dataset(self, name: str) -> bool:

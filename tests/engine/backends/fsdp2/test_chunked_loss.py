@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -118,6 +119,53 @@ class _ContractModel(TurboModel, nn.Module):
                 else None
             ),
         )
+
+
+@pytest.mark.parametrize("chunked", (False, True))
+@pytest.mark.parametrize("shifted", (False, True))
+@pytest.mark.parametrize("weighted", (False, True))
+def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, chunked, shifted, weighted):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    baseline = _ContractModel(mtp=True)
+    measured = copy.deepcopy(baseline)
+    labels = torch.tensor([[1, 2, -100, 4]])
+    boundaries = torch.tensor([0, 2, 4], dtype=torch.int32)
+    weights = torch.tensor([[0.25, 2.0, 0.0, 0.5]])
+
+    def run(model, collect):
+        inputs = {"input_ids": torch.ones_like(labels), "labels": labels.clone(),
+                  "labels_shifted": shifted, "cu_seq_lens_q": boundaries}
+        if weighted:
+            inputs["loss_scale"] = weights.clone()
+        return _backend(enabled=chunked, mtp=True).compute_loss(
+            model, inputs,
+            return_outputs=True, num_items_in_batch=19, collect_loss_stats=collect,
+        )
+
+    original, _ = run(baseline, False)
+    observed, outputs = run(measured, True)
+    original.backward()
+    observed.backward()
+    torch.testing.assert_close(observed, original, rtol=0, atol=0)
+    for reference_param, measured_param in zip(baseline.parameters(), measured.parameters()):
+        torch.testing.assert_close(measured_param.grad, reference_param.grad, rtol=0, atol=0)
+
+    # Independently enumerate the targets that remain inside each packed sample.
+    expected_labels = torch.full_like(labels, -100)
+    if shifted:
+        expected_labels[0, 0] = 1
+    else:
+        expected_labels[0, 0] = 2
+        expected_labels[0, 2] = 4
+    logits = F.linear(measured.hidden.detach(), measured.lm_head.weight.detach())
+    token_ce = F.cross_entropy(logits.flatten(0, 1), expected_labels.flatten(), reduction="none")
+    if weighted:
+        target_weights = weights if shifted else F.pad(weights[..., 1:], (0, 1))
+        token_ce = token_ce * target_weights.flatten()
+    expected_sum = token_ce.sum()
+    torch.testing.assert_close(outputs.loss_stats[0], expected_sum)
+    assert outputs.loss_stats[1].item() == (1 if shifted else 2)
+    assert not outputs.loss_stats.requires_grad
 
 
 def test_chunked_loss_restores_lm_head_forward_after_model_error():
@@ -462,6 +510,39 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
             torch.testing.assert_close(weights, expected_weight_shard)
 
     torch.testing.assert_close(labels, original_labels)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_pre_shifted_labels_mask_sample_boundaries_in_loss_and_gradient(monkeypatch, chunked):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    model = _ContractModel()
+    reference = copy.deepcopy(model)
+    labels = torch.tensor([[-100, 2, 3, 4]])
+    inputs = {"input_ids": torch.tensor([[1, 2, 3, 4]]), "labels": labels,
+              "labels_shifted": True, "cu_seq_lens_q": torch.tensor([0, 2, 4], dtype=torch.int32)}
+    loss = _backend(enabled=chunked).compute_loss(model, inputs, num_items_in_batch=3)
+    expected_labels = torch.tensor([[-100, -100, 3, -100]])
+    expected = F.cross_entropy(reference.lm_head(reference.hidden).flatten(0, 1),
+                               expected_labels.flatten(), reduction="sum") / 3
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(model.hidden.grad, reference.hidden.grad)
+    torch.testing.assert_close(model.lm_head.weight.grad, reference.lm_head.weight.grad)
+
+
+@pytest.mark.parametrize("count", [33, torch.tensor(33)])
+def test_global_token_normalizer_quantizes_to_sp_multiple(monkeypatch, count):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 208)
+    monkeypatch.setattr(
+        importlib.import_module("torchturbo.engine.backends.fsdp2.backend"),
+        "slice_input_tensor", lambda tensor, **kwargs: tensor.chunk(16, dim=1)[0],
+    )
+    _, normalizers, _ = FSDP2Backend._prepare_loss_labels(
+        [torch.empty(1, 8, 1)], torch.zeros(1, 128, dtype=torch.long),
+        sp_size=16, sp_group=None, sp_rank=0, num_items_in_batch=count,
+    )
+    assert float(normalizers[0]) == pytest.approx(32 / 208)
 
 
 def test_chunk_loss_lm_head_detached_fallback_receives_positional_input(monkeypatch):

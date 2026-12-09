@@ -38,15 +38,12 @@ class AscendCGatedDeltaRule(OpImpl):
                 ascendc_chunk_gated_delta_rule,
             )
         except Exception as exc:  # pragma: no cover - diagnostic
-            import traceback
-
             from torchturbo.logging import get_logger
 
             get_logger(__name__).warning(
                 "ascendc_gated_delta_rule unavailable (will fall back to fla "
                 "under auto): %r\n%s",
                 exc,
-                traceback.format_exc(),
             )
             return False
         return True

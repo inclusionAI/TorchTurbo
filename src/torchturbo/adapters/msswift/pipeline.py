@@ -86,12 +86,13 @@ class TurboEnginePipelineMixin:
         return datasets if datasets is not None else super()._prepare_dataset()
 
     def _get_trainer_kwargs(self):
-        """Hand the routed plugin's collator to the trainer through swift's kwargs seam.
-         swift's pipelines pass trainer constructor kwargs the same way (``SwiftRLHF`` 
-         ships ``ref_model`` and friends through this hook)."""
+        """Pass the selected data plugin and collator through Swift's trainer kwargs."""
+        bridge = self._plugin_host.dataset_bridge
+        route = bridge.resolve_dataset(self.args)
         return {
             **super()._get_trainer_kwargs(),
             'plugin_collator': self._plugin_host.dataset_bridge.collator_for(self.args),
+            'dataset_plugin': route[1] if route is not None else None,
         }
 
 

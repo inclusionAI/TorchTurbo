@@ -23,6 +23,8 @@ class ModelFQNMap:
 
     modules: Mapping[str, str]
     parameters: Mapping[str, str]
+    # Prepared FQNs preserve decay semantics across parameter replacement.
+    no_weight_decay_parameters: frozenset[str] = frozenset()
 
 
 def build_model_fqn_map(model: nn.Module) -> ModelFQNMap:
@@ -187,6 +189,10 @@ def build_model_fqn_map(model: nn.Module) -> ModelFQNMap:
     return ModelFQNMap(
         modules=MappingProxyType(modules),
         parameters=MappingProxyType(parameters),
+        no_weight_decay_parameters=frozenset(
+            name for name, parameter in model.named_parameters()
+            if parameter.__dict__.get("_no_weight_decay", False)
+        ),
     )
 
 

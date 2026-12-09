@@ -33,6 +33,24 @@ def test_model_fqn_map_crosses_checkpoint_wrapper_explicitly():
     )
 
 
+def test_model_fqn_map_snapshots_no_decay_with_prepared_names():
+    checkpoint = pytest.importorskip(
+        "torch.distributed.algorithms._checkpoint.checkpoint_wrapper"
+    )
+    model = nn.Module()
+    projection = nn.Linear(2, 2)
+    projection.weight._no_weight_decay = True
+    model.projection = checkpoint.checkpoint_wrapper(projection)
+
+    fqn_map = build_model_fqn_map(model)
+    projection.weight = nn.Parameter(projection.weight.detach().clone())
+
+    assert fqn_map.no_weight_decay_parameters == frozenset({
+        "projection._checkpoint_wrapped_module.weight",
+    })
+    assert not projection.weight.__dict__.get("_no_weight_decay", False)
+
+
 def test_model_fqn_map_rejects_ambiguous_parameter_targets():
     checkpoint = pytest.importorskip(
         "torch.distributed.algorithms._checkpoint.checkpoint_wrapper"
