@@ -87,6 +87,22 @@ def _config(**kwargs):
     return DPRebalanceConfig(**kwargs)
 
 
+def test_cost_model_is_required_and_defaults_to_quadratic():
+    """cost_model must name a scoring model; "none"/None/empty are rejected."""
+    default = DPRebalanceConfig(enabled=True)
+    assert default.cost_model == "quadratic"
+    assert default.active
+    for bad in (None, "none", "", "linear_unknown"):
+        with pytest.raises(ValueError):
+            DPRebalanceConfig(enabled=True, cost_model=bad)
+
+
+def test_active_depends_only_on_enabled():
+    """With no "none" cost model, only the enabled flag gates scheduling."""
+    assert _config(enabled=True, cost_model="linear").active
+    assert not _config(enabled=False, cost_model="linear").active
+
+
 # ---------------------------------------------------------------------------
 # Capability detection
 # ---------------------------------------------------------------------------
@@ -211,15 +227,15 @@ def test_repack_fixed_pack_count_and_overflow_rejection():
 # ---------------------------------------------------------------------------
 
 
-def _squares_model():
-    return CostModel(_config(enabled=True, cost_model="ffd_squares"))
+def _quadratic_model():
+    return CostModel(_config(enabled=True, cost_model="quadratic"))
 
 
 def test_repackable_view_repacks_window_in_place():
     base = RecipePacks()
     packs, sizes, capacity = DatasetAnalyzer().recipe_material(base)
     view = RepackableView(base, packs, sizes, capacity)
-    model = _squares_model()
+    model = _quadratic_model()
     window = [0, 1, 2, 3]
     new_scores = view.repack_window(
         window, segment_score=model.segment_score, pack_score=model.pack_score
@@ -250,7 +266,7 @@ def test_repackable_view_failure_restores_originals():
     packs, sizes, capacity = DatasetAnalyzer().recipe_material(base)
     assert packs is not None
     view = RepackableView(base, packs, sizes, capacity)
-    model = _squares_model()
+    model = _quadratic_model()
     failed = view.repack_window(
         [0, 1, 2, 3], segment_score=model.segment_score, pack_score=model.pack_score
     )
@@ -267,8 +283,8 @@ def test_repackable_view_empty_pack_window_falls_back_cleanly():
     assert packs == [[0], [], []] and capacity == 100
     view = RepackableView(base, packs, sizes, capacity)
     failed = view.repack_window(
-        [0, 1, 2], segment_score=_squares_model().segment_score,
-        pack_score=_squares_model().pack_score,
+        [0, 1, 2], segment_score=_quadratic_model().segment_score,
+        pack_score=_quadratic_model().pack_score,
     )
     assert failed is None
     assert view.dataset.packed_idx == [[0], [], []]
@@ -291,7 +307,7 @@ def test_resolve_plan_atomic_rebalances_without_repack():
     dataset = MaterializedRows()
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=3,
         batch_size=1,
         rank_block=1,
@@ -307,25 +323,25 @@ def test_resolve_plan_gate_conditions():
     assert resolve_dp_rebalance_plan(dataset, _config(), **base) == (dataset, None)
     # single DP rank
     assert resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), dp_size=1,
+        dataset, _config(enabled=True, cost_model="quadratic"), dp_size=1,
         batch_size=1, rank_block=4,
     ) == (dataset, None)
     # rank_block must contain whole microbatches
     assert resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), dp_size=4,
+        dataset, _config(enabled=True, cost_model="quadratic"), dp_size=4,
         batch_size=3, rank_block=4,
     ) == (dataset, None)
     # dataset without recognized capabilities
     assert resolve_dp_rebalance_plan(
-        _NoCapsDataset(), _config(enabled=True, cost_model="ffd_squares"), **base
+        _NoCapsDataset(), _config(enabled=True, cost_model="quadratic"), **base
     )[1] is None
     # legacy layout without tt_gbs is eligible too: rank_block-sized windows
     # tile every optimizer step, so no gbs knowledge is required.
     resolved, planner = resolve_dp_rebalance_plan(
-        dataset, _config(enabled=True, cost_model="ffd_squares"), **base
+        dataset, _config(enabled=True, cost_model="quadratic"), **base
     )
     assert planner is not None and resolved is not dataset
-    # enabled alone suffices: the default cost model is ffd_squares.
+    # enabled alone suffices: the default cost model is quadratic.
     resolved, planner = resolve_dp_rebalance_plan(
         dataset, _config(enabled=True), **base
     )
@@ -336,7 +352,7 @@ def test_resolve_plan_recipe_returns_view_planner():
     dataset = RecipePacks()
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -360,7 +376,7 @@ def test_resolve_plan_capacity_margin_extends_repack_bins():
     dataset = FiveSixties()
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
-        _config(enabled=True, cost_model="ffd_squares", capacity_margin=20),
+        _config(enabled=True, cost_model="quadratic", capacity_margin=20),
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -376,7 +392,7 @@ def test_resolve_plan_failed_window_still_rebalances():
     dataset = FiveSixties()
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
-        _config(enabled=True, cost_model="ffd_squares", capacity_margin=0),
+        _config(enabled=True, cost_model="quadratic", capacity_margin=0),
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -414,7 +430,7 @@ def test_recipe_material_rejects_duplicate_source_rows():
     assert DatasetAnalyzer().recipe_material(base) is None
     resolved, planner = resolve_dp_rebalance_plan(
         base,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=4,
         batch_size=1,
         rank_block=2,
@@ -432,7 +448,7 @@ def test_resolve_plan_gates_repack_on_sampler_visibility(
     base = RecipePacks()
     resolved, planner = resolve_dp_rebalance_plan(
         base,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=4,
         batch_size=1,
         rank_block=1,
@@ -601,7 +617,7 @@ def test_planner_restores_original_recipe_when_repack_spread_worsens():
     packs, sizes, capacity = DatasetAnalyzer().recipe_material(base)
     assert packs == [[1, 2], [0, 4], [3], [5, 6]]
     view = RepackableView(base, packs, sizes, capacity)
-    model = _squares_model()
+    model = _quadratic_model()
     planner = StepRebalancePlanner(
         caps.costs,
         batch_size=1,
@@ -628,7 +644,7 @@ def test_step_windows_consume_exactly_the_original_data(seed):
     base_dataset = _PairRecipe(sizes)
     resolved, planner = resolve_dp_rebalance_plan(
         base_dataset,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=4,
         batch_size=1,
         rank_block=3,
@@ -739,7 +755,7 @@ def test_swift_recipe_step_data_invariant_under_repack(epoch):
     rank_block = ga * batch_size
     resolved, planner = resolve_dp_rebalance_plan(
         dataset,
-        _config(enabled=True, cost_model="ffd_squares"),
+        _config(enabled=True, cost_model="quadratic"),
         dp_size=dp_size,
         batch_size=batch_size,
         rank_block=rank_block,
@@ -978,7 +994,7 @@ def test_dataloader_workers_see_repacked_recipes(num_workers):
         base_dataset = _WorkerVisiblePacks()
         resolved, planner = resolve_dp_rebalance_plan(
             base_dataset,
-            _config(enabled=True, cost_model="ffd_squares"),
+            _config(enabled=True, cost_model="quadratic"),
             dp_size=2,
             batch_size=1,
             rank_block=2,
@@ -1004,22 +1020,22 @@ def test_dataloader_workers_see_repacked_recipes(num_workers):
 
 def test_cost_model_weights_and_scores():
     class ModelWithHook:
-        def get_dp_rebalance_cost_profile(self):
+        def get_cost_profile(self):
             return {"alpha": 9.0, "beta": 8.0, "gamma": 7.0}
 
-    hybrid = CostModel(_config(enabled=True, cost_model="ffd_hybrid", alpha=1.5), ModelWithHook())
+    hybrid = CostModel(_config(enabled=True, cost_model="hybrid", alpha=1.5), ModelWithHook())
     assert hybrid.weights() == (1.5, 8.0, 7.0)
     # no model hook: fall back to defaults
-    assert CostModel(_config(enabled=True, cost_model="ffd_hybrid", alpha=1.5), None).weights() == (
+    assert CostModel(_config(enabled=True, cost_model="hybrid", alpha=1.5), None).weights() == (
         1.5,
         0.0,
         64.0,
     )
-    squares = _squares_model()
+    squares = _quadratic_model()
     pack = PackedCost(tokens=10, squared_lengths=100, chunks=2, longest=5, capacity=32)
     assert squares.pack_score(pack) == 100.0
     assert squares.segment_score(5) == 25.0
-    tokens = CostModel(_config(enabled=True, cost_model="ffd_tokens"))
+    tokens = CostModel(_config(enabled=True, cost_model="linear"))
     assert tokens.pack_score(pack) == 10.0
     assert tokens.segment_score(5) == 5.0
     # segment scores derive from the length directly (no cost object)
