@@ -545,10 +545,14 @@ class ShardedParamManager:
 
         # Every writer has synced its shards and rank zero has synced the
         # required metadata. The index is published only after that boundary.
-        rank_zero_call(lambda: save_json(
-            {"metadata": {**self._src_metadata, "total_size": total_size}, "weight_map": final_weight_map},
-            str(save_path / HF_INDEX_FILE),
-        ))
+        def publish_index() -> None:
+            self.param_converter.validate_hf_export(self._src_weight_map, final_weight_map)
+            save_json(
+                {"metadata": {**self._src_metadata, "total_size": total_size}, "weight_map": final_weight_map},
+                str(save_path / HF_INDEX_FILE),
+            )
+
+        rank_zero_call(publish_index)
         logger.info_rank0("[save] HF model saved to %s", save_path.absolute())
 
     def get_local_hf_state_dict(self):

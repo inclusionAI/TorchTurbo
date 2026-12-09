@@ -19,6 +19,7 @@ from torchturbo.models.bailing_moe_v3_vl.configuration_bailing_moe_v3_vl import 
     BailingMoeV3VLConfig,
 )
 from torchturbo.models.base import TurboModel
+from torchturbo.models.weight_converter import BaseWeightConverter
 from torchturbo.models.kimi_k25.configuration_kimi_k25 import KimiK25Config
 from torchturbo.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -127,7 +128,9 @@ def test_hf_export_copies_the_source_config(tmp_path):
     saver.src_path = source
     saver.processing_class = None
     saver.model = SimpleNamespace(config=config)
+    saver.param_converter = BaseWeightConverter.__new__(BaseWeightConverter)
     saver._src_metadata = {}
+    saver._src_weight_map = {}
     export = tmp_path / "export"
     export.mkdir()
     dist.init_process_group(
