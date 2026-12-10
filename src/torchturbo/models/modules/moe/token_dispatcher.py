@@ -464,7 +464,7 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             or probs.shape != routing_map.shape
         ):
             raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
-        top_indices = routing_map.long()
+        top_indices = routing_map.to(torch.int32)
         if padding_mask is not None:
             if padding_mask.numel() != routing_map.shape[0]:
                 raise ValueError("MoonEP padding_mask must contain one entry per token.")

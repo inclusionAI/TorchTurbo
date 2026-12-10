@@ -41,13 +41,27 @@ class NpuShmemVirtualExpertGradReduce(OpImpl):
         ptr_dtype: torch.dtype,
     ) -> None:
         """Publish this FC's replica gradients and add peer contributions to each owner."""
-        from ._kernels.virtual_expert_weights import check_expert_pointer_row, reduce_fc_gradients
+        from ._kernels.virtual_expert_weights import reduce_fc_gradients
 
         count = context.size(1)
-        check_expert_pointer_row(grad_ptrs, count, grad_buffer.device)
+        if (
+            grad_ptrs.device != grad_buffer.device
+            or grad_ptrs.dtype != ptr_dtype
+            or grad_ptrs.size(0) != count
+            or grad_ptrs.shape[1:] != replica_grad.shape[1:]
+            or not grad_ptrs.is_contiguous()
+        ):
+            raise ValueError(
+                "Owner gradients must be a contiguous native bank on the grad "
+                "arena device with the addressed grad dtype/shape and local expert count."
+            )
         if replica_grad.size(0) > count:
             raise ValueError("Replica gradients exceed the number of slots in the copy plan.")
-        copies = context.to(device=grad_ptrs.device).contiguous()
+        copies = context
+        if copies.device != grad_buffer.device:
+            copies = copies.to(device=grad_buffer.device)
+        if not copies.is_contiguous():
+            copies = copies.contiguous()
         rank = dist.get_rank(ep_group) if copies.shape[0] > 1 else 0
         stream = torch.npu.current_stream()
         copies.record_stream(stream)

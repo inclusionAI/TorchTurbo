@@ -36,9 +36,9 @@ def _push_fc_layer(
         entry = tl.sum(tl.where(mine & (ordinal == replica), entries, 0), axis=0)
         peer = entry // NUM_LOCAL_EXPERTS
         slot = (entry % NUM_LOCAL_EXPERTS).to(tl.int64)
-        expert = tl.load(copies + entry) - rank * NUM_LOCAL_EXPERTS
+        expert = tl.load(copies + entry).to(tl.int64) - rank * NUM_LOCAL_EXPERTS
         arena = tl.load(peer_ptrs + peer).to(tl.pointer_type(DTYPE))
-        source = tl.load(weight_ptrs + expert).to(tl.pointer_type(DTYPE))
+        source = weight_ptrs + expert * ELEMENTS
         destination = arena + ARENA_OFFSET + slot * ELEMENTS
         start = segment * NUM_TILES // segments
         end = (segment + 1) * NUM_TILES // segments
@@ -72,7 +72,7 @@ def _push_weights_kernel(
     planned = entries < EP_SIZE * NUM_LOCAL_EXPERTS
     # Keep masked addresses inside the allocation on Ascend.
     load_entries = tl.where(planned, entries, 0)
-    experts = tl.load(copies + load_entries, planned, other=-1)
+    experts = tl.load(copies + load_entries, planned, other=-1).to(tl.int64)
     mine = planned & (experts >= rank * NUM_LOCAL_EXPERTS)
     mine &= experts < (rank + 1) * NUM_LOCAL_EXPERTS
     ordinal = tl.cumsum(mine.to(tl.int32), axis=0) - 1
@@ -135,12 +135,12 @@ def _reduce_gradients_kernel(
     peer_ptrs = peer_ptrs.to(tl.pointer_type(tl.int64))
     program = tl.program_id(0)
     expert = program // PROGRAMS_PER_EXPERT
-    owner = tl.load(grad_ptrs + expert).to(tl.pointer_type(DTYPE))
+    owner = grad_ptrs + expert * ELEMENTS
     segment = program % PROGRAMS_PER_EXPERT
     entries = tl.arange(0, BLOCK_PLAN)
     planned = entries < EP_SIZE * NUM_LOCAL_EXPERTS
     load_entries = tl.where(planned, entries, 0)
-    experts = tl.load(copies + load_entries, planned, other=-1)
+    experts = tl.load(copies + load_entries, planned, other=-1).to(tl.int64)
     sources = planned & (experts == rank * NUM_LOCAL_EXPERTS + expert)
     ordinal = tl.cumsum(sources.to(tl.int32), axis=0) - 1
     num_sources = tl.sum(sources.to(tl.int32), axis=0)
@@ -164,11 +164,6 @@ def _reduce_gradients_kernel(
             )
 
 
-def check_expert_pointer_row(row: torch.Tensor, count: int, device: torch.device) -> None:
-    if row.shape != (count,) or row.dtype != torch.int64 or row.device != device or not row.is_contiguous():
-        raise ValueError(f"Expected a contiguous int64 pointer row of shape ({count},) on {device}.")
-
-
 def push_weights(
     fc1_ptrs: torch.Tensor,
     fc2_ptrs: torch.Tensor,
@@ -179,11 +174,7 @@ def push_weights(
     elements: tuple[int, int],
     dtype: torch.dtype,
 ) -> None:
-    """Push contiguous native FC matrices into the plan's peer replica slots.
-
-    Each FC row holds one local address per expert. Each peer address points
-    to an arena holding all FC1 slots followed by all FC2 slots in dtype.
-    """
+    """Push contiguous FC weight banks into the plan's peer replica slots."""
     ep_size, num_local_experts = copies.shape
     block_plan = triton.next_power_of_2(ep_size * num_local_experts)
     elements1, elements2 = elements
@@ -211,10 +202,12 @@ def reduce_fc_gradients(
     elements: int,
     dtype: torch.dtype,
 ) -> None:
-    """Accumulate published peer slots into the owner gradient in FP32."""
-    num_local_experts = grad_ptrs.numel()
+    """Accumulate published peer slots into the owner gradient bank."""
+    num_local_experts = grad_ptrs.size(0)
     if elements == 0:
         return
+    if grad_ptrs.shape[1:].numel() != elements:
+        raise ValueError("Owner gradient sections must contain one element per replica row.")
     block = min(4096, triton.next_power_of_2(elements))
     num_tiles = triton.cdiv(elements, block)
     programs_per_expert = min(32, num_tiles)

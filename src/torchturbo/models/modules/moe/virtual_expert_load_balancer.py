@@ -151,14 +151,6 @@ class _VirtualExpertStorage:
         self.weight_handle = self.grad_handle = self.weight_arena = self.grad_arena = None
 
 
-class _PointerTable(NamedTuple):
-    """Device addresses for a kernel and their host snapshot for stability checks."""
-
-    tensor: torch.Tensor
-    pointers: list[list[int]]
-    row_views: tuple[torch.Tensor, ...]
-
-
 class _FSDPExpertInputGradients(torch.autograd.Function):
     """Return owner weight gradients before the FSDP expert's post-backward hook."""
 
@@ -201,8 +193,8 @@ class _FSDPWeightBridge:
         (fc1,), (fc2,) = self.parameters
         return fc1, fc2
 
-    def _peek_fsdp_weights(self, fc_layer: int, direction: WeightDirection) -> tuple[torch.Tensor, ...]:
-        """Return this FC's gathered weights for the push, in local expert order."""
+    def _peek_fsdp_weights(self, fc_layer: int, direction: WeightDirection) -> torch.Tensor:
+        """Gather and return this FC's native weight bank for the push."""
         experts = self._experts
         if fc_layer == 0:
             # Both projections belong to the same FSDP module.
@@ -211,11 +203,7 @@ class _FSDPWeightBridge:
         native, = self.native_weights[fc_layer]
         native.data = self._native_weight(fc_layer, linear.weight)
         native.requires_grad_(linear.weight.requires_grad)
-        sources = native.data.unbind()
-        table = self._tables[fc_layer].get(direction)
-        if table is not None and table.pointers != self._ptrs(sources):
-            del self._tables[fc_layer][direction]
-        return sources
+        return native.data
 
     def _native_weight(self, fc_layer: int, parameter: torch.Tensor) -> torch.Tensor:
         bank = parameter.detach().unflatten(0, (self.config.num_local_experts, -1))
@@ -223,7 +211,7 @@ class _FSDPWeightBridge:
         slot = slots[0]
         if bank.shape != (len(slots), *slot.shape) or bank.device != slot.device or bank.dtype != slot.dtype:
             raise ValueError("Weight push requires owner and slot banks of the same shape, device and dtype.")
-        return bank if bank[0].is_contiguous() else bank.contiguous()
+        return bank if bank.is_contiguous() else bank.contiguous()
 
     def _on_grouped_wgrad_ready(self, fc_layer: int, wgrad: torch.Tensor) -> None:
         """Bind the grouped GEMM's owner and replica rows and start FC2's reduction."""
@@ -236,7 +224,6 @@ class _FSDPWeightBridge:
             raise ValueError("Expected all owner wgrads and the active replica prefix with the FC gradient shape, device and dtype.")
         self.native_grads[fc_layer] = wgrad[:count]
         self.replica_grads[fc_layer] = wgrad[count:]
-        self._tables[fc_layer].pop("grad", None)
         if fc_layer == 1 and self._start_grad_reduce is not None:
             start = self._start_grad_reduce
             if isinstance(start, weakref.WeakMethod):
@@ -286,49 +273,15 @@ class _VirtualExperts(_FSDPWeightBridge):
             native = torch.nn.Parameter(data, requires_grad=parameter.requires_grad)
             self.native_weights.append((native,))
             self.runtime_weights.append((native, *slots))
-        self._tables: list[dict[WeightDirection | Literal["grad"], _PointerTable]] = [{} for _ in parameters]
 
-    @staticmethod
-    def _ptrs(sources: Sequence[torch.Tensor]) -> list[list[int]]:
-        """Unquantized experts have a single data row for every table."""
-        return [[source.data_ptr() for source in sources]]
-
-    def get_weight_table(
-        self, fc_layer: int, key: WeightDirection | Literal["grad"], sources: Sequence[torch.Tensor],
-    ) -> torch.Tensor:
-        """Create the table once per binding and check the actual expert addresses."""
-        rows = self._ptrs(sources)
-        table = self._tables[fc_layer].get(key)
-        native, = self.native_weights[fc_layer]
-        if (table is not None and rows != table.pointers) or (
-            key != "grad" and self._ptrs(native.unbind()) != rows
-        ):
-            raise RuntimeError(f"FC{fc_layer + 1} {key}: source or runtime storage moved after binding.")
-        if table is None:
-            tensor = torch.tensor(rows, dtype=torch.int64, device=self.config.device)
-            table = _PointerTable(tensor, rows, tuple(tensor.unbind()))
-            self._tables[fc_layer][key] = table
-        return table.tensor
-
-    def grad_table(self, fc_layer: int) -> torch.Tensor:
-        """Get this FC's owner addresses after its wgrad is bound."""
-        if "grad" not in self._tables[fc_layer]:
-            owner = self.native_grads[fc_layer]
-            if owner is None:
-                raise RuntimeError(f"FC{fc_layer + 1} has no bound wgrad.")
-            self.get_weight_table(fc_layer, "grad", owner.unbind())
-        return self._tables[fc_layer]["grad"].row_views[0]
-
-    def weight_tables(self, direction: WeightDirection) -> tuple[torch.Tensor, ...]:
-        """Publish one source table per FC for this push."""
-        tables = []
+    def weight_banks(self, direction: WeightDirection) -> tuple[torch.Tensor, ...]:
+        """Prepare gathered weights and return one contiguous native bank per FC."""
         for fc_layer, _ in enumerate(self.parameters):
             if isinstance(self._experts, FSDPModule):
-                sources = self._peek_fsdp_weights(fc_layer, direction)
+                self._peek_fsdp_weights(fc_layer, direction)
             else:
                 raise RuntimeError("MoonEP requires FSDP2-wrapped experts.")
-            tables.append(self.get_weight_table(fc_layer, direction, sources))
-        return tuple(tables)
+        return tuple(native for (native,) in self.native_weights)
 
     def prepare_backward(self) -> None:
         return
@@ -336,7 +289,6 @@ class _VirtualExperts(_FSDPWeightBridge):
     def hand_off_wgrads(self, fc_layer: int) -> tuple[torch.Tensor | None]:
         grad = self.native_grads[fc_layer]
         self.native_grads[fc_layer] = self.replica_grads[fc_layer] = None
-        self._tables[fc_layer].pop("grad", None)
         return (None if grad is None else grad.flatten(0, 1),)
 
 
@@ -613,7 +565,7 @@ class VirtualExpertLoadBalancer:
         storage = self.virtual_experts.storage
         plan = self._plan
         runtime = get_device_runtime()
-        tables = self.virtual_experts.weight_tables(direction)
+        weight_banks = self.virtual_experts.weight_banks(direction)
         with self._on_side_stream(self.weight_streams, self.prefetch_done) as weight_stream:
             if direction == WeightDirection.FORWARD and plan.ready is not None:
                 weight_stream.wait_event(plan.ready)
@@ -623,9 +575,9 @@ class VirtualExpertLoadBalancer:
                 runtime.record_stream(native, weight_stream)
             # Saved GEMM inputs keep their version counters. Each backward restores its
             # plan's values through these independent aliases of the same slot storage.
-            out = tuple(storage.slot_weight_view(fc_layer).data for fc_layer in range(len(tables)))
+            out = tuple(storage.slot_weight_view(fc_layer).data for fc_layer in range(len(weight_banks)))
             ops.virtual_expert_weight_exchange(
-                *(table[0] for table in tables), plan.experts_to_copy,
+                *weight_banks, plan.experts_to_copy,
                 ep_group=self.group, out=out, ptr_dtype=storage.config.dtype,
                 buffer_handle=storage.weight_handle,
             )
@@ -690,7 +642,7 @@ class VirtualExpertLoadBalancer:
                 f"Virtual-expert gradient reduction of FC{fc_layer + 1} started twice."
             )
         virtual_experts = self.virtual_experts
-        grad_ptrs = virtual_experts.grad_table(fc_layer)
+        grad_bank = virtual_experts.native_grads[fc_layer]
         storage = virtual_experts.storage
         # Both reductions run in order, FC2 first, so the last completion event covers both.
         with self._on_side_stream(self.grad_stream, self.grad_reduce_done) as stream:
@@ -698,7 +650,7 @@ class VirtualExpertLoadBalancer:
             # This reduction only accesses fc_layer's gradients. The other FC may not have
             # reached its wgrad GEMM yet.
             ops.virtual_expert_grad_reduce(
-                grad_ptrs, virtual_experts.replica_grads[fc_layer], plan.experts_to_copy,
+                grad_bank, virtual_experts.replica_grads[fc_layer], plan.experts_to_copy,
                 ep_group=self.group, grad_buffer=storage.grad_arena,
                 arena_offset=0 if fc_layer == 0 else storage._sections[0],
                 buffer_handle=storage.grad_handle, ptr_dtype=storage.config.grad_dtype,

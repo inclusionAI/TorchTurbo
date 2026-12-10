@@ -39,17 +39,28 @@ class NpuShmemVirtualExpertWeightExchange(OpImpl):
         buffer_handle: object,
         ptr_dtype: torch.dtype,
     ) -> None:
-        from ._kernels.virtual_expert_weights import check_expert_pointer_row, push_weights
+        """Push both FCs' native weight banks into peer replica slots."""
+        from ._kernels.virtual_expert_weights import push_weights
 
         count = context.size(1)
-        if fc1_ptrs.device != fc2_ptrs.device:
-            raise ValueError("FC1 and FC2 pointer rows must be on the same device.")
-        for row, slots in zip((fc1_ptrs, fc2_ptrs), out, strict=True):
-            check_expert_pointer_row(row, count, slots.device)
-            if slots.dtype != ptr_dtype or slots.size(0) != count:
-                raise ValueError("SHMEM slots must match the addressed weight dtype and local expert count.")
+        for bank, slots in zip((fc1_ptrs, fc2_ptrs), out, strict=True):
+            if (
+                bank.dtype != ptr_dtype
+                or bank.device != slots.device
+                or bank.size(0) != count
+                or bank.shape[1:] != slots.shape[1:]
+                or not bank.is_contiguous()
+            ):
+                raise ValueError(
+                    "Weight banks must be contiguous, on the slot device, and "
+                    "match the slot dtype/shape and local expert count."
+                )
 
-        copies = context.to(device=fc1_ptrs.device).contiguous()
+        copies = context
+        if copies.device != out[0].device:
+            copies = copies.to(device=out[0].device)
+        if not copies.is_contiguous():
+            copies = copies.contiguous()
         rank = dist.get_rank(ep_group) if copies.size(0) > 1 else 0
         stream = torch.npu.current_stream()
         copies.record_stream(stream)
