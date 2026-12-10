@@ -508,9 +508,9 @@ class FSDP2Backend(BaseBackend):
 
             A vision spec that loses its side's first-match competition (or only
             matches parameters) would silently never register, so require it to
-            be the winning pattern for at least one module FQN and to carry the
-            model-provided IO adapter. ``patterns`` is either the model default
-            plan or the user override list; each side is validated in isolation.
+            be the winning pattern for at least one module FQN. IO presence is
+            checked after default/user merge, because a user pattern may only
+            set ``mode`` and inherit ``io`` from the model default.
             """
             vision_spec = spec.vision_balance
             if vision_spec is None or vision_spec.mode is None:
@@ -535,11 +535,6 @@ class FSDP2Backend(BaseBackend):
                     f"Vision balance pattern {pattern!r} does not resolve "
                     "to a module in the active parallel plan."
                 )
-            if vision_spec.io is None:
-                raise ValueError(
-                    f"Vision balance pattern {pattern!r} requires a model-provided "
-                    "input/output adapter."
-                )
 
         for pattern, spec in plan.plan.items():
             validate_vision_pattern(plan.plan, pattern, spec)
@@ -558,6 +553,14 @@ class FSDP2Backend(BaseBackend):
             spec = resolve(model_fqn)
             if isinstance(spec, FSDPPlanSpec):
                 modules[prepared_fqn] = spec
+                vision_spec = spec.vision_balance
+                if vision_spec is not None and vision_spec.mode is not None:
+                    if vision_spec.io is None:
+                        raise ValueError(
+                            f"Vision balance configuration for module "
+                            f"{prepared_fqn!r} requires a model-provided "
+                            "input/output adapter."
+                        )
 
         parameters: dict[str, FSDPPlanSpec] = {}
         for model_fqn, prepared_fqn in model_fqn_map.parameters.items():
