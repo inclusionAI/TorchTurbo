@@ -77,6 +77,21 @@ def test_router_selected_weights_preserve_aux_and_z_loss_gradients(score_functio
     assert router.weight.grad is not None
 
 
+@pytest.mark.parametrize(
+    ("virtual_experts", "message"),
+    [(True, "MoonEP"), (False, "requires moe.token_dispatcher")],
+)
+def test_mega_moe_rejects_flex_before_initializing_layer(virtual_experts, message):
+    config = MoEConfig(
+        expert_model_parallel_size=2,
+        moe_token_dispatcher_type="flex",
+        moe_virtual_expert_load_balance=virtual_experts,
+    )
+    config.mega_moe.enable = True
+    with pytest.raises(ValueError, match=message):
+        MoELayer(config, ep_group=None)
+
+
 class CustomRouter(TopKRouter):
     def forward(self, hidden, input_ids, padding_mask, accumulate_tokens_per_expert):
         return super().forward(hidden, input_ids, padding_mask, accumulate_tokens_per_expert)

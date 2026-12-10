@@ -490,6 +490,15 @@ class MegaMoEConfig:
         if self.expert_balance not in (None, "hot_replica"):
             raise ValueError("moe.mega_moe.expert_balance must be null or 'hot_replica'.")
 
+    def validate_dispatcher(self, token_dispatcher: str, virtual_expert_load_balance: bool) -> None:
+        """Validate options for native routing that MegaMoE would bypass."""
+        if self.enable and virtual_expert_load_balance:
+            raise ValueError(
+                "moe.mega_moe.enable and moe.virtual_expert_load_balance (MoonEP) "
+                "cannot be enabled together."
+            )
+        if self.enable and token_dispatcher != "alltoall":
+            raise ValueError("moe.mega_moe.enable requires moe.token_dispatcher='alltoall'.")
 
 
 @dataclass
@@ -518,6 +527,7 @@ class MoEConfig:
             self.virtual_expert_load_balance = bool(
                 self.virtual_expert_load_balance
             )
+        self.mega_moe.validate_dispatcher(self.token_dispatcher, self.virtual_expert_load_balance)
         if self.token_dispatcher not in ("alltoall", "flex"):
             raise ValueError("moe.token_dispatcher must be 'alltoall' or 'flex'.")
         if self.virtual_expert_load_balance and self.token_dispatcher != "flex":

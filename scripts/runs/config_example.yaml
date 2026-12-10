@@ -123,6 +123,7 @@ engine_config:
     token_dispatcher: alltoall
     # MoonEP replicates hot experts across EP ranks with the flex dispatcher.
     virtual_expert_load_balance: false
+    # MegaMoE requires token_dispatcher: alltoall and MoonEP disabled.
     mega_moe:
       enable: false               # Ascend A3, BF16, ep_size > 1
       expert_balance: null        # null or hot_replica (NPU only)

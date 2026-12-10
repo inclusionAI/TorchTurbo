@@ -1495,6 +1495,26 @@ def test_mega_moe_yaml_config(tmp_path, setting, balance):
     assert not _build_from_argv([]).moe.mega_moe.enable
 
 
+@pytest.mark.parametrize("dispatcher", ["flex", "alltoall"])
+def test_mega_moe_rejects_moonep(tmp_path, dispatcher):
+    yaml_config = _engine_config(
+        f"moe:\n  token_dispatcher: {dispatcher}\n  mega_moe: {{enable: true}}\n"
+    )
+    path = _write(tmp_path, "mega.yaml", yaml_config)
+
+    with pytest.raises(ValueError, match=r"mega_moe\.enable.*virtual_expert_load_balance \(MoonEP\)"):
+        _build_from_argv(["--tt_config", path, "--tt_moe_virtual_expert_load_balance", "true"])
+
+
+def test_mega_moe_rejects_flex(tmp_path):
+    path = _write(tmp_path, "mega.yaml", _engine_config(
+        "moe:\n  token_dispatcher: flex\n  mega_moe: {enable: true}\n"
+    ))
+
+    with pytest.raises(ValueError, match=r"mega_moe\.enable requires moe\.token_dispatcher='alltoall'"):
+        _build_from_argv(["--tt_config", path])
+
+
 @pytest.mark.parametrize("value", ["None", "true"])
 def test_invalid_expert_balance(tmp_path, value):
     path = _write(tmp_path, "mega.yaml", _engine_config(

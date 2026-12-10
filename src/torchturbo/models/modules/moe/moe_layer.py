@@ -110,6 +110,9 @@ class MoELayer(BaseMoELayer):
         layer_number: Optional[int] = None,
         sp_group: dist.ProcessGroup | None = None,
     ) -> None:
+        config.mega_moe.validate_dispatcher(
+            config.moe_token_dispatcher_type, config.moe_virtual_expert_load_balance,
+        )
         self.use_te = use_te
         self.submodules = submodules
         super(MoELayer, self).__init__(

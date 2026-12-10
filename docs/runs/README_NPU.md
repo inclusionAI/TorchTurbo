@@ -342,3 +342,7 @@ engine_config:
 Set `expert_balance: hot_replica` to let less-loaded EP ranks temporarily
 copy hot experts and process some of their tokens. Omit the field or set it
 to `null` to use MegaMoE alone.
+
+MegaMoE handles expert dispatch and combine internally. Keep
+`moe.token_dispatcher` at its default (`alltoall`) and leave MoonEP
+(`moe.virtual_expert_load_balance`) disabled when enabling MegaMoE.
