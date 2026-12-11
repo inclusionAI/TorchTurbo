@@ -46,7 +46,7 @@ def test_default_plan_recomputes_only_decoder_blocks(enabled, mtp_layers):
             hidden_states
         )
     plan = FSDP2Backend._compile_parallel_plan(
-        model.get_default_parallel_plan(), build_model_fqn_map(model)
+        model.get_default_parallel_plan(), None, build_model_fqn_map(model)
     )
     if mtp_layers:
         assert plan.modules["mtp.layers.0.mlp.experts"].placement.mesh_dim == "edp"

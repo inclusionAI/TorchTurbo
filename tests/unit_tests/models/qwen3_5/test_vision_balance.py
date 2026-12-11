@@ -20,7 +20,11 @@ from torchturbo.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
 from torchturbo.models.qwen3_5.model import TurboQwen3_5ForConditionalGeneration
 from torchturbo.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
 from torchturbo.models.qwen3_5.vision_balance import Qwen3_5VisionBalanceIO
-from torchturbo.parallel import VisionBalanceMode, VisionBalanceSpec, resolve_plan_spec
+from torchturbo.parallel import (
+    FSDPParallelPlan,
+    VisionBalanceMode,
+    VisionBalanceSpec,
+)
 
 
 def _tower():
@@ -58,7 +62,10 @@ def test_yaml_merges_dense_vision_balance_without_losing_sharding(tmp_path, mode
     engine = TorchTurboEngine.__new__(TorchTurboEngine)
     engine.config = build_from_args(args)
     plan = engine._resolve_parallel_plan(_DensePlanModel())
-    visual = resolve_plan_spec(plan, "model.visual")
+    user_plan = engine.config.parallel_plan
+    base = plan.resolve("model.visual")
+    override = user_plan.resolve("model.visual")
+    visual = base if override is None else FSDPParallelPlan.merge(base, override)
     assert plan.sp_size == plan.ep_size == 8
     assert visual.standalone_world_shard is True
     assert plan.plan["model.visual.blocks.*"].activation_checkpoint is True
