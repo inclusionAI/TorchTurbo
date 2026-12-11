@@ -241,6 +241,7 @@ def _engine(monkeypatch, model, recipe, *, enabled=True):
             qk_clip=QKClipConfig() if enabled else None,
         ),
     ))
+    backend.config = engine.config
     return engine
 
 

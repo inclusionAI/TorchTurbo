@@ -10,6 +10,7 @@ provides the FLOP primitives.
 from __future__ import annotations
 
 from .tracker import MetricTracker
+from .loss import LossMetricTracker
 from .flops import (
     BaseModelFlops,
     Component,
@@ -24,6 +25,7 @@ from .mfu_estimator import MFUEstimator
 
 __all__ = [
     "MetricTracker",
+    "LossMetricTracker",
     "MFUEstimator",
     # Flops data types + reusable recipe bases (models subclass these).
     "BaseModelFlops",

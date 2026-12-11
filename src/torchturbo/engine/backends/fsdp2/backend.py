@@ -1735,6 +1735,7 @@ class FSDP2Backend(BaseBackend):
         labels = inputs.pop("labels", None)
         assert labels is not None, "'labels' should not be None in inputs"
         loss_scale = inputs.pop("loss_scale", None)
+        labels_shifted = inputs.pop("labels_shifted", False)
 
         num_items_in_batch = kwargs.get("num_items_in_batch", None)
         sp_size = self.get_sp_info()["sp_size"]
@@ -1767,6 +1768,8 @@ class FSDP2Backend(BaseBackend):
             num_items_in_batch=num_items_in_batch,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             loss_scale=loss_scale,
+            labels_shifted=labels_shifted,
+            collect_loss_stats=kwargs.get("collect_loss_stats", False),
         )
         if dspark_loss_fn is not None:
             outputs.dspark_loss_fn = None
@@ -1789,6 +1792,7 @@ class FSDP2Backend(BaseBackend):
                         sp_group=sp_group,
                         sp_rank=sp_rank,
                         num_items_in_batch=num_items_in_batch,
+                        labels_shifted=labels_shifted,
                         cu_seq_lens=inputs.get("cu_seq_lens_q"),
                     )
                     num_tokens = (shifted_labels[0] != -100).sum()
@@ -1830,6 +1834,7 @@ class FSDP2Backend(BaseBackend):
         cu_seq_lens: torch.Tensor | None = None,
         ignore_index: int = -100,
         loss_scale: torch.Tensor | None = None,
+        labels_shifted: bool = False,
     ) -> tuple[
         list[torch.Tensor],
         list[float | torch.Tensor],
@@ -1901,11 +1906,14 @@ class FSDP2Backend(BaseBackend):
             [] if loss_scale is not None else None
         )
         for shift_extra, prediction in enumerate(predictions):
-            shift = 1 + shift_extra
+            shift = shift_extra if labels_shifted else 1 + shift_extra
             labels_i = shift_targets(labels, shift, ignore_index)
             if sequence_ends is not None:
                 # Every prediction stream must target a token in its own sample.
-                crosses_boundary = token_positions + shift >= sequence_ends
+                # Shifted labels already encode the +1 next-token step, so the
+                # target offset is one larger than the slice offset above.
+                target_offset = shift + (1 if labels_shifted else 0)
+                crosses_boundary = token_positions + target_offset >= sequence_ends
                 labels_i.masked_fill_(crosses_boundary, ignore_index)
             # Count before SP slicing because the denominator covers the full
             # sequence. A fully masked stream uses one as a neutral denominator.
@@ -1939,6 +1947,8 @@ class FSDP2Backend(BaseBackend):
         mtp_loss_scaling_factor: float,
         cu_seq_lens: torch.Tensor | None = None,
         loss_scale: torch.Tensor | None = None,
+        labels_shifted: bool = False,
+        collect_loss_stats: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Compute the total and per-stream LM losses with sequence parallelism."""
         if chunk_hidden_states is not None:
@@ -1953,6 +1963,7 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
+                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(hidden_states) - 1)
             (
@@ -1993,6 +2004,7 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
+                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(logits) - 1)
             total_loss, component_losses = logits_loss(
@@ -2003,12 +2015,26 @@ class FSDP2Backend(BaseBackend):
                 loss_scale=shifted_loss_scale,
             )
 
+        if collect_loss_stats:
+            # The count uses the exact targets supplied to CE, including packed
+            # boundaries and any pre-shifted labels. Piggyback on the SP sum.
+            num_tokens = (shifted_labels[0] != -100).sum().to(component_losses.dtype)
+            component_losses = torch.cat((component_losses, num_tokens.reshape(1)))
+
         if sp_size > 1 and sp_group is not None:
             total_loss = torch.distributed.nn.all_reduce(
                 total_loss, op=dist.ReduceOp.SUM, group=sp_group
             )
             component_losses = component_losses.clone()
             dist.all_reduce(component_losses, op=dist.ReduceOp.SUM, group=sp_group)
+
+        if collect_loss_stats:
+            num_tokens = component_losses[-1]
+            component_losses = component_losses[:-1]
+            # Undo only CE's own normalizer, never the adapter's GA/SP scaling.
+            outputs.loss_stats = torch.stack((
+                component_losses[0] * normalizers[0], num_tokens,
+            )).detach()
 
         return total_loss, tuple(component_losses.unbind())
 

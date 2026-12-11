@@ -133,6 +133,9 @@ class TurboModel:
     def on_materialized(self) -> None:
         """Hook called after parameters and buffers are on a real device."""
 
+    def on_optimizer_prepared(self, optimizer: torch.optim.Optimizer) -> None:
+        """Register model-owned step behavior on the final optimizer."""
+
     def get_moe_runtime_inputs(
         self,
         inputs: dict[str, Any],
@@ -147,7 +150,9 @@ class TurboModel:
             input_ids.size(-1), device=input_ids.device
         )
         # The original cu excludes both dummy media and SP alignment tails.
-        padding_mask = (token_indices >= cu_seq_lens[-1]).unsqueeze(0)
+        padding_mask = inputs.pop("moe_padding_mask", None)
+        if padding_mask is None:
+            padding_mask = (token_indices >= cu_seq_lens[-1]).unsqueeze(0)
         sp_info = parallel_context["sp"]
         if sp_info["sp_size"] > 1:
             from .modules.attention.ulysses import slice_input_tensor

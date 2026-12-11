@@ -831,6 +831,9 @@ class BailingMoeV3KimiDeltaAttention(nn.Module):
         )
 
         self.A_log = torch.nn.Parameter(torch.log(torch.empty(self.num_heads, dtype=torch.float32).uniform_(1, 16)))
+        # A_log controls each head's decay scale. Exclude weight decay to
+        # avoid pulling exp(A_log) toward 1.
+        self.A_log._no_weight_decay = True
 
         if self.no_kda_lora:
             self.f_proj = nn.Linear(self.hidden_size, projection_size, bias=False)
@@ -839,6 +842,9 @@ class BailingMoeV3KimiDeltaAttention(nn.Module):
             self.f_b_proj = nn.Linear(self.head_dim, projection_size, bias=False)
 
         self.dt_bias = nn.Parameter(torch.empty(projection_size, dtype=torch.float32))
+        # dt_bias shifts the decay gate and controls memory retention.
+        # Exclude weight decay to avoid pulling its learned offset toward zero.
+        self.dt_bias._no_weight_decay = True
 
         self.b_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
 

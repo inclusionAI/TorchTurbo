@@ -6,7 +6,7 @@ import dataclasses
 import json
 import os
 import socket
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Iterator, Optional
 
 import math
@@ -21,8 +21,8 @@ from .backend_registry import get_available_backends, get_backend
 from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
-from .config import EngineConfig, FreezePolicy
-from .metrics import MetricTracker
+from .config import EngineConfig, FreezePolicy, ParameterGroup
+from .metrics import LossMetricTracker, MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
 from .utils import has_meta_tensor, match_fqn, strip_peft_prefix
@@ -199,6 +199,7 @@ class TorchTurboEngine:
 
         # Resolve the process-wide device runtime before backend construction.
         self.device_runtime = get_device_runtime()
+        self.loss_metric_tracker = LossMetricTracker(self.device_runtime.device)
         if self.config.use_deterministic_algorithms:
             self.device_runtime.use_deterministic_algorithms()
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
@@ -625,6 +626,8 @@ class TorchTurboEngine:
     def prepare_optimizer(
         self,
         optimizer_cls: type | None = None,
+        *,
+        parameter_lrs: Mapping[ParameterGroup, float] | None = None,
         **kwargs: Any,
     ) -> torch.optim.Optimizer:
         """Resolve an optimizer plan and receive the backend's complete optimizer."""
@@ -653,11 +656,23 @@ class TorchTurboEngine:
                     optimizer_config.weight_decay,
                 )
                 recipe = self.model.get_optimizer_recipe(optimizer_name)
+                rates_by_id = {}
+                if parameter_lrs:
+                    for group, parameters in self.model.get_parameter_groups().items():
+                        if group in parameter_lrs:
+                            for _, parameter in parameters:
+                                rates_by_id[id(parameter)] = parameter_lrs[group]
+                rates_by_name = {
+                    name: rates_by_id[id(parameter)]
+                    for name, parameter in self.model.named_parameters()
+                    if id(parameter) in rates_by_id
+                }
                 plan = MuonPlan(
                     self.model,
                     recipe=recipe,
                     config=optimizer_config,
                     model_fqn_map=self.backend.get_model_fqn_map(),
+                    parameter_lrs=rates_by_name,
                 )
             else:
                 raise NotImplementedError(
@@ -673,6 +688,10 @@ class TorchTurboEngine:
             )
 
         self.optimizer = self.backend.prepare_optimizer(plan)
+        from ..models.base import TurboModel
+
+        if isinstance(self.model, TurboModel):
+            self.model.on_optimizer_prepared(self.optimizer)
         logger.info_rank0(
             "Created optimizer %s from %r",
             type(self.optimizer).__name__,
@@ -1069,6 +1088,7 @@ class TorchTurboEngine:
             module for module in model.modules() if isinstance(module, BaseMoELayer)
         ]
         if not moe_layers:
+            inputs.pop("moe_padding_mask", None)
             return
 
         from ..models.modules.moe.moe_utils import MoEAuxLossAutoScaler
@@ -1098,6 +1118,12 @@ class TorchTurboEngine:
         Sequence boundaries reach the models only as ``cu_seq_lens_q/k``;
         batches carrying ``attention_mask`` are rejected.
         """
+        dataset_name = inputs.pop("dataset_name", None)
+        collect_loss_stats = model.training and dataset_name is not None
+        if collect_loss_stats:
+            if dataset_name not in self.loss_metric_tracker.groups:
+                raise ValueError(f"Dataset source {dataset_name!r} is not a registered loss group")
+            kwargs["collect_loss_stats"] = True
         inputs = model.on_prepare_inputs(inputs)
         inputs = self.backend.prepare_inputs(model, inputs)
         if model.training:
@@ -1108,13 +1134,30 @@ class TorchTurboEngine:
         result = self.backend.compute_loss(
             model,
             inputs,
-            return_outputs,
+            return_outputs or collect_loss_stats,
             num_items_in_batch=num_items_in_batch,
             **kwargs,
         )
+        if collect_loss_stats:
+            self.loss_metric_tracker.record(
+                dataset_name, result[1].loss_stats,
+                sp_rank=self.get_sp_info()["sp_rank"],
+            )
         if return_outputs:
-            self._record_mtp_outputs(result[1], gradient_accumulation_steps)
-        return result
+            self._record_mtp_outputs(
+                result[1], gradient_accumulation_steps,
+                record_main_loss=not collect_loss_stats,
+            )
+        return result[0] if collect_loss_stats and not return_outputs else result
+
+    def reset_metrics(self) -> None:
+        """Discard pending metrics before starting or restarting training."""
+        self.metric_tracker.clear()
+        self.loss_metric_tracker.clear()
+
+    def finish_step(self) -> None:
+        """Publish step metrics after the complete accumulation cycle."""
+        self.metric_tracker.record(self.loss_metric_tracker.finish_step())
 
     def collect_metrics(self, model: nn.Module) -> None:
         """Collect metrics currently pending on ``model``."""
@@ -1173,7 +1216,11 @@ class TorchTurboEngine:
     # ------------------------------------------------------------------
 
     def _record_mtp_outputs(
-        self, outputs: Any, gradient_accumulation_steps: int
+        self,
+        outputs: Any,
+        gradient_accumulation_steps: int,
+        *,
+        record_main_loss: bool = True,
     ) -> None:
         """Record MTP losses stamped on ``outputs`` into ``metric_tracker``.
 
@@ -1194,7 +1241,7 @@ class TorchTurboEngine:
         metrics["mtp_loss/avg"] = (sum(mtp_loss) / len(mtp_loss)) * scale
 
         main_loss = getattr(outputs, "main_loss", None)
-        if main_loss is not None:
+        if main_loss is not None and record_main_loss:
             metrics["mtp_loss/main"] = main_loss * scale
         scaled_loss = getattr(outputs, "mtp_loss_scaled", None)
         if scaled_loss is not None:
