@@ -1,8 +1,7 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
-import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType, MethodType
 from typing import Any, Optional
@@ -41,12 +40,7 @@ from torchturbo.models.modules.cpu_resident import (
 )
 from torchturbo.models.modules.loss import chunk_loss, logits_loss
 from torchturbo.models.modules.vision import register_vision_balance
-from torchturbo.parallel import (
-    FSDPParallelPlan,
-    FSDPPlanSpec,
-    USER_PLAN_PATTERNS_ATTR,
-    resolve_plan_spec,
-)
+from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import CommPattern, DeviceRuntime
 from torchturbo.utils.torch_utils import torch_version
 
@@ -92,103 +86,6 @@ class _FSDPUnit:
 class _ResolvedFSDPPlan:
     modules: Mapping[str, FSDPPlanSpec]
     parameters: Mapping[str, FSDPPlanSpec]
-
-
-def _plan_spec_summary(spec: FSDPPlanSpec) -> dict[str, Any]:
-    """Return a JSON/log-friendly summary of the fields users configure."""
-    placement = spec.placement
-    replace_module = spec.replace_module
-    vision = spec.vision_balance
-    return {
-        "activation_checkpoint": spec.activation_checkpoint,
-        "no_shard": spec.no_shard,
-        "standalone_world_shard": spec.standalone_world_shard,
-        "mesh": None if placement is None else (placement.mesh_dim or "world"),
-        "replace_module": (
-            None
-            if replace_module is None
-            else getattr(replace_module, "__name__", repr(replace_module))
-        ),
-        "vision_balance": None if vision is None else vision.mode,
-    }
-
-
-def _fqn_trie(fqns: list[str]) -> dict[str, Any]:
-    """Build a segment trie, normalizing numeric segments for ordering."""
-    root: dict[str, Any] = {"children": {}}
-    for fqn in fqns:
-        children = root["children"]
-        for segment in fqn.split(".") if fqn else ():
-            children = children.setdefault(segment, {"children": {}})["children"]
-    return root
-
-
-def _serialize_fqn_trie(node: dict[str, Any]) -> list[str]:
-    """Serialize a trie, collapsing consecutive numeric runs at any depth."""
-    cached = node.get("serialized")
-    if cached is not None:
-        return cached
-    children = node["children"]
-    if not children:
-        node["serialized"] = [""]
-        return [""]
-    non_numeric = sorted(k for k in children if not k.isdigit())
-    numeric = sorted((k for k in children if k.isdigit()), key=int)
-
-    output: list[str] = []
-    for key in non_numeric:
-        for suffix in _serialize_fqn_trie(children[key]):
-            output.append(key if suffix == "" else f"{key}.{suffix}")
-
-    # Consecutive indices with identical subtrees collapse into one segment,
-    # e.g. layers/{0,1,2}.mlp -> layers.[0~2].mlp.
-    idx = 0
-    while idx < len(numeric):
-        suffixes = tuple(_serialize_fqn_trie(children[numeric[idx]]))
-        end = idx
-        while (
-            end + 1 < len(numeric)
-            and int(numeric[end + 1]) == int(numeric[end]) + 1
-            and tuple(_serialize_fqn_trie(children[numeric[end + 1]])) == suffixes
-        ):
-            end += 1
-        if end == idx:
-            label = numeric[idx]
-        else:
-            label = f"[{numeric[idx]}~{numeric[end]}]"
-        for suffix in suffixes:
-            output.append(label if suffix == "" else f"{label}.{suffix}")
-        idx = end + 1
-    node["serialized"] = output
-    return output
-
-
-def _compressed_fqn_sort_key(fqn: str) -> tuple[tuple[int, Any], ...]:
-    """Numeric-aware ordering for compressed labels (``[0~9]`` sorts by start)."""
-    first_index = re.sub(r"\[(\d+)~\d+\]", r"\1", fqn)
-    return tuple(
-        (1, int(segment)) if segment.isdigit() else (0, segment)
-        for segment in re.findall(r"\d+|\D+", first_index)
-    )
-
-
-def _compress_fqn_runs(entries: list[tuple[str, dict[str, Any]]]) -> list[str]:
-    """Group effective specs, then merge numeric FQN runs inside each group.
-
-    Group FQNs by identical summaries first. Then compress each group as
-    a Trie at any depth, including ``model.layers.[0~23].mlp.experts``.
-    """
-    groups: dict[tuple[tuple[str, Any], ...], list[str]] = {}
-    for fqn, summary in entries:
-        groups.setdefault(tuple(summary.items()), []).append(fqn)
-
-    lines: list[str] = []
-    for summary_items, fqns in groups.items():
-        compressed = _serialize_fqn_trie(_fqn_trie(fqns))
-        compressed = ["<root>" if fqn == "" else fqn for fqn in compressed]
-        compressed.sort(key=_compressed_fqn_sort_key)
-        lines.append(f"{', '.join(compressed)} -> {dict(summary_items)}")
-    return lines
 
 
 def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
@@ -457,7 +354,7 @@ class FSDP2Backend(BaseBackend):
                 if fqn == "":
                     continue
 
-                spec = resolve_plan_spec(plan, fqn)
+                spec = plan.resolve(fqn)
                 if isinstance(spec, FSDPPlanSpec) and spec.replace_module:
                     kwargs = spec.module_kwargs
 
@@ -486,67 +383,61 @@ class FSDP2Backend(BaseBackend):
 
     @staticmethod
     def _compile_parallel_plan(
-        plan: FSDPParallelPlan,
+        default_plan: FSDPParallelPlan,
+        user_plan: FSDPParallelPlan | None,
         model_fqn_map: ModelFQNMap,
     ) -> _ResolvedFSDPPlan:
-        """Resolve model defaults plus user overrides to prepared-tree FQNs.
-
-        Model defaults and user patterns stay separate (see
-        ``parallel.fsdp.resolve_plan_spec``). Each side keeps declared-order
-        first-match semantics; a user match overrides only explicitly set
-        fields.
-        """
+        """Resolve model defaults and user overrides against prepared FQNs."""
         user_patterns: Mapping[str, FSDPPlanSpec] = (
-            getattr(plan, USER_PLAN_PATTERNS_ATTR, None) or {}
+            user_plan.plan if user_plan is not None else {}
         )
-        matched_user_patterns: set[str] = set()
+        for pattern, spec in user_patterns.items():
+            if spec.replace_module is not None or spec.module_kwargs:
+                raise ValueError(
+                    f"User parallel plan pattern {pattern!r} cannot set "
+                    "replace_module/module_kwargs; these are model-authored."
+                )
 
         def validate_vision_pattern(
             patterns: Mapping[str, FSDPPlanSpec], pattern: str, spec: FSDPPlanSpec
         ) -> None:
-            """Validate a vision-balance pattern on one pattern side.
-
-            A vision spec that loses its side's first-match competition (or only
-            matches parameters) would silently never register, so require it to
-            be the winning pattern for at least one module FQN. IO presence is
-            checked after default/user merge, because a user pattern may only
-            set ``mode`` and inherit ``io`` from the model default.
-            """
+            """Require a vision pattern to win at least one module FQN."""
             vision_spec = spec.vision_balance
             if vision_spec is None or vision_spec.mode is None:
                 return
-            winning = None
             for candidate_fqn in model_fqn_map.modules:
                 winning_pattern = next(
                     (
                         candidate
-                    for candidate in patterns
-                    if match_fqn(candidate, candidate_fqn)
+                        for candidate in patterns
+                        if match_fqn(candidate, candidate_fqn)
                     ),
                     None,
                 )
-                if winning_pattern is None:
-                    continue
                 if winning_pattern == pattern:
-                    winning = candidate_fqn
-                    break
-            if winning is None:
-                raise ValueError(
-                    f"Vision balance pattern {pattern!r} does not resolve "
-                    "to a module in the active parallel plan."
-                )
+                    return
+            raise ValueError(
+                f"Vision balance pattern {pattern!r} does not resolve "
+                "to a module in the active parallel plan."
+            )
 
-        for pattern, spec in plan.plan.items():
-            validate_vision_pattern(plan.plan, pattern, spec)
+        for pattern, spec in default_plan.plan.items():
+            validate_vision_pattern(default_plan.plan, pattern, spec)
         for pattern, spec in user_patterns.items():
             validate_vision_pattern(user_patterns, pattern, spec)
+
+        matched_user_patterns: set[str] = set()
 
         def resolve(fqn: str) -> FSDPPlanSpec | None:
             for pattern in user_patterns:
                 if match_fqn(pattern, fqn):
                     matched_user_patterns.add(pattern)
                     break
-            return resolve_plan_spec(plan, fqn)
+            base = default_plan.resolve(fqn)
+            override = user_plan.resolve(fqn) if user_plan is not None else None
+            if override is None:
+                return base
+            return FSDPParallelPlan.merge(base, override)
 
         modules: dict[str, FSDPPlanSpec] = {}
         for model_fqn, prepared_fqn in model_fqn_map.modules.items():
@@ -577,21 +468,7 @@ class FSDP2Backend(BaseBackend):
                 unmatched_user_patterns,
             )
 
-        summary_entries = [
-            (prepared_fqn, _plan_spec_summary(spec))
-            for prepared_fqn, spec in modules.items()
-        ]
-        compressed = _compress_fqn_runs(summary_entries)
-        if compressed:
-            # Keep lines bounded for very large models while still showing every
-            # distinct effective spec group.
-            chunk_size = 20
-            for start in range(0, len(compressed), chunk_size):
-                logger.info_rank0(
-                    "Effective parallel plan: %s",
-                    "; ".join(compressed[start : start + chunk_size]),
-                )
-
+        default_plan.log_effective_plan(modules, logger=logger)
         return _ResolvedFSDPPlan(
             modules=MappingProxyType(modules),
             parameters=MappingProxyType(parameters),
@@ -620,12 +497,14 @@ class FSDP2Backend(BaseBackend):
 
             param.register_post_accumulate_grad_hook(_grad_hook)
 
-    def prepare_model(
+    def setup_model_topology(
         self,
         model: nn.Module,
         parallel_plan: Any = None,
         peft_config: Any = None,
-        on_parallelized: Callable[[nn.Module], None] | None = None,
+        *,
+        sp_size: int | None = None,
+        ep_size: int | None = None,
     ) -> nn.Module:
         if parallel_plan is None:
             plan = FSDPParallelPlan()
@@ -636,23 +515,24 @@ class FSDP2Backend(BaseBackend):
         else:
             plan = parallel_plan
 
+        if sp_size is not None:
+            plan.sp_size = sp_size
+        if ep_size is not None:
+            plan.ep_size = ep_size
         self.parallel_plan = plan
 
-        # Initialize DeviceMesh and SP groups
         self._init_mesh(plan)
 
-        # Phase 1: Module replacement (e.g., MoE layers).
+        # Module replacement only uses the model-default plan. User overrides
+        # are applied after the model structure is fixed.
         model = self._replace_modules(model, plan)
 
-        # Phase 2: Apply LoRA (after module replacement, before sharding).
         if peft_config is not None:
             from ...peft import apply_peft
 
             logger.info_rank0("Applying PEFT LoRA to model")
             model = apply_peft(model, peft_config)
 
-        # Models slice inputs at their declared boundary. Install slicing
-        # first so activation checkpointing wraps it and remains effective.
         sp_info = self.get_sp_info()
         if sp_info["sp_size"] > 1:
             patch_forward_for_sp_input_slicing(
@@ -661,34 +541,40 @@ class FSDP2Backend(BaseBackend):
                 sp_info["sp_size"],
                 sp_info["sp_rank"],
             )
+        return model
 
-        # Sequence-parallel forward patches are class-level replacements. Run
-        # the model hook before activation checkpointing so a checkpointed
-        # module captures the patched forward instead of the pre-SP one.
-        if on_parallelized is not None:
-            on_parallelized(model)
+    def apply_parallel_plan(
+        self,
+        model: nn.Module,
+        parallel_plan: Any = None,
+        user_plan: Any = None,
+    ) -> nn.Module:
+        plan = parallel_plan if parallel_plan is not None else self.parallel_plan
+        if plan is None:
+            plan = FSDPParallelPlan()
+        if not isinstance(plan, FSDPParallelPlan):
+            raise ValueError(
+                f"FSDP2Backend requires an FSDPParallelPlan, got {type(plan).__name__}"
+            )
+        if user_plan is not None and not isinstance(user_plan, FSDPParallelPlan):
+            raise ValueError(
+                "user_plan must be an FSDPParallelPlan, got "
+                f"{type(user_plan).__name__}"
+            )
+        self.parallel_plan = plan
 
-        # Freeze model-authored patterns into exact targets before later
-        # transformations can add wrappers or replace parameter objects.
         self._model_fqn_map = build_model_fqn_map(model)
         self._resolved_parallel_plan = self._compile_parallel_plan(
-            plan, self._model_fqn_map
+            plan, user_plan, self._model_fqn_map
         )
 
-        # Phase 3: Activation checkpointing must be applied before FSDP2 so
-        # checkpoint recompute runs inside the FSDP unit, not around it. Targets
-        # are explicit in the parallel plan and patch module.forward directly, so
-        # FQNs stay stable for later sharding/prefetch/weight logic.
         model = self._apply_activation_checkpointing(
             model, self._resolved_parallel_plan
         )
-
-        # Phase 4: FSDP2 sharding.
         model = self._shard_model(model, self._resolved_parallel_plan)
         self.prefetch_manager.setup(model)
 
-        # Append after FSDP hooks so unsharding and mixed-precision casting run
-        # before redistribution, and the fan-out runs after FSDP post-forward.
+        sp_info = self.get_sp_info()
         for fqn, spec in self._resolved_parallel_plan.modules.items():
             vision_spec = spec.vision_balance
             if vision_spec is None or vision_spec.mode is None:
@@ -708,13 +594,12 @@ class FSDP2Backend(BaseBackend):
         ep_size = self.get_ep_info()["ep_size"]
         if ep_size > 1:
             self.gradient_scaling_factor = 1 / ep_size
-
         return model
 
     def create_checkpoint_manager(self) -> FSDP2CheckpointManager:
         if self._mesh is None or self._world_mesh is None:
             raise RuntimeError(
-                "Checkpoint manager is unavailable. Call prepare_model() first."
+                "Checkpoint manager is unavailable. Call apply_parallel_plan() first."
             )
         offload = self.fsdp_config.cpu_offload
         return FSDP2CheckpointManager(

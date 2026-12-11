@@ -255,7 +255,7 @@ def test_vision_balance_registration_preserves_forward_and_backward(
         plan = FSDPParallelPlan(
             plan={"blocks.*": FSDPPlanSpec(activation_checkpoint=True)}
         )
-        resolved = backend._compile_parallel_plan(plan, build_model_fqn_map(tower))
+        resolved = backend._compile_parallel_plan(plan, None, build_model_fqn_map(tower))
         backend._apply_activation_checkpointing(tower, resolved)
 
     events = []

@@ -336,36 +336,30 @@ class TorchTurboEngine:
                 )
                 model = turbo_model_cls._from_config(config)
 
-                # Resolve parallel plan
-                parallel_plan = self._resolve_parallel_plan(model)
-                self.parallel_plan = parallel_plan
+                # Resolve the model-default plan. User overrides stay in
+                # EngineConfig.parallel_plan and are merged when the backend
+                # compiles the plan after module replacement.
+                default_plan = self._resolve_parallel_plan(model)
+                self.parallel_plan = default_plan
+                user_plan = self.config.parallel_plan
 
                 # Prepare model via backend (module replacement → LoRA → sharding).
                 logger.info_rank0("Sharding model via %s backend", self.config.backend.value)
-                parallel_context_holder: dict[str, Any] = {}
-
-                def _run_on_parallelized(prepared: nn.Module) -> None:
-                    # Backends call this after SP setup and before activation
-                    # checkpointing. Patch Transformers first so SP attention
-                    # registration sees the final attention dispatch.
-                    self._patch_transformers()
-                    context = self._get_parallel_context()
-                    parallel_context_holder["context"] = context
-                    prepared.on_parallelized(context)
-
-                model = self.backend.prepare_model(
+                model = self.backend.setup_model_topology(
                     model,
-                    parallel_plan=parallel_plan,
+                    parallel_plan=default_plan,
                     peft_config=peft_config,
-                    on_parallelized=_run_on_parallelized,
                 )
 
-                parallel_context = parallel_context_holder.get("context")
-                if parallel_context is None:
-                    # Backend did not run the hook; keep the legacy order.
-                    self._patch_transformers()
-                    parallel_context = self._get_parallel_context()
-                    model.on_parallelized(parallel_context)
+                self._patch_transformers()
+                parallel_context = self._get_parallel_context()
+                model.on_parallelized(parallel_context)
+
+                model = self.backend.apply_parallel_plan(
+                    model,
+                    parallel_plan=default_plan,
+                    user_plan=user_plan,
+                )
 
         if self._checkpoint is None:
             export_plugin_consumer = CheckpointExportPluginConsumer()
@@ -521,7 +515,6 @@ class TorchTurboEngine:
         return model
 
     def _log_info(self) -> None:
-        self.config.parallel_plan = self.parallel_plan
 
         logger.info_rank0("TorchTurbo engine summary:")
         logger.info_rank0(
@@ -773,9 +766,8 @@ class TorchTurboEngine:
         return self.lr_scheduler
 
     def _resolve_parallel_plan(self, model: nn.Module):
-        """Resolve the parallel plan for a model."""
+        """Return the model-default parallel plan with runtime SP/EP sizes."""
         from ..models.base import TurboModel
-        from ..parallel import USER_PLAN_PATTERNS_ATTR
 
         if not isinstance(model, TurboModel):
             raise TypeError(
@@ -784,21 +776,11 @@ class TorchTurboEngine:
             )
 
         plan = type(model).get_default_parallel_plan()
-
-        if self.config.parallel_plan is not None:
-            engine_plan = self.config.parallel_plan
-
+        engine_plan = self.config.parallel_plan
+        if engine_plan is not None:
             for attr in ["sp_size", "ep_size"]:
                 if hasattr(engine_plan, attr):
-                    val = getattr(engine_plan, attr)
-                    setattr(plan, attr, val)
-
-            if hasattr(engine_plan, "plan") and engine_plan.plan:
-                # Keep user patterns separate from model defaults. Backend-side
-                # FQN resolution applies model defaults first, then user
-                # field-level overrides (see parallel.fsdp.resolve_plan_spec).
-                setattr(plan, USER_PLAN_PATTERNS_ATTR, dict(engine_plan.plan))
-
+                    setattr(plan, attr, getattr(engine_plan, attr))
         return plan
 
     # ------------------------------------------------------------------

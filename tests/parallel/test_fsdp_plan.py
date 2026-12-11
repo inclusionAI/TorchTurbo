@@ -20,7 +20,6 @@ from torchturbo.parallel import (
     FSDPPlanSpec,
     VisionBalanceMode,
     VisionBalanceSpec,
-    resolve_plan_spec,
 )
 
 
@@ -104,41 +103,47 @@ def test_parallel_plan_round_trip_preserves_partial_overrides():
 
 
 def _plan_with_user_patterns(defaults, user):
-    plan = FSDPParallelPlan.from_dict({"plan": defaults})
-    user_plan = FSDPParallelPlan.from_dict({"plan": user})
-    setattr(plan, "_tt_user_plan_patterns", dict(user_plan.plan))
-    return plan
+    return (
+        FSDPParallelPlan.from_dict({"plan": defaults}),
+        FSDPParallelPlan.from_dict({"plan": user}),
+    )
+
+
+def _resolve(default_plan, user_plan, fqn):
+    base = default_plan.resolve(fqn)
+    override = user_plan.resolve(fqn)
+    return base if override is None else FSDPParallelPlan.merge(base, override)
 
 
 def test_user_pattern_overrides_default_first_match_per_fqn():
-    plan = _plan_with_user_patterns(
+    default_plan, user_plan = _plan_with_user_patterns(
         {
             "model.layers.*": {"activation_checkpoint": True},
         },
         {"model.layers.1": {"activation_checkpoint": False}},
     )
 
-    spec = resolve_plan_spec(plan, "model.layers.1")
+    spec = _resolve(default_plan, user_plan, "model.layers.1")
     assert spec.activation_checkpoint is False
     assert spec.replace_module is None
 
-    spec = plan.match("model.layers.1")
+    spec = default_plan.resolve("model.layers.1")
     assert spec.activation_checkpoint is True
 
 
 def test_user_pattern_keeps_unspecified_default_fields():
-    plan = _plan_with_user_patterns(
+    default_plan, user_plan = _plan_with_user_patterns(
         {"model.layers.*.mlp": {"activation_checkpoint": True, "no_shard": True}},
         {"model.layers.*.mlp": {"activation_checkpoint": False}},
     )
 
-    spec = resolve_plan_spec(plan, "model.layers.0.mlp")
+    spec = _resolve(default_plan, user_plan, "model.layers.0.mlp")
     assert spec.activation_checkpoint is False
     assert spec.no_shard is True
 
 
 def test_user_patterns_use_declared_order_first_match():
-    plan = _plan_with_user_patterns(
+    default_plan, user_plan = _plan_with_user_patterns(
         {"model.layers.*": {"activation_checkpoint": True}},
         {
             "model.layers.*": {"activation_checkpoint": False},
@@ -146,18 +151,18 @@ def test_user_patterns_use_declared_order_first_match():
         },
     )
 
-    assert resolve_plan_spec(plan, "model.layers.1").activation_checkpoint is False
-    assert resolve_plan_spec(plan, "model.layers.2").activation_checkpoint is False
+    assert _resolve(default_plan, user_plan, "model.layers.1").activation_checkpoint is False
+    assert _resolve(default_plan, user_plan, "model.layers.2").activation_checkpoint is False
 
 
 def test_user_pattern_without_default_creates_entry():
-    plan = _plan_with_user_patterns(
+    default_plan, user_plan = _plan_with_user_patterns(
         {}, {"model.layers.*.attention": {"activation_checkpoint": True}}
     )
 
-    spec = resolve_plan_spec(plan, "model.layers.3.attention")
+    spec = _resolve(default_plan, user_plan, "model.layers.3.attention")
     assert spec.activation_checkpoint is True
-    assert resolve_plan_spec(plan, "model.layers.3.mlp") is None
+    assert _resolve(default_plan, user_plan, "model.layers.3.mlp") is None
 
 
 def test_match_fqn_star_stays_within_one_segment():
@@ -184,7 +189,7 @@ def test_parallel_plan_matches_modeling_fqn_only():
         plan={"model.layers.*.projection.weight": spec}
     )
 
-    assert plan.match("model.layers.0.projection.weight") is spec
-    assert plan.match(
+    assert plan.resolve("model.layers.0.projection.weight") is spec
+    assert plan.resolve(
         "base_model.model.model.layers.0.projection.base_layer.weight"
     ) is None
