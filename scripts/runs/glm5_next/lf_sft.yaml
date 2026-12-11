@@ -1,0 +1,10 @@
+engine_config:
+  parallel_plan:
+    sp_size: 16
+    ep_size: 32
+  freeze_policy:
+    vision_tower: true
+    multi_modal_projector: true
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
