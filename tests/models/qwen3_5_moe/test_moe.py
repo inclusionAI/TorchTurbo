@@ -1,6 +1,5 @@
 """Qwen text and multimodal MoE replacement preserves shared expert gates."""
 
-import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -15,20 +14,11 @@ from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.qwen3_5_moe.parallel_plan import _replace_qwen3_5_moe_only
 from torchturbo.models.qwen3_moe.parallel_plan import QWen3MoeLayerWrapper
-from torchturbo.ops import OpPolicy, get_or_create_ops
-from torchturbo.runtime.cpu import CpuRuntime
 
 
 @pytest.fixture(autouse=True)
-def cpu_dispatch(monkeypatch):
-    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
-    runtime = CpuRuntime()
-    monkeypatch.setattr(
-        importlib.import_module("torchturbo.runtime.runtime"), "_SELECTED_RUNTIME", runtime,
-    )
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
-    get_or_create_ops(device_runtime=runtime, default_policy=OpPolicy.NATIVE)
+def cpu_dispatch(cpu_dispatch_base):
+    """Shared native-CPU dispatcher setup (see tests/models/conftest.py)."""
 
 
 @pytest.mark.parametrize("normalize", [False, True])
