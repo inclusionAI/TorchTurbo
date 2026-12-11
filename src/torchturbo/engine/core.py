@@ -1276,7 +1276,11 @@ class TorchTurboEngine:
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before forward_backward_batch().")
 
-        total_loss_weight = self._compute_total_loss_weight(mb_list, device)
+        total_loss_weight = self._compute_total_loss_weight(
+            mb_list,
+            device=device,
+            loss_weight_fn=loss_weight_fn,
+        )
         loss_multiplier = self._get_loss_multiplier()
 
         for mb_idx, mb_item in enumerate(mb_list):
@@ -1415,29 +1419,51 @@ class TorchTurboEngine:
         loss_multiplier: float,
         loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
     ) -> torch.Tensor:
-        loss_scale = loss_weight_fn(ctx["mb_input"]) / total_loss_weight * loss_multiplier
+        weight = loss_weight_fn(ctx["mb_input"])
+        if isinstance(weight, torch.Tensor):
+            weight = weight.detach().to(
+                device=total_loss_weight.device,
+                dtype=total_loss_weight.dtype,
+            ).sum()
+        else:
+            weight = torch.tensor(
+                float(weight),
+                device=total_loss_weight.device,
+                dtype=total_loss_weight.dtype,
+            )
+        loss_scale = (weight / total_loss_weight * loss_multiplier).to(
+            device=loss.device,
+        )
         return loss * loss_scale
 
     def _compute_total_loss_weight(
         self,
         mb_list: list[Any],
         device: Optional[torch.device] = None,
+        loss_weight_fn: Optional[Callable[[dict[str, Any]], torch.Tensor]] = None,
     ) -> torch.Tensor:
-        sp_info = self.get_sp_info()
-        sp_size = int(sp_info.get("sp_size", 1))
-
-        total = torch.tensor(0.0, device=device)
+        total = torch.tensor(0.0, device=device, dtype=torch.float32)
 
         for mb_item in mb_list:
             mb = get_packed_mb_orig(mb_item)
-            if "ppo_loss_mask" in mb:
-                total += mb["ppo_loss_mask"].float().sum()
-            else:
-                if "input_ids" in mb:
-                    local_tokens = float(mb["input_ids"].numel())
-                    if sp_size > 1:
-                        local_tokens *= sp_size
-                    total += local_tokens
+            if loss_weight_fn is not None:
+                weight = loss_weight_fn(mb)
+                if isinstance(weight, torch.Tensor):
+                    if device is None and total.device != weight.device:
+                        total = total.to(device=weight.device)
+                    total = total + weight.detach().to(
+                        device=total.device,
+                        dtype=total.dtype,
+                    ).sum()
+                else:
+                    total = total + float(weight)
+            elif "ppo_loss_mask" in mb:
+                mask_sum = mb["ppo_loss_mask"].float().sum()
+                if device is None and total.device != mask_sum.device:
+                    total = total.to(device=mask_sum.device)
+                total = total + mask_sum.to(device=total.device, dtype=total.dtype)
+            elif "input_ids" in mb:
+                total = total + float(mb["input_ids"].numel())
 
         dp_info = self.get_dp_info()
         dp_group = dp_info.get("dp_group")
@@ -1446,15 +1472,14 @@ class TorchTurboEngine:
             self._sync_device()
             dist.all_reduce(total, op=dist.ReduceOp.SUM, group=dp_group)
             dist.barrier(group=dp_group)
-        return total.clamp(min=1.0)
+        return torch.where(total > 0, total, torch.ones_like(total))
 
     def _get_loss_multiplier(self) -> float:
-        sp_info = self.get_sp_info()
         dp_info = self.get_dp_info()
-        sp_size = int(sp_info.get("sp_size", 1))
         dp_size = int(dp_info.get("dp_size", 1))
-        if sp_size > 1:
-            return float(dp_size) / float(sp_size)
+        # Under FSDP2 (ReduceOp.AVG over world_size = dp_size * sp_size) +
+        # Ulysses SP all_gather_sp_with_grad_reduce (reduce_scatter SUM = *sp_size),
+        # the sp_size factors cancel identically, leaving only 1/dp_size to compensate.
         return float(dp_size)
 
     def _backward_loss(self, loss: torch.Tensor) -> None:

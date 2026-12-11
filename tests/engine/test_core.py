@@ -955,6 +955,261 @@ class TestEngineSetup:
 
         assert engine.model.weight.grad is None
 
+    def test_forward_backward_batch_sample_loss_weight_matches_exact_grad_and_norm(self):
+        """Regression test: sample-level loss_weight_fn must normalize by global sample
+        count rather than global token count (preventing L_bar grad_norm shrinkage)."""
+
+        torch.manual_seed(0)
+        vocab_size = 11
+        hidden = 6
+
+        class _PackedLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(vocab_size, hidden)
+                self.head = nn.Linear(hidden, vocab_size, bias=False)
+
+            def forward(self, input_ids, **_kwargs):
+                return SimpleNamespace(logits=self.head(self.embed(input_ids)))
+
+        def _make_mb(sample_specs):
+            # sample_specs: list of (prompt_len, resp_len, adv)
+            input_ids_parts = []
+            mask_parts = []
+            adv_parts = []
+            cu = [0]
+            shifted_cu = [0]
+            for p_len, r_len, adv in sample_specs:
+                seq_len = p_len + r_len
+                ids = torch.randint(0, vocab_size, (seq_len,), dtype=torch.long)
+                input_ids_parts.append(ids)
+                # Shifted targets have length seq_len - 1; last r_len tokens are response.
+                m = torch.zeros(seq_len - 1, dtype=torch.float32)
+                m[seq_len - 1 - r_len :] = 1.0
+                mask_parts.append(m)
+                adv_parts.append(torch.full((seq_len - 1,), float(adv), dtype=torch.float32))
+                cu.append(cu[-1] + seq_len)
+                shifted_cu.append(shifted_cu[-1] + seq_len - 1)
+            full_ids = torch.cat(input_ids_parts, dim=0)
+            orig_mb = {
+                "input_ids": full_ids,
+                "cu_seqlens": torch.tensor(cu, dtype=torch.int32),
+                "shifted_cu_seqlens": torch.tensor(shifted_cu, dtype=torch.int32),
+                "ppo_loss_mask": torch.cat(mask_parts, dim=0),
+                "advantages": torch.cat(adv_parts, dim=0),
+                "num_samples": len(sample_specs),
+            }
+            return {
+                "orig_mb": orig_mb,
+                "padded_mb": {"input_ids": full_ids.unsqueeze(0)},
+            }
+
+        # Highly uneven token lengths across 2 micro-batches (20 vs 180 valid tokens,
+        # 2 samples each -> L_bar = 50.0).
+        mb0 = _make_mb([(3, 5, 1.2), (4, 15, -0.7)])
+        mb1 = _make_mb([(3, 80, 0.5), (5, 100, -1.1)])
+        mb_list = [mb0, mb1]
+
+        def _sample_loss_fn(logprobs, entropy, mb_input):
+            del entropy
+            cu = mb_input["shifted_cu_seqlens"]
+            mask = mb_input["ppo_loss_mask"]
+            adv = mb_input["advantages"]
+            per_token = -adv * logprobs
+            sample_losses = []
+            for i in range(len(cu) - 1):
+                s, e = int(cu[i].item()), int(cu[i + 1].item())
+                m = mask[s:e]
+                if m.sum() > 0:
+                    sample_losses.append((per_token[s:e] * m).sum() / m.sum())
+            return torch.stack(sample_losses).mean()
+
+        def _sample_weight_fn(mb_input):
+            return torch.tensor(float(mb_input["num_samples"]), dtype=torch.float32)
+
+        def _token_loss_fn(logprobs, entropy, mb_input):
+            del entropy
+            mask = mb_input["ppo_loss_mask"]
+            adv = mb_input["advantages"]
+            return (-adv * logprobs * mask).sum() / mask.sum().clamp(min=1.0)
+
+        def _token_weight_fn(mb_input):
+            return mb_input["ppo_loss_mask"].float().sum()
+
+        # Ground-truth single-step gradients for sample and token reductions.
+        base_model = _PackedLM()
+        base_state = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+
+        def _run_reference(mode):
+            ref_model = _PackedLM()
+            ref_model.load_state_dict(base_state)
+            all_sample_losses = []
+            total_tok_loss = torch.tensor(0.0)
+            total_toks = torch.tensor(0.0)
+            for mb_item in mb_list:
+                orig = mb_item["orig_mb"]
+                logits = ref_model(orig["input_ids"].unsqueeze(0)).logits.squeeze(0)
+                cu = orig["cu_seqlens"]
+                shifted_cu = orig["shifted_cu_seqlens"]
+                mask = orig["ppo_loss_mask"]
+                adv = orig["advantages"]
+                lp_parts = []
+                for i in range(len(cu) - 1):
+                    s, e = int(cu[i].item()), int(cu[i + 1].item())
+                    logp = torch.log_softmax(logits[s : e - 1], dim=-1)
+                    lp_parts.append(
+                        logp.gather(-1, orig["input_ids"][s + 1 : e].unsqueeze(-1)).squeeze(-1)
+                    )
+                lp = torch.cat(lp_parts, dim=0)
+                per_tok = -adv * lp
+                total_tok_loss = total_tok_loss + (per_tok * mask).sum()
+                total_toks = total_toks + mask.sum()
+                for i in range(len(shifted_cu) - 1):
+                    s, e = int(shifted_cu[i].item()), int(shifted_cu[i + 1].item())
+                    m = mask[s:e]
+                    all_sample_losses.append((per_tok[s:e] * m).sum() / m.sum())
+            ref_loss = (
+                torch.stack(all_sample_losses).mean()
+                if mode == "sample"
+                else total_tok_loss / total_toks
+            )
+            ref_loss.backward()
+            grads = [p.grad.detach().clone() for p in ref_model.parameters()]
+            norm = torch.linalg.vector_norm(torch.cat([g.reshape(-1) for g in grads])).item()
+            return grads, norm
+
+        for mode, lfn, wfn in [
+            ("sample", _sample_loss_fn, _sample_weight_fn),
+            ("token", _token_loss_fn, _token_weight_fn),
+        ]:
+            ref_grads, ref_norm = _run_reference(mode)
+            engine = object.__new__(TorchTurboEngine)
+            engine.model = _PackedLM()
+            engine.model.load_state_dict(base_state)
+            engine.get_sp_info = lambda: {"sp_size": 1}
+            engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+
+            engine.forward_backward_batch(
+                mb_list,
+                process_fn=None,
+                loss_fn=lfn,
+                loss_weight_fn=wfn,
+            )
+
+            actual_grads = [p.grad.detach().clone() for p in engine.model.parameters()]
+            actual_norm = torch.linalg.vector_norm(
+                torch.cat([g.reshape(-1) for g in actual_grads])
+            ).item()
+            assert actual_norm == pytest.approx(ref_norm, rel=1e-5), (
+                f"{mode} grad_norm mismatch: actual={actual_norm}, ref={ref_norm}"
+            )
+            for actual_g, ref_g in zip(actual_grads, ref_grads, strict=True):
+                assert torch.allclose(actual_g, ref_g, atol=1e-6, rtol=1e-5)
+
+    def test_forward_backward_batch_zero_and_fractional_weights(self):
+        mb0 = {
+            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4])},
+            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
+        }
+        mb1 = {
+            "orig_mb": {"input_ids": torch.tensor([5, 6])},
+            "padded_mb": {"input_ids": torch.tensor([[5, 6]])},
+        }
+
+        # Zero weights (e.g. empty/placeholder batch) produce finite zero grad.
+        engine_zero = object.__new__(TorchTurboEngine)
+        engine_zero.model = TinyLogitsModel()
+        engine_zero.get_sp_info = lambda: {"sp_size": 1}
+        engine_zero.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+        engine_zero.forward_backward_batch(
+            [mb0, mb1],
+            process_fn=lambda logits, _ctx, loss_fn: loss_fn(logits),
+            loss_fn=lambda logits: logits.square().mean(),
+            loss_weight_fn=lambda _: torch.tensor(0.0),
+        )
+        assert engine_zero.model.weight.grad is not None
+        assert torch.isfinite(engine_zero.model.weight.grad)
+        assert engine_zero.model.weight.grad.item() == 0.0
+
+        # Fractional weights summing to < 1.0 (0.25 + 0.25 = 0.5) must not clamp to 1.0.
+        engine_frac = object.__new__(TorchTurboEngine)
+        engine_frac.model = TinyLogitsModel()
+        engine_frac.get_sp_info = lambda: {"sp_size": 1}
+        engine_frac.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+        engine_frac.forward_backward_batch(
+            [mb0, mb1],
+            process_fn=lambda logits, _ctx, loss_fn: loss_fn(logits),
+            loss_fn=lambda logits: logits.square().mean(),
+            loss_weight_fn=lambda _: 0.25,
+        )
+
+        ref_model = TinyLogitsModel()
+        ref_loss = 0.5 * (
+            ref_model(mb0["padded_mb"]["input_ids"]).logits.square().mean()
+            + ref_model(mb1["padded_mb"]["input_ids"]).logits.square().mean()
+        )
+        ref_loss.backward()
+        assert engine_frac.model.weight.grad.item() == pytest.approx(
+            ref_model.weight.grad.item(), rel=1e-6
+        )
+
+    def test_loss_multiplier_and_legacy_sp_weight_invariance(self):
+        """_get_loss_multiplier returns dp_size regardless of sp_size, and a legacy
+        caller scaling loss_weight_fn by sp_size yields the exact same loss scale."""
+
+        mb0 = {
+            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4]), "w": 2.0},
+            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
+        }
+        mb1 = {
+            "orig_mb": {"input_ids": torch.tensor([5, 6]), "w": 6.0},
+            "padded_mb": {"input_ids": torch.tensor([[5, 6]])},
+        }
+
+        engine = object.__new__(TorchTurboEngine)
+        engine.get_sp_info = lambda: {"sp_size": 4}
+        engine.get_dp_info = lambda: {"dp_size": 2, "dp_group": None}
+
+        assert engine._get_loss_multiplier() == 2.0
+
+        clean_fn = lambda mb: torch.tensor(mb["w"], dtype=torch.float32)
+        legacy_sp_fn = lambda mb: torch.tensor(mb["w"] * 4.0, dtype=torch.float32)
+
+        total_clean = engine._compute_total_loss_weight([mb0, mb1], loss_weight_fn=clean_fn)
+        total_legacy = engine._compute_total_loss_weight([mb0, mb1], loss_weight_fn=legacy_sp_fn)
+        assert total_clean.item() == pytest.approx(8.0)
+        assert total_legacy.item() == pytest.approx(32.0)
+
+        loss = torch.tensor(3.0)
+        mult = engine._get_loss_multiplier()
+        scaled_clean = engine._scale_loss(
+            loss, {"mb_input": mb0["orig_mb"]}, total_clean, mult, clean_fn
+        )
+        scaled_legacy = engine._scale_loss(
+            loss, {"mb_input": mb0["orig_mb"]}, total_legacy, mult, legacy_sp_fn
+        )
+        assert scaled_clean.item() == pytest.approx(3.0 * (2.0 / 8.0) * 2.0)
+        assert scaled_legacy.item() == pytest.approx(scaled_clean.item())
+
+    def test_compute_total_loss_weight_fallback_without_weight_fn(self):
+        engine = object.__new__(TorchTurboEngine)
+        engine.get_sp_info = lambda: {"sp_size": 4}
+        engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+
+        mb_with_mask = {
+            "orig_mb": {
+                "input_ids": torch.tensor([1, 2, 3, 4]),
+                "ppo_loss_mask": torch.tensor([0, 1, 1]),
+            },
+            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
+        }
+        mb_without_mask = {
+            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4])},
+            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
+        }
+        assert engine._compute_total_loss_weight([mb_with_mask]).item() == pytest.approx(2.0)
+        assert engine._compute_total_loss_weight([mb_without_mask]).item() == pytest.approx(4.0)
+
     def test_fit_is_unsupported_compatibility_stub(self):
         engine = object.__new__(TorchTurboEngine)
 
