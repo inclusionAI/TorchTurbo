@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from dataclasses import replace as dataclass_replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from ..engine.utils import match_fqn
+from ..logging import get_logger
 from .parallel import ParallelPlan
+
+_logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from ..models.modules.vision.io import BaseVisionBalanceIO
@@ -179,9 +184,142 @@ class FSDPParallelPlan(ParallelPlan):
             plan_entries[fqn] = FSDPPlanSpec(**spec_kwargs)
         return cls(**{**data, "plan": plan_entries})
 
-    def match(self, fqn: str) -> Any | None:
-        """Find the specification for a given FQN. Returns None if no match."""
+    def resolve(self, fqn: str) -> FSDPPlanSpec | None:
+        """Return the first-match spec within this plan only."""
         for pattern, spec in self.plan.items():
             if match_fqn(pattern, fqn):
-                return spec
+                return spec if isinstance(spec, FSDPPlanSpec) else None
         return None
+
+    @staticmethod
+    def merge(
+        base: FSDPPlanSpec | None, override: FSDPPlanSpec
+    ) -> FSDPPlanSpec:
+        """Apply non-``None`` fields of *override* on top of *base*."""
+        if base is None:
+            return override
+        if not isinstance(base, FSDPPlanSpec):
+            raise TypeError(f"Cannot override non-FSDPPlanSpec base: {base!r}")
+
+        values: dict[str, Any] = {}
+        for spec_field in fields(override):
+            value = getattr(override, spec_field.name)
+            if value is None:
+                continue
+            if spec_field.name == "vision_balance":
+                base_vision = base.vision_balance
+                if base_vision is not None:
+                    value = VisionBalanceSpec(
+                        mode=value.mode if value.mode is not None else base_vision.mode,
+                        io=value.io if value.io is not None else base_vision.io,
+                    )
+            values[spec_field.name] = value
+        return dataclass_replace(base, **values)
+
+    def log_effective_plan(
+        self,
+        modules: Mapping[str, FSDPPlanSpec],
+        logger: Any | None = None,
+    ) -> None:
+        """Format and log the effective per-module plan on rank zero."""
+        log = logger or _logger
+        entries = [(fqn, _plan_spec_summary(spec)) for fqn, spec in modules.items()]
+        compressed = _compress_fqn_runs(entries)
+        if not compressed:
+            return
+        for start in range(0, len(compressed), 20):
+            log.info_rank0(
+                "Effective parallel plan: %s",
+                "; ".join(compressed[start : start + 20]),
+            )
+
+
+def _plan_spec_summary(spec: FSDPPlanSpec) -> dict[str, Any]:
+    """Return a JSON/log-friendly summary of the fields users configure."""
+    placement = spec.placement
+    replace_module = spec.replace_module
+    vision = spec.vision_balance
+    return {
+        "activation_checkpoint": spec.activation_checkpoint,
+        "no_shard": spec.no_shard,
+        "standalone_world_shard": spec.standalone_world_shard,
+        "mesh": None if placement is None else (placement.mesh_dim or "world"),
+        "replace_module": (
+            None
+            if replace_module is None
+            else getattr(replace_module, "__name__", repr(replace_module))
+        ),
+        "vision_balance": None if vision is None else vision.mode,
+    }
+
+
+def _fqn_trie(fqns: list[str]) -> dict[str, Any]:
+    """Build a segment trie, normalizing numeric segments for ordering."""
+    root: dict[str, Any] = {"children": {}}
+    for fqn in fqns:
+        children = root["children"]
+        for segment in fqn.split(".") if fqn else ():
+            children = children.setdefault(segment, {"children": {}})["children"]
+    return root
+
+
+def _serialize_fqn_trie(node: dict[str, Any]) -> list[str]:
+    """Serialize a trie, collapsing consecutive numeric runs at any depth."""
+    cached = node.get("serialized")
+    if cached is not None:
+        return cached
+    children = node["children"]
+    if not children:
+        node["serialized"] = [""]
+        return [""]
+    non_numeric = sorted(k for k in children if not k.isdigit())
+    numeric = sorted((k for k in children if k.isdigit()), key=int)
+
+    output: list[str] = []
+    for key in non_numeric:
+        for suffix in _serialize_fqn_trie(children[key]):
+            output.append(key if suffix == "" else f"{key}.{suffix}")
+
+    idx = 0
+    while idx < len(numeric):
+        suffixes = tuple(_serialize_fqn_trie(children[numeric[idx]]))
+        end = idx
+        while (
+            end + 1 < len(numeric)
+            and int(numeric[end + 1]) == int(numeric[end]) + 1
+            and tuple(_serialize_fqn_trie(children[numeric[end + 1]])) == suffixes
+        ):
+            end += 1
+        if end == idx:
+            label = numeric[idx]
+        else:
+            label = f"[{numeric[idx]}~{numeric[end]}]"
+        for suffix in suffixes:
+            output.append(label if suffix == "" else f"{label}.{suffix}")
+        idx = end + 1
+    node["serialized"] = output
+    return output
+
+
+def _compressed_fqn_sort_key(fqn: str) -> tuple[tuple[int, Any], ...]:
+    """Numeric-aware ordering for compressed labels (``[0~9]`` sorts by start)."""
+    first_index = re.sub(r"\[(\d+)~\d+\]", r"\1", fqn)
+    return tuple(
+        (1, int(segment)) if segment.isdigit() else (0, segment)
+        for segment in re.findall(r"\d+|\D+", first_index)
+    )
+
+
+def _compress_fqn_runs(entries: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """Group effective specs, then merge numeric FQN runs inside each group."""
+    groups: dict[tuple[tuple[str, Any], ...], list[str]] = {}
+    for fqn, summary in entries:
+        groups.setdefault(tuple(summary.items()), []).append(fqn)
+
+    lines: list[str] = []
+    for summary_items, fqns in groups.items():
+        compressed = _serialize_fqn_trie(_fqn_trie(fqns))
+        compressed = ["<root>" if fqn == "" else fqn for fqn in compressed]
+        compressed.sort(key=_compressed_fqn_sort_key)
+        lines.append(f"{', '.join(compressed)} -> {dict(summary_items)}")
+    return lines

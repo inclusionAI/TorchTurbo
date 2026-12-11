@@ -89,24 +89,30 @@ def fsdp_config(*, full_offload=False):
     return types.SimpleNamespace(cpu_offload=cpu_offload)
 
 
-def resolve_plan(model, plan=None):
+def resolve_plan(model, plan=None, user_plan=None):
     if plan is None:
         plan = FSDPParallelPlan()
     return FSDP2Backend._compile_parallel_plan(
         plan,
+        user_plan,
         build_model_fqn_map(model),
     )
+
+
+def prepare_model(backend, model, plan, user_plan=None):
+    model = backend.setup_model_topology(model, plan)
+    return backend.apply_parallel_plan(model, plan, user_plan)
 
 
 def test_model_fqn_map_is_unavailable_before_prepare_model():
     backend = make_backend()
     backend._model_fqn_map = None
 
-    with pytest.raises(RuntimeError, match="prepare_model"):
+    with pytest.raises(RuntimeError, match="apply_parallel_plan"):
         backend.get_model_fqn_map()
 
 
-def test_compile_parallel_plan_warns_for_unmatched_patterns(monkeypatch):
+def test_compile_parallel_plan_does_not_warn_for_unmatched_default_patterns(monkeypatch):
     from torchturbo.engine.backends.fsdp2 import backend as backend_module
 
     warnings = []
@@ -126,8 +132,117 @@ def test_compile_parallel_plan_warns_for_unmatched_patterns(monkeypatch):
 
     assert dict(resolved.modules) == {}
     assert dict(resolved.parameters) == {}
+    assert warnings == []
+
+
+def test_compile_parallel_plan_warns_for_unmatched_user_patterns(monkeypatch):
+    from torchturbo.engine.backends.fsdp2 import backend as backend_module
+
+    warnings = []
+    monkeypatch.setattr(
+        backend_module,
+        "logger",
+        types.SimpleNamespace(
+            warning_rank0=lambda message, *args: warnings.append(message % args),
+            info_rank0=lambda *args, **kwargs: None,
+        ),
+    )
+    model = nn.Linear(2, 2)
+    plan = FSDPParallelPlan()
+    user_plan = FSDPParallelPlan(
+        plan={
+            "missing.*": FSDPPlanSpec(no_shard=True),
+            "weight": FSDPPlanSpec(no_shard=True),
+        }
+    )
+
+    resolved = resolve_plan(model, plan, user_plan)
+
+    assert dict(resolved.modules) == {}
+    assert dict(resolved.parameters)["weight"].no_shard is True
     assert warnings == [
-        "FSDPParallelPlan patterns matched no model FQNs: ['missing.*']"
+        "User parallel plan patterns matched no model FQNs: ['missing.*']"
+    ]
+
+
+def test_compile_parallel_plan_rejects_user_replace_module():
+    model = nn.Linear(2, 2)
+    user_plan = FSDPParallelPlan(
+        plan={"weight": FSDPPlanSpec(replace_module=lambda module: module)}
+    )
+
+    with pytest.raises(ValueError, match="cannot set replace_module"):
+        resolve_plan(model, FSDPParallelPlan(), user_plan)
+
+
+def test_activation_checkpointing_rejects_nested_targets():
+    backend = make_backend()
+    backend.config = types.SimpleNamespace(
+        activation_checkpointing=types.SimpleNamespace(enabled=True)
+    )
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = nn.Linear(2, 2)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([Layer()])
+
+    resolved = types.SimpleNamespace(
+        modules={
+            "layers.0": FSDPPlanSpec(activation_checkpoint=True),
+            "layers.0.attention": FSDPPlanSpec(activation_checkpoint=True),
+        }
+    )
+
+    with pytest.raises(ValueError, match="Nested activation checkpoint"):
+        FSDP2Backend._apply_activation_checkpointing(backend, Model(), resolved)
+
+
+def test_compress_fqn_runs_groups_specs_across_dfs_order():
+    from torchturbo.parallel.fsdp import _compress_fqn_runs
+
+    summary_ac = {"activation_checkpoint": True}
+    summary_mlp = {"activation_checkpoint": False}
+    entries = [
+        ("model.layers.0", summary_ac),
+        ("model.layers.0.mlp", summary_mlp),
+        ("model.layers.1", summary_ac),
+        ("model.layers.1.mlp", summary_mlp),
+        ("model.layers.10", summary_ac),
+        ("model.layers.10.mlp", summary_mlp),
+    ]
+
+    lines = _compress_fqn_runs(entries)
+
+    assert lines == [
+        f"model.layers.[0~1], model.layers.10 -> {summary_ac}",
+        f"model.layers.[0~1].mlp, model.layers.10.mlp -> {summary_mlp}",
+    ]
+
+
+def test_setup_and_apply_run_on_parallelized_before_activation_checkpointing():
+    order = []
+    backend = make_preparing_backend(
+        order, {"sp_size": 1, "sp_group": None, "sp_rank": 0}
+    )
+    model = TaggedModule("root")
+    model.config = types.SimpleNamespace()
+
+    model = backend.setup_model_topology(model, FSDPParallelPlan())
+    order.append("on_parallelized")
+    backend.apply_parallel_plan(model, FSDPParallelPlan(), None)
+
+    assert order == [
+        "init_mesh",
+        "replace",
+        "on_parallelized",
+        "activation_checkpointing",
+        "shard",
+        "prefetch",
     ]
 
 
@@ -905,7 +1020,7 @@ def test_prepare_model_applies_input_slicing_before_checkpointing_and_sharding(s
 
     backend = make_preparing_backend(order, sp_info)
 
-    assert backend.prepare_model(model, FSDPParallelPlan()) is model
+    assert prepare_model(backend, model, FSDPParallelPlan()) is model
 
     assert order == [
         "init_mesh",
@@ -956,7 +1071,7 @@ def test_prepare_model_registers_vision_balance_on_prepared_boundary(
         plan={"encoder": FSDPPlanSpec(vision_balance=vision_spec)}
     )
 
-    assert backend.prepare_model(model, plan) is model
+    assert prepare_model(backend, model, plan) is model
 
     assert order == [
         "init_mesh",
@@ -1006,7 +1121,7 @@ def test_prepare_model_uses_per_boundary_vision_balance_modes(monkeypatch):
         }
     )
 
-    backend.prepare_model(model, plan)
+    prepare_model(backend, model, plan)
 
     assert registrations == [
         (model.image_encoder, VisionBalanceMode.PATCH),
@@ -1034,7 +1149,7 @@ def test_prepare_model_rejects_vision_balance_without_active_module(pattern, sha
     )
 
     with pytest.raises(ValueError, match="does not resolve to a module"):
-        backend.prepare_model(model, FSDPParallelPlan(plan=entries))
+        prepare_model(backend, model, FSDPParallelPlan(plan=entries))
 
     assert order == ["init_mesh", "replace"]
 
@@ -1055,7 +1170,7 @@ def test_prepare_model_rejects_vision_balance_without_io_before_sharding():
     )
 
     with pytest.raises(ValueError, match="requires a model-provided input/output adapter"):
-        backend.prepare_model(model, plan)
+        prepare_model(backend, model, plan)
 
     assert order == ["init_mesh", "replace"]
 
@@ -1320,6 +1435,7 @@ def test_activation_checkpointing_disabled_warns_and_skips_plan_targets(monkeypa
         "logger",
         types.SimpleNamespace(
             warning_rank0=lambda *args, **kwargs: warnings.append(args),
+            info_rank0=lambda *args, **kwargs: None,
         ),
     )
 

@@ -40,10 +40,7 @@ from torchturbo.models.modules.cpu_resident import (
 )
 from torchturbo.models.modules.loss import chunk_loss, logits_loss
 from torchturbo.models.modules.vision import register_vision_balance
-from torchturbo.parallel import (
-    FSDPParallelPlan,
-    FSDPPlanSpec,
-)
+from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import CommPattern, DeviceRuntime
 from torchturbo.utils.torch_utils import torch_version
 
@@ -331,7 +328,7 @@ class FSDP2Backend(BaseBackend):
                 if fqn == "":
                     continue
 
-                spec = plan.match(fqn)
+                spec = plan.resolve(fqn)
                 if isinstance(spec, FSDPPlanSpec) and spec.replace_module:
                     kwargs = spec.module_kwargs
 
@@ -360,52 +357,92 @@ class FSDP2Backend(BaseBackend):
 
     @staticmethod
     def _compile_parallel_plan(
-        plan: FSDPParallelPlan,
+        default_plan: FSDPParallelPlan,
+        user_plan: FSDPParallelPlan | None,
         model_fqn_map: ModelFQNMap,
     ) -> _ResolvedFSDPPlan:
-        """Resolve model-authored patterns to exact prepared-tree FQNs."""
-        for pattern, spec in plan.plan.items():
+        """Resolve model defaults and user overrides against prepared FQNs."""
+        user_patterns: Mapping[str, FSDPPlanSpec] = (
+            user_plan.plan if user_plan is not None else {}
+        )
+        for pattern, spec in user_patterns.items():
+            if spec.replace_module is not None or spec.module_kwargs:
+                raise ValueError(
+                    f"User parallel plan pattern {pattern!r} cannot set "
+                    "replace_module/module_kwargs; these are model-authored."
+                )
+
+        def validate_vision_pattern(
+            patterns: Mapping[str, FSDPPlanSpec], pattern: str, spec: FSDPPlanSpec
+        ) -> None:
+            """Require a vision pattern to win at least one module FQN."""
             vision_spec = spec.vision_balance
             if vision_spec is None or vision_spec.mode is None:
-                continue
-            matches_module = any(
-                match_fqn(pattern, fqn) and plan.match(fqn) is spec
-                for fqn in model_fqn_map.modules
-            )
-            if not matches_module:
-                raise ValueError(
-                    f"Vision balance pattern {pattern!r} does not resolve "
-                    "to a module in the active parallel plan."
+                return
+            for candidate_fqn in model_fqn_map.modules:
+                winning_pattern = next(
+                    (
+                        candidate
+                        for candidate in patterns
+                        if match_fqn(candidate, candidate_fqn)
+                    ),
+                    None,
                 )
-            if vision_spec.io is None:
-                raise ValueError(
-                    f"Vision balance pattern {pattern!r} requires a model-provided "
-                    "input/output adapter."
-                )
-        model_fqns = tuple(model_fqn_map.modules) + tuple(model_fqn_map.parameters)
-        unmatched_patterns = [
-            pattern
-            for pattern in plan.plan
-            if not any(match_fqn(pattern, fqn) for fqn in model_fqns)
-        ]
-        if unmatched_patterns:
-            # TODO: Raise ValueError when unmatched plan patterns become errors.
-            logger.warning_rank0(
-                "FSDPParallelPlan patterns matched no model FQNs: %s",
-                unmatched_patterns,
+                if winning_pattern == pattern:
+                    return
+            raise ValueError(
+                f"Vision balance pattern {pattern!r} does not resolve "
+                "to a module in the active parallel plan."
             )
+
+        for pattern, spec in default_plan.plan.items():
+            validate_vision_pattern(default_plan.plan, pattern, spec)
+        for pattern, spec in user_patterns.items():
+            validate_vision_pattern(user_patterns, pattern, spec)
+
+        matched_user_patterns: set[str] = set()
+
+        def resolve(fqn: str) -> FSDPPlanSpec | None:
+            for pattern in user_patterns:
+                if match_fqn(pattern, fqn):
+                    matched_user_patterns.add(pattern)
+                    break
+            base = default_plan.resolve(fqn)
+            override = user_plan.resolve(fqn) if user_plan is not None else None
+            if override is None:
+                return base
+            return FSDPParallelPlan.merge(base, override)
 
         modules: dict[str, FSDPPlanSpec] = {}
         for model_fqn, prepared_fqn in model_fqn_map.modules.items():
-            spec = plan.match(model_fqn)
+            spec = resolve(model_fqn)
             if isinstance(spec, FSDPPlanSpec):
                 modules[prepared_fqn] = spec
+                vision_spec = spec.vision_balance
+                if vision_spec is not None and vision_spec.mode is not None:
+                    if vision_spec.io is None:
+                        raise ValueError(
+                            f"Vision balance configuration for module "
+                            f"{prepared_fqn!r} requires a model-provided "
+                            "input/output adapter."
+                        )
 
         parameters: dict[str, FSDPPlanSpec] = {}
         for model_fqn, prepared_fqn in model_fqn_map.parameters.items():
-            spec = plan.match(model_fqn)
+            spec = resolve(model_fqn)
             if isinstance(spec, FSDPPlanSpec):
                 parameters[prepared_fqn] = spec
+
+        unmatched_user_patterns = [
+            pattern for pattern in user_patterns if pattern not in matched_user_patterns
+        ]
+        if unmatched_user_patterns:
+            logger.warning_rank0(
+                "User parallel plan patterns matched no model FQNs: %s",
+                unmatched_user_patterns,
+            )
+
+        default_plan.log_effective_plan(modules, logger=logger)
         return _ResolvedFSDPPlan(
             modules=MappingProxyType(modules),
             parameters=MappingProxyType(parameters),
@@ -434,11 +471,14 @@ class FSDP2Backend(BaseBackend):
 
             param.register_post_accumulate_grad_hook(_grad_hook)
 
-    def prepare_model(
+    def setup_model_topology(
         self,
         model: nn.Module,
         parallel_plan: Any = None,
         peft_config: Any = None,
+        *,
+        sp_size: int | None = None,
+        ep_size: int | None = None,
     ) -> nn.Module:
         if parallel_plan is None:
             plan = FSDPParallelPlan()
@@ -449,23 +489,24 @@ class FSDP2Backend(BaseBackend):
         else:
             plan = parallel_plan
 
+        if sp_size is not None:
+            plan.sp_size = sp_size
+        if ep_size is not None:
+            plan.ep_size = ep_size
         self.parallel_plan = plan
 
-        # Initialize DeviceMesh and SP groups
         self._init_mesh(plan)
 
-        # Phase 1: Module replacement (e.g., MoE layers).
+        # Module replacement only uses the model-default plan. User overrides
+        # are applied after the model structure is fixed.
         model = self._replace_modules(model, plan)
 
-        # Phase 2: Apply LoRA (after module replacement, before sharding).
         if peft_config is not None:
             from ...peft import apply_peft
 
             logger.info_rank0("Applying PEFT LoRA to model")
             model = apply_peft(model, peft_config)
 
-        # Models slice inputs at their declared boundary. Install slicing
-        # first so activation checkpointing wraps it and remains effective.
         sp_info = self.get_sp_info()
         if sp_info["sp_size"] > 1:
             patch_forward_for_sp_input_slicing(
@@ -474,28 +515,40 @@ class FSDP2Backend(BaseBackend):
                 sp_info["sp_size"],
                 sp_info["sp_rank"],
             )
+        return model
 
-        # Freeze model-authored patterns into exact targets before later
-        # transformations can add wrappers or replace parameter objects.
+    def apply_parallel_plan(
+        self,
+        model: nn.Module,
+        parallel_plan: Any = None,
+        user_plan: Any = None,
+    ) -> nn.Module:
+        plan = parallel_plan if parallel_plan is not None else self.parallel_plan
+        if plan is None:
+            plan = FSDPParallelPlan()
+        if not isinstance(plan, FSDPParallelPlan):
+            raise ValueError(
+                f"FSDP2Backend requires an FSDPParallelPlan, got {type(plan).__name__}"
+            )
+        if user_plan is not None and not isinstance(user_plan, FSDPParallelPlan):
+            raise ValueError(
+                "user_plan must be an FSDPParallelPlan, got "
+                f"{type(user_plan).__name__}"
+            )
+        self.parallel_plan = plan
+
         self._model_fqn_map = build_model_fqn_map(model)
         self._resolved_parallel_plan = self._compile_parallel_plan(
-            plan, self._model_fqn_map
+            plan, user_plan, self._model_fqn_map
         )
 
-        # Phase 3: Activation checkpointing must be applied before FSDP2 so
-        # checkpoint recompute runs inside the FSDP unit, not around it. Targets
-        # are explicit in the parallel plan and patch module.forward directly, so
-        # FQNs stay stable for later sharding/prefetch/weight logic.
         model = self._apply_activation_checkpointing(
             model, self._resolved_parallel_plan
         )
-
-        # Phase 4: FSDP2 sharding.
         model = self._shard_model(model, self._resolved_parallel_plan)
         self.prefetch_manager.setup(model)
 
-        # Append after FSDP hooks so unsharding and mixed-precision casting run
-        # before redistribution, and the fan-out runs after FSDP post-forward.
+        sp_info = self.get_sp_info()
         for fqn, spec in self._resolved_parallel_plan.modules.items():
             vision_spec = spec.vision_balance
             if vision_spec is None or vision_spec.mode is None:
@@ -515,13 +568,12 @@ class FSDP2Backend(BaseBackend):
         ep_size = self.get_ep_info()["ep_size"]
         if ep_size > 1:
             self.gradient_scaling_factor = 1 / ep_size
-
         return model
 
     def create_checkpoint_manager(self) -> FSDP2CheckpointManager:
         if self._mesh is None or self._world_mesh is None:
             raise RuntimeError(
-                "Checkpoint manager is unavailable. Call prepare_model() first."
+                "Checkpoint manager is unavailable. Call apply_parallel_plan() first."
             )
         offload = self.fsdp_config.cpu_offload
         return FSDP2CheckpointManager(
@@ -854,6 +906,22 @@ class FSDP2Backend(BaseBackend):
                 target_fqns,
             )
             return model
+
+        # Nested checkpoint regions double-recompute and are almost always an
+        # accidental container/submodule override conflict. Reject them early
+        # instead of silently wrapping both regions.
+        target_fqn_set = {fqn for fqn, _ in target_modules}
+        for fqn, _ in target_modules:
+            prefix = fqn
+            while "." in prefix:
+                prefix = prefix.rsplit(".", 1)[0]
+                if prefix in target_fqn_set:
+                    raise ValueError(
+                        "Nested activation checkpoint targets: "
+                        f"{prefix!r} and {fqn!r} are both enabled. Keep the "
+                        "outer module and remove the inner rule, or set the "
+                        "outer module's activation_checkpoint to false."
+                    )
 
         # TorchTurbo owns activation checkpointing here. Make sure HF's own
         # GradientCheckpointingLayer base class does not ALSO checkpoint its

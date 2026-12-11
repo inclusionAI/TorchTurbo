@@ -336,19 +336,30 @@ class TorchTurboEngine:
                 )
                 model = turbo_model_cls._from_config(config)
 
-                # Resolve parallel plan
-                parallel_plan = self._resolve_parallel_plan(model)
-                self.parallel_plan = parallel_plan
+                # Resolve the model-default plan. User overrides stay in
+                # EngineConfig.parallel_plan and are merged when the backend
+                # compiles the plan after module replacement.
+                default_plan = self._resolve_parallel_plan(model)
+                self.parallel_plan = default_plan
+                user_plan = self.config.parallel_plan
 
                 # Prepare model via backend (module replacement → LoRA → sharding).
                 logger.info_rank0("Sharding model via %s backend", self.config.backend.value)
-                model = self.backend.prepare_model(
-                    model, parallel_plan=parallel_plan, peft_config=peft_config
+                model = self.backend.setup_model_topology(
+                    model,
+                    parallel_plan=default_plan,
+                    peft_config=peft_config,
                 )
 
                 self._patch_transformers()
                 parallel_context = self._get_parallel_context()
                 model.on_parallelized(parallel_context)
+
+                model = self.backend.apply_parallel_plan(
+                    model,
+                    parallel_plan=default_plan,
+                    user_plan=user_plan,
+                )
 
         if self._checkpoint is None:
             export_plugin_consumer = CheckpointExportPluginConsumer()
@@ -504,7 +515,6 @@ class TorchTurboEngine:
         return model
 
     def _log_info(self) -> None:
-        self.config.parallel_plan = self.parallel_plan
 
         logger.info_rank0("TorchTurbo engine summary:")
         logger.info_rank0(
@@ -756,9 +766,8 @@ class TorchTurboEngine:
         return self.lr_scheduler
 
     def _resolve_parallel_plan(self, model: nn.Module):
-        """Resolve the parallel plan for a model."""
+        """Return the model-default parallel plan with runtime SP/EP sizes."""
         from ..models.base import TurboModel
-        from ..parallel import VisionBalanceSpec
 
         if not isinstance(model, TurboModel):
             raise TypeError(
@@ -767,47 +776,11 @@ class TorchTurboEngine:
             )
 
         plan = type(model).get_default_parallel_plan()
-
-        if self.config.parallel_plan is not None:
-            engine_plan = self.config.parallel_plan
-
+        engine_plan = self.config.parallel_plan
+        if engine_plan is not None:
             for attr in ["sp_size", "ep_size"]:
                 if hasattr(engine_plan, attr):
-                    val = getattr(engine_plan, attr)
-                    setattr(plan, attr, val)
-
-            if hasattr(engine_plan, "plan") and engine_plan.plan:
-                if not hasattr(plan, "plan") or plan.plan is None:
-                    plan.plan = {}
-                for fqn, engine_spec in engine_plan.plan.items():
-                    base = plan.plan.get(fqn)
-                    if base is not None and dataclasses.is_dataclass(base):
-                        overrides = {}
-                        for f in dataclasses.fields(engine_spec):
-                            value = getattr(engine_spec, f.name)
-                            if value is not None:
-                                if (
-                                    isinstance(value, VisionBalanceSpec)
-                                    and base.vision_balance is not None
-                                ):
-                                    base_vision = base.vision_balance
-                                    value = VisionBalanceSpec(
-                                        mode=(
-                                            value.mode
-                                            if value.mode is not None
-                                            else base_vision.mode
-                                        ),
-                                        io=(
-                                            value.io
-                                            if value.io is not None
-                                            else base_vision.io
-                                        ),
-                                    )
-                                overrides[f.name] = value
-                        plan.plan[fqn] = dataclasses.replace(base, **overrides)
-                    else:
-                        plan.plan[fqn] = engine_spec
-
+                    setattr(plan, attr, getattr(engine_plan, attr))
         return plan
 
     # ------------------------------------------------------------------

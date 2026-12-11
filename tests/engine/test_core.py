@@ -167,8 +167,13 @@ class DummyBackend(BaseBackend):
         super().__init__(config, device_runtime)
         self._checkpoint = RecordingCheckpointManager()
 
-    def prepare_model(self, model, parallel_plan=None, peft_config=None):
+    def setup_model_topology(
+        self, model, parallel_plan=None, peft_config=None, *, sp_size=None, ep_size=None
+    ):
         model._dummy_sharded = True
+        return model
+
+    def apply_parallel_plan(self, model, parallel_plan=None, user_plan=None):
         return model
 
     def materialize(self, model):
@@ -398,7 +403,7 @@ class TestEngineSetup:
                 assert torch.empty(0).device.type == "cpu"
                 return converter
 
-        def backend_prepare(model, parallel_plan, peft_config):
+        def backend_prepare(model, parallel_plan, peft_config, **kwargs):
             order.append("backend_prepare")
             assert isinstance(model, LifecycleModel)
             assert model.projection.weight.is_meta
@@ -434,7 +439,10 @@ class TestEngineSetup:
         engine.plugin_manager = Mock()
         checkpoint_manager = Mock(spec=BaseCheckpointManager)
         checkpoint_manager.load_hf.side_effect = checkpoint_load
-        engine.backend.prepare_model.side_effect = backend_prepare
+        engine.backend.setup_model_topology.side_effect = backend_prepare
+        engine.backend.apply_parallel_plan.side_effect = (
+            lambda model, parallel_plan=None, user_plan=None: model
+        )
         engine.backend.create_checkpoint_manager.return_value = checkpoint_manager
         engine.backend.get_parallel_context.side_effect = backend_context
         engine.backend.materialize = backend_materialize
@@ -484,7 +492,7 @@ class TestEngineSetup:
         assert flash_integration._flash_attention_forward is attention_forward
         assert sp_binding[0].func is ulysses_attention_forward
         assert sp_binding[0].keywords["sp_size"] == 2
-        engine.backend.prepare_model.assert_called_once()
+        engine.backend.setup_model_topology.assert_called_once()
         engine.backend.create_checkpoint_manager.assert_called_once()
         assert isinstance(engine.checkpoint, CheckpointCoordinator)
         assert engine.checkpoint._manager is checkpoint_manager
@@ -521,7 +529,7 @@ class TestEngineSetup:
 
         # Inject model manually to avoid huggingface download logic
         model = TinyModel()
-        engine.model = engine.backend.prepare_model(model)
+        engine.model = engine.backend.setup_model_topology(model)
 
         engine.prepare_optimizer(
             torch.optim.AdamW,
@@ -540,7 +548,7 @@ class TestEngineSetup:
 
     def test_framework_optimizer_defaults_to_adamw(self, dummy_engine):
         engine = dummy_engine
-        engine.model = engine.backend.prepare_model(TinyModel())
+        engine.model = engine.backend.setup_model_topology(TinyModel())
 
         optimizer = engine.prepare_optimizer(lr=0.01, weight_decay=0.0)
 
@@ -964,7 +972,7 @@ class TestEngineSetup:
     def test_prepare_lr_scheduler(self, dummy_engine):
         engine = dummy_engine
 
-        engine.model = engine.backend.prepare_model(TinyModel())
+        engine.model = engine.backend.setup_model_topology(TinyModel())
         engine.prepare_optimizer(
             torch.optim.AdamW,
             lr=0.01,
@@ -1091,7 +1099,7 @@ class TestEngineSetup:
         assert engine.backend.device_runtime is engine.device_runtime
 
         model = TinyModel()
-        engine.model = engine.backend.prepare_model(model)
+        engine.model = engine.backend.setup_model_topology(model)
 
         assert engine.model is model
         assert engine.model._dummy_sharded
@@ -1101,7 +1109,7 @@ class TestEngineSetup:
         assert "not setup" in repr(engine)
         assert "DummyBackend" in repr(engine)
 
-        engine.model = engine.backend.prepare_model(TinyModel())
+        engine.model = engine.backend.setup_model_topology(TinyModel())
 
         assert "ready" in repr(engine)
         assert "not setup" not in repr(engine)
