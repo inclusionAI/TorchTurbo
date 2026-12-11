@@ -62,10 +62,15 @@ def _bailing_hybrid(num_mtp=0):
         output_router_logits=False,
         use_return_dict=True,
         vocab_size=_VOCAB_SIZE,
+        mtp_detach_from_backbone=False,
     )
     model.model = _BailingBackbone()
     model.lm_head = nn.Linear(_HIDDEN_SIZE, _VOCAB_SIZE, bias=False)
     model.num_nextn_predict_layers = num_mtp
+    if model.num_nextn_predict_layers:
+        from torchturbo.models.bailing_hybrid.mtp import lm_forward
+
+        model.forward = lm_forward.__get__(model)
     model.mtp_loss_scaling_factor = 0.1
     return model, _inputs_embeds()
 
@@ -156,6 +161,7 @@ def test_bailing_hybrid_mtp_logits_follow_the_selection():
     model, inputs = _bailing_hybrid(num_mtp=1)
     selector = torch.tensor([False, True, False, True, True])
     expected = model(**inputs)
+    assert "mtp_detach_from_backbone" not in expected
 
     outputs = model(**inputs, logits_to_keep=selector)
 

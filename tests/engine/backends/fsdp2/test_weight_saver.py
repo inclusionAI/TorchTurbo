@@ -19,6 +19,7 @@ from torchturbo.models.bailing_moe_v3_vl.configuration_bailing_moe_v3_vl import 
     BailingMoeV3VLConfig,
 )
 from torchturbo.models.base import TurboModel
+from torchturbo.models.weight_converter import BaseWeightConverter
 from torchturbo.models.kimi_k25.configuration_kimi_k25 import KimiK25Config
 from torchturbo.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -127,7 +128,9 @@ def test_hf_export_copies_the_source_config(tmp_path):
     saver.src_path = source
     saver.processing_class = None
     saver.model = SimpleNamespace(config=config)
+    saver.param_converter = BaseWeightConverter.__new__(BaseWeightConverter)
     saver._src_metadata = {}
+    saver._src_weight_map = {}
     export = tmp_path / "export"
     export.mkdir()
     dist.init_process_group(
@@ -143,3 +146,16 @@ def test_hf_export_copies_the_source_config(tmp_path):
     assert json.loads((export / "config.json").read_text()) == expected
     assert (export / "tokenizer_config.json").read_text() == "{}"
     assert (export / "model.safetensors.index.json").is_file()
+
+
+@pytest.mark.parametrize("source_has_tail", [False, True])
+def test_bailing_export_rejects_missing_mtp_coverage(source_has_tail):
+    from torchturbo.models.bailing_hybrid.model import BailingV3WeightConverter
+
+    converter = BailingV3WeightConverter.__new__(BailingV3WeightConverter)
+    converter.config = SimpleNamespace(num_hidden_layers=2, num_nextn_predict_layers=1)
+    source = {"model.layers.2.eh_proj.weight": "shard"} if source_has_tail else {}
+    if source_has_tail:
+        converter.validate_hf_export(source, source)
+    with pytest.raises(RuntimeError, match="missing MTP"):
+        converter.validate_hf_export(source, {})

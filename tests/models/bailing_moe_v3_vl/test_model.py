@@ -3,6 +3,8 @@
 import copy
 import json
 import logging
+import os
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -790,6 +792,83 @@ def test_config_from_dict_prefers_text_config_override():
     assert unused_kwargs == {"unused_option": True}
 
 
+@pytest.mark.parametrize("detach", [False, True])
+def test_mtp_chunked_matches_regular_gradients(native_cpu_ops, detach):
+    from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
+
+    model = make_model(mtp=1).train()
+    model.config.text_config.mtp_detach_from_backbone = detach
+    backend = FSDP2Backend.__new__(FSDP2Backend)
+    backend.config = SimpleNamespace(
+        mtp=SimpleNamespace(enabled=True), loss_chunk=SimpleNamespace(chunk_size=2)
+    )
+    ids = torch.tensor([[2, 3, 4, 5]])
+
+    def run(chunked):
+        model.zero_grad(set_to_none=True)
+        outputs, hidden = backend._forward_for_lm_loss(
+            model, {"input_ids": ids}, use_chunked_loss=chunked
+        )
+        assert "mtp_detach_from_backbone" not in outputs
+        loss, _ = backend._compute_lm_loss_with_sp(
+            model, outputs, ids, hidden, sp_size=1, sp_group=None, sp_rank=0,
+            num_items_in_batch=None, mtp_loss_scaling_factor=0.1, loss_scale=ids.float(),
+        )
+        loss.backward()
+        return loss.detach(), {n: p.grad for n, p in model.named_parameters()}
+
+    reference = run(False)
+    torch.testing.assert_close(run(True), reference)
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_mtp_checkpoint_preserves_gradient_isolation(reentrant):
+    from functools import partial
+    from torch.utils.checkpoint import checkpoint
+
+    model = make_model(mtp=1).train()
+    model.config.text_config.mtp_detach_from_backbone = True
+    model.model.gradient_checkpointing = True
+    model.model._gradient_checkpointing_func = partial(checkpoint, use_reentrant=reentrant)
+    output = model(input_ids=torch.tensor([[2, 3, 4, 5]]))
+    output.mtp_logits[0].sum().backward()
+    assert model.model.layers[2].eh_proj.weight.grad.norm() > 0
+    assert model.model.norm.weight.grad is None
+    assert model.model.word_embeddings.weight.grad is None
+    assert model.lm_head.weight.grad is None
+
+
+def _check_mtp_sharded_head(rank, init_uri):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    dist.init_process_group("gloo", init_method=init_uri, rank=rank, world_size=2)
+    try:
+        model = make_model(mtp=1).train()
+        model.config.text_config.mtp_detach_from_backbone = True
+        fully_shard(
+            model.lm_head, mesh=init_device_mesh("cpu", (2,)), reshard_after_forward=False
+        )
+        outputs = model(input_ids=torch.tensor([[2, 3, 4, 5]]))
+        # Main backward releases the full weight. MTP must unshard it again.
+        outputs.logits.sum().backward()
+        main_grad = model.lm_head.weight.grad.to_local().clone()
+        outputs.mtp_logits[0].sum().backward()
+        torch.testing.assert_close(model.lm_head.weight.grad.to_local(), main_grad)
+        assert model.model.layers[2].eh_proj.weight.grad.norm() > 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_mtp_sharded_head_separate_backward(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_mtp_sharded_head, args=((tmp_path / "mtp-head").as_uri(),), nprocs=2
+    )
+
+
 def test_chunked_loss_uses_main_and_mtp_hidden_states():
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 
@@ -809,7 +888,6 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
     import torchturbo.models.bailing_moe_v3_vl.model as wrapper
     import torchturbo.models.modules.attention.ulysses.ulysses as ulysses
     from torchturbo.models.bailing_moe_v3_vl.modeling_bailing_moe_v3_vl import (
-        BailingMoeV3VLModel,
         MoeV3ModelOutputWithPast,
     )
 
@@ -834,7 +912,7 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
     monkeypatch.setattr(model, "register_sp_attention_interface", lambda *args: None)
     monkeypatch.setattr(wrapper, "patch_kda_forward", lambda *args: None)
     monkeypatch.setattr(wrapper, "patch_rms_norm", lambda *args: None)
-    monkeypatch.setattr(BailingMoeV3VLModel, "_forward_text", capture)
+    monkeypatch.setattr(wrapper, "text_forward", capture)
     model.config.text_config._attn_implementation = "flash_attention_2"
     sp_info = {"sp_group": None, "sp_size": 2, "sp_rank": 0}
     ulysses.patch_forward_for_sp_input_slicing(

@@ -65,6 +65,7 @@ class BailingMoeV3Config(PretrainedConfig):
         short_conv_kernel_size=4,
         share_expert_swiglu_limit_list=None,
         expert_swiglu_limit_list=None,
+        mtp_detach_from_backbone=False,
         **kwargs,
     ):
         self.num_hidden_layers = num_hidden_layers
@@ -82,6 +83,7 @@ class BailingMoeV3Config(PretrainedConfig):
         self.output_dropout = output_dropout
         self.num_nextn_predict_layers = num_nextn_predict_layers
         self.mtp_loss_scaling_factor = mtp_loss_scaling_factor
+        self.mtp_detach_from_backbone = mtp_detach_from_backbone
         self.initializer_range = initializer_range
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta

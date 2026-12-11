@@ -38,6 +38,10 @@ class TurboModel:
         norm = getattr(base, "norm", None) if isinstance(base, nn.Module) else None
         return norm if isinstance(norm, nn.Module) else None
 
+    def should_detach_mtp_head(self) -> bool:
+        """Whether MTP loss should exclude gradients to the shared output head."""
+        return False
+
     def get_lm_head(self) -> Optional[nn.Module]:
         """Output projection head. Default: ``self.lm_head``; override if the
         head is nested (e.g. under ``language_model``)."""
