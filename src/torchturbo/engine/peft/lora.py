@@ -1,4 +1,4 @@
-"""LoRA adapter for GroupedMLP (MoE experts with grouped matmul).
+"""LoRA adapters for shared output heads and grouped MoE experts.
 
 This module provides ``GroupedMLPLoRA``, a custom LoRA layer that wraps
 :class:`torchturbo.models.modules.moe.experts.GroupedMLP` and integrates
@@ -41,14 +41,30 @@ from typing import Any, Optional, Union
 
 import torch
 import torch.nn as nn
+from torch.nn.utils.stateless import _reparametrize_module
 
+from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.tuners.tuners_utils import BaseTunerLayer, check_adapters_to_merge
 
 from torchturbo.ops import ops
+from torchturbo.models.modules.lm_head import DetachedHeadMixin
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+class LMHeadLoRA(DetachedHeadMixin, LoraLinear):
+    """LoRA output head that can project with detached base and adapter weights."""
+
+    def forward(
+        self, x: torch.Tensor, *args: Any, detach_weight: bool = False, **kwargs: Any
+    ) -> torch.Tensor:
+        if not detach_weight:
+            return super().forward(x, *args, **kwargs)
+        params = {name: param.detach() for name, param in self.named_parameters()}
+        with _reparametrize_module(self, params):
+            return super().forward(x, *args, **kwargs)
 
 
 class GroupedLoRALinear(nn.Module):

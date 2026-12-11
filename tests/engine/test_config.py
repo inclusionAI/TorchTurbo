@@ -531,6 +531,8 @@ def test_freeze_policy_from_list_parses_string_groups():
     from torchturbo.engine.config import FreezePolicy
     from torchturbo.engine.config import ParameterGroup
 
+    assert ParameterGroup.MTP == "mtp"
+    assert FreezePolicy.from_list(["mtp"]) == FreezePolicy((ParameterGroup.MTP,))
     policy = FreezePolicy.from_list(["language_model", "language_model"])
 
     assert policy.parameter_groups == (ParameterGroup.LANGUAGE_MODEL,)
@@ -662,6 +664,7 @@ def test_engine_config_from_dict_parses_mtp_config():
                 "enabled": True,
                 "loss_scaling_factor": 0.25,
                 "log_loss": True,
+                "detach_heads": True,
             },
         }
     )
@@ -669,6 +672,7 @@ def test_engine_config_from_dict_parses_mtp_config():
     assert cfg.mtp.enabled is True
     assert cfg.mtp.loss_scaling_factor == 0.25
     assert cfg.mtp.log_loss is True
+    assert cfg.mtp.detach_heads is True
 
 
 def test_engine_config_from_dict_parses_flat_mtp_fields():
@@ -680,12 +684,15 @@ def test_engine_config_from_dict_parses_flat_mtp_fields():
             "enable_mtp": "true",
             "mtp_loss_scaling_factor": None,
             "mtp_log_loss": "true",
+            "mtp_detach_heads": "true",
         }
     )
 
     assert cfg.mtp.enabled is True
     assert cfg.mtp.loss_scaling_factor == 0.1
     assert cfg.mtp.log_loss is True
+    assert cfg.mtp.detach_heads is True
+    assert "mtp_detach_heads" not in cfg.extra
 
 
 def test_mtp_config_rejects_negative_loss_scale():

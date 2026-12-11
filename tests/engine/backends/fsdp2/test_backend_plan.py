@@ -18,7 +18,9 @@ import torch.nn as nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.config import CPUOffloadMode
+from torchturbo.engine.config import MTPConfig, ParameterGroup
 from torchturbo.engine.model_fqn import build_model_fqn_map
+from torchturbo.engine.utils import clip_grad_norm_for_engine
 from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
 from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 from torchturbo.parallel import (
@@ -60,7 +62,7 @@ def module_tags(module):
 def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
-        mtp=types.SimpleNamespace(enabled=mtp_enabled),
+        mtp=MTPConfig(enabled=mtp_enabled),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
     return backend
@@ -209,6 +211,50 @@ def test_grad_norm_matches_pytorch(monkeypatch, full_offload, norm_type, max_nor
     torch.testing.assert_close(norm, expected)
     torch.testing.assert_close(parameter.grad, reference.grad)
     assert backend.clip_grad_norm_([], max_norm, norm_type).item() == 0.0
+
+
+@pytest.mark.parametrize("detach_heads,full_offload", [(False, False), (True, False), (True, True)])
+def test_mtp_gradient_clipping_after_weight_assignment(monkeypatch, detach_heads, full_offload):
+    class Model(TaggedModule):
+        def get_parameter_groups(self):
+            return {ParameterGroup.MTP: self.predictor.named_parameters(prefix="predictor")}
+
+    with torch.device("meta"):
+        model = Model("root")
+        model.lm_head = nn.Linear(2, 1, bias=False)
+        model.predictor = nn.Linear(2, 1)
+
+    backend = make_backend(mtp_enabled=True)
+    backend.config.mtp.detach_heads = detach_heads
+    backend.fsdp_config = fsdp_config(full_offload=full_offload)
+    backend._mesh = None
+    backend._device_runtime = types.SimpleNamespace(device=torch.device("cpu"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **kwargs: None)
+
+    model.load_state_dict(
+        {name: torch.zeros_like(param, device="cpu") for name, param in model.named_parameters()},
+        assign=True,
+    )
+    main_grad = torch.tensor([[3.0, 4.0]])
+    mtp_grad = torch.tensor([[6.0, 8.0]])
+    model.lm_head.weight.grad = main_grad.clone()
+    model.predictor.weight.grad = mtp_grad.clone()
+    model.predictor.bias.grad = torch.tensor([12.0])
+
+    # A caller may clip a subset of the model's parameters.
+    parameters = (p for p in model.parameters() if p is not model.predictor.bias)
+    reported_norm = clip_grad_norm_for_engine(
+        types.SimpleNamespace(backend=backend, config=backend.config, model=model),
+        parameters,
+        max_norm=1.0,
+    )
+    joint_norm = torch.cat([main_grad, mtp_grad]).norm()
+    main_norm = main_grad.norm() if detach_heads else joint_norm
+    mtp_norm = mtp_grad.norm() if detach_heads else joint_norm
+    torch.testing.assert_close(reported_norm, main_norm)
+    torch.testing.assert_close(model.lm_head.weight.grad, main_grad / (main_norm + 1e-6))
+    torch.testing.assert_close(model.predictor.weight.grad, mtp_grad / (mtp_norm + 1e-6))
+    torch.testing.assert_close(model.predictor.bias.grad, torch.tensor([12.0]))
 
 
 class CheckpointBlock(TaggedModule):

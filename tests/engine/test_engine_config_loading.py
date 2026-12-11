@@ -618,6 +618,7 @@ mtp:
     assert cfg.checkpoint.hf_export == "final"
     assert cfg.mtp.enabled is True
     assert cfg.mtp.loss_scaling_factor == 0.1
+    assert cfg.mtp.detach_heads is False
 
 
 def test_yaml_cpu_offload_nested_optimizer_path(tmp_path):
@@ -843,11 +844,19 @@ def test_tt_mtp_values_kept_when_file_only_touches_enabled(tmp_path):
 
 
 def test_cli_mtp_overrides_file(tmp_path):
-    path = _write(tmp_path, "cfg.yaml", _engine_config("mtp:\n  enabled: true\n"))
+    path = _write(
+        tmp_path,
+        "cfg.yaml",
+        _engine_config("mtp:\n  enabled: true\n  detach_heads: true\n"),
+    )
+    assert _build_from_argv(["--tt_config", path]).mtp.detach_heads is True
 
-    cfg = _build_from_argv(["--tt_config", path, "--tt_enable_mtp", "false"])
+    cfg = _build_from_argv(
+        ["--tt_config", path, "--tt_enable_mtp", "false", "--tt_mtp_detach_heads", "false"]
+    )
 
     assert cfg.mtp.enabled is False
+    assert cfg.mtp.detach_heads is False
 
 
 def test_cli_dspark_overrides_file_and_keeps_unset_defaults(tmp_path):

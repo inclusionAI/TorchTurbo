@@ -94,11 +94,19 @@ class TurboBailingMoeV3VLForConditionalGeneration(
         self,
     ) -> dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]]:
         groups = super().get_parameter_groups()
+        mtp_prefixes = tuple(
+            f"model.layers.{i}."
+            for i in range(self.model.config.num_hidden_layers, len(self.model.layers))
+        )
+        if mtp_prefixes:
+            groups[ParameterGroup.MTP] = tuple(
+                (name, p) for name, p in self.named_parameters() if name.startswith(mtp_prefixes)
+            )
         groups[ParameterGroup.LANGUAGE_MODEL] = (
             (name, parameter)
             for name, parameter in self.named_parameters()
-            if name.startswith("lm_head.")
-            or (name.startswith("model.") and not name.startswith("model.visual."))
+            if name.startswith(("lm_head.", "model."))
+            and not name.startswith(("model.visual.", *mtp_prefixes))
         )
         return groups
 

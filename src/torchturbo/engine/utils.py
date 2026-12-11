@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import chain
 from typing import Any
 
 import torch
 import torch.nn as nn
+
+from .config import ParameterGroup
 
 _PEFT_PREFIX = "base_model.model."
 _BASE_LAYER_SEGMENT = ".base_layer."
@@ -105,6 +107,41 @@ def raise_if_evaluation_enabled(
             "TorchTurbo does not support evaluation or generation yet. "
             "Set eval_strategy='no' and disable evaluation/prediction options."
         )
+
+
+def clip_grad_norm_for_engine(
+    engine: Any,
+    parameters: Iterable[nn.Parameter],
+    max_norm: float = 1.0,
+    *args: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Clip gradients with the engine backend and return the pre-clipping norm.
+
+    With detached MTP heads, clip the main and predictor groups independently
+    using the same maximum norm and return the main group's norm.
+    """
+    mtp = engine.config.mtp
+    if not (mtp.enabled and mtp.detach_heads and engine.model is not None):
+        return engine.backend.clip_grad_norm_(parameters, max_norm, *args, **kwargs)
+
+    mtp_group = engine.model.get_parameter_groups().get(ParameterGroup.MTP, ())
+    mtp_ids = {id(param) for _, param in mtp_group}
+    if not mtp_ids:
+        return engine.backend.clip_grad_norm_(parameters, max_norm, *args, **kwargs)
+
+    main_params = []
+    mtp_params = []
+    for param in parameters:
+        if id(param) in mtp_ids:
+            mtp_params.append(param)
+        else:
+            main_params.append(param)
+
+    main_norm = engine.backend.clip_grad_norm_(main_params, max_norm, *args, **kwargs)
+    if mtp_params:
+        engine.backend.clip_grad_norm_(mtp_params, max_norm, *args, **kwargs)
+    return main_norm
 
 
 def get_packed_boundaries(

@@ -96,6 +96,19 @@ def _batch(rank, sp_size, case):
     return batch
 
 
+@pytest.mark.parametrize("detach_heads", [False, True])
+def test_swift_training_hook_preserves_mtp_inputs(detach_heads: bool) -> None:
+    pytest.importorskip("swift")
+    batch = _batch(rank=1, sp_size=1, case="mixed_dense")
+    batch["mtp_detach_heads"] = detach_heads
+
+    _, prepared = _template().pre_forward_hook(_model(), (), batch)
+
+    assert "inputs_embeds" in prepared
+    torch.testing.assert_close(prepared["input_ids"], batch["input_ids"])
+    assert prepared["mtp_detach_heads"] is detach_heads
+
+
 def _distributed_swift_training(rank, init_file, world_size, sp_size):
     torch.set_num_threads(1)
     dist.init_process_group(

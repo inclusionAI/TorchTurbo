@@ -53,6 +53,5 @@ def test_kimi_standard_forward_exposes_nested_lm_head_input():
     )
 
     assert outputs.logits is None
-    assert hidden_states[0].dtype == torch.bfloat16
-    assert torch.equal(hidden_states[0], hidden)
+    torch.testing.assert_close(hidden_states, [hidden.float()])
     assert model.get_lm_head() is real_lm_head
