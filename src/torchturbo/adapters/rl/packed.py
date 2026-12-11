@@ -35,9 +35,12 @@ def _gather_logprobs_entropy(
     logits: torch.Tensor,
     labels: torch.Tensor,
     temperature: float = 1.0,
+    *,
+    entropy_requires_grad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     log_probs = torch.nn.functional.log_softmax(logits.float() / temperature, dim=-1)
-    entropy = -torch.sum(log_probs.exp() * log_probs, dim=-1)
+    entropy_log_probs = log_probs if entropy_requires_grad else log_probs.detach()
+    entropy = -torch.sum(entropy_log_probs.exp() * entropy_log_probs, dim=-1)
     log_probs_labels = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
     return log_probs_labels, entropy
 
@@ -47,6 +50,8 @@ def gather_logprobs_entropy(
     labels: torch.Tensor,
     temperature: float = 1.0,
     chunk_size: int = 1024,
+    *,
+    entropy_requires_grad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather token log-probabilities and entropy from dense logits in chunks."""
 
@@ -54,7 +59,9 @@ def gather_logprobs_entropy(
     lp_parts, ent_parts = [], []
     for i in range(0, total, chunk_size):
         end = min(i + chunk_size, total)
-        lp, ent = _gather_logprobs_entropy(logits[i:end], labels[i:end], temperature)
+        lp, ent = _gather_logprobs_entropy(
+            logits[i:end], labels[i:end], temperature, entropy_requires_grad=entropy_requires_grad
+        )
         lp_parts.append(lp)
         ent_parts.append(ent)
     return torch.cat(lp_parts), torch.cat(ent_parts)
