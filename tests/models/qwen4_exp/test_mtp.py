@@ -1,7 +1,6 @@
 """Flash-Next single-layer MTP conditioning and joint training on packed samples."""
 
 from importlib import import_module
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,7 +8,11 @@ from torch.nn import functional as F
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
-from torchturbo.models.qwen4_exp.model import TurboQwen4ExpForConditionalGeneration
+from torchturbo.models.qwen4_exp.model import (
+    TurboQwen4ExpForConditionalGeneration,
+    _forward_mtp,
+    _prepare_mtp_inputs,
+)
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import MtpLayerHC
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -57,7 +60,7 @@ def test_mtp_keeps_checkpoint_parameter_names(model):
 def test_mtp_inputs_shift_before_sp_slicing(model, monkeypatch):
     batch = _batch()
     inputs = batch["input_ids"], batch["position_ids"], batch["cu_seq_lens_q"]
-    full = model.mtp._prepare_inputs(*inputs)
+    full = _prepare_mtp_inputs(model, *inputs)
     next_ids, next_positions, valid = full
     # Row 3 ends a packed sample. Row 4 needs the first token on SP rank 1.
     assert not valid[0, 3] and valid[0, 4]
@@ -70,36 +73,43 @@ def test_mtp_inputs_shift_before_sp_slicing(model, monkeypatch):
     for rank, owner in enumerate(owners):
         owner.on_parallelized({"sp": {"sp_group": group, "sp_size": 2, "sp_rank": rank}})
     for owner, shard in zip(owners, (slice(0, 5), slice(5, 10)), strict=True):
-        torch.testing.assert_close(owner.mtp._prepare_inputs(*inputs), tuple(x[..., shard] for x in full))
+        torch.testing.assert_close(_prepare_mtp_inputs(owner, *inputs), tuple(x[..., shard] for x in full))
 
     model.on_parallelized({"sp": {"sp_group": None, "sp_size": 1, "sp_rank": 0}})
-    torch.testing.assert_close(model.mtp._prepare_inputs(*inputs), full)
-    torch.testing.assert_close(owners[1].mtp._prepare_inputs(*inputs), tuple(x[..., 5:] for x in full))
+    torch.testing.assert_close(_prepare_mtp_inputs(model, *inputs), full)
+    torch.testing.assert_close(_prepare_mtp_inputs(owners[1], *inputs), tuple(x[..., 5:] for x in full))
 
 
 def test_hf_hc_fusion_and_shifted_mrope(model):
     batch = _batch()
     draft = model.mtp
+    assert type(draft) is MtpLayerHC
     text = model.model.language_model
     # Vary branch amplitudes so per-stream RMS differs from normalizing all of 4H.
     hc = torch.randn(1, 10, 4, 64) * torch.tensor([0.1, 1.0, 3.0, 8.0]).view(1, 1, 4, 1)
     captured = {}
 
-    def capture(_layer, args, kwargs):
+    def capture_block(_layer, args, kwargs):
         captured.update(fused=args[0], rotary=kwargs["position_embeddings"])
 
+    layer_inputs = []
     with (
-        patch.object(MtpLayerHC, "forward", autospec=True, side_effect=MtpLayerHC.forward) as hc_forward,
-        draft.layers[0].register_forward_pre_hook(capture, with_kwargs=True),
+        draft.register_forward_pre_hook(lambda _layer, args: layer_inputs.append(args)),
+        draft.layers[0].register_forward_pre_hook(capture_block, with_kwargs=True),
     ):
-        draft(hc.flatten(-2), batch["input_ids"], batch["position_ids"], text.embed_tokens, text.rotary_emb,
-              cu_seq_lens_q=batch["cu_seq_lens_q"], cu_seq_lens_k=batch["cu_seq_lens_k"])
-    hc_forward.assert_called_once()
+        _forward_mtp(
+            model, hc.flatten(-2), batch["input_ids"], batch["position_ids"],
+            cu_seq_lens_q=batch["cu_seq_lens_q"], cu_seq_lens_k=batch["cu_seq_lens_k"],
+        )
+    assert len(layer_inputs) == 1
+    inputs_embeds, previous_hidden_state = layer_inputs[0]
+    torch.testing.assert_close(previous_hidden_state, hc.flatten(-2))
 
     # HF v5.26.0 MtpLayerHC normalizes by branch; MTPCandidateGenerator supplies
     # the next token and its positions. A sample's last row has no next token.
     rows = torch.tensor([0, 1, 2, 4, 5, 6, 7, 8])
     embeddings = text.embed_tokens(batch["input_ids"][:, rows + 1])
+    torch.testing.assert_close(inputs_embeds[:, rows], embeddings)
     e_norm = draft.pre_fc_norm_embedding
     h_norm = draft.pre_fc_norm_hidden
     token = F.rms_norm(embeddings, (64,), 1 + e_norm.weight, e_norm.eps)

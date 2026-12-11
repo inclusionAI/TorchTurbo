@@ -13,6 +13,7 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from torchturbo.engine.config import ParameterGroup
 from torchturbo.ops import ops
 from torchturbo.runtime import get_device_runtime
+from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
 from ..base import TurboVLMModel
 from ..modules.attention.gdn import build_gdn_sp_forward
@@ -20,6 +21,7 @@ from ..modules.attention.ulysses import (
     SequenceParallelInputSlicingSpec,
     slice_input_tensor,
 )
+from ..modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
 from ..registry import register_model
 from ..weight_converter import FusedExpertWeightConverter
 from .configuration_qwen4_exp import Qwen4ExpConfig
@@ -53,6 +55,63 @@ def _filter_vision_packing_kwargs(
     for name in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"):
         kwargs.pop(name, None)
     return args, kwargs
+
+
+def _prepare_mtp_inputs(
+    model: Qwen4ExpForConditionalGeneration,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    cu_seq_lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pair each row with the next token and its mRoPE within the same sample."""
+    batch_size, length = input_ids.shape
+    segments = cu_seqlens_to_segment_ids(cu_seq_lens, length).to(input_ids.device)
+    valid = torch.zeros_like(input_ids, dtype=torch.bool)
+    valid[:, :-1] = (segments[:, :-1] != 0) & (segments[:, :-1] == segments[:, 1:])
+
+    next_ids = input_ids.roll(-1, dims=-1).masked_fill_(~valid, model.config.text_config.pad_token_id or 0)
+    if position_ids is None:
+        position_ids = torch.arange(length, device=input_ids.device).expand(batch_size, -1)
+    if position_ids.ndim == 2:
+        position_ids = position_ids.unsqueeze(0)
+    next_positions = torch.where(valid, position_ids.roll(-1, dims=-1), position_ids + 1)
+    if model._mtp_sp is not None:
+        # Shift before slicing so each rank can use the next rank's first token.
+        group, rank = model._mtp_sp
+        next_ids = slice_input_tensor(next_ids, dim=-1, group=group, rank=rank)
+        next_positions = slice_input_tensor(next_positions, dim=-1, group=group, rank=rank)
+        valid = slice_input_tensor(valid, dim=-1, group=group, rank=rank)
+    return next_ids, next_positions, valid
+
+
+def _forward_mtp(
+    model: Qwen4ExpForConditionalGeneration,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    *,
+    cu_seq_lens_q: torch.Tensor,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Run the HC predictor with the next token and its packed position."""
+    next_ids, next_positions, valid = _prepare_mtp_inputs(model, input_ids, position_ids, cu_seq_lens_q)
+    embeddings = model.get_input_embeddings()(next_ids)
+    rope_positions = next_positions[1:] if next_positions.size(0) == 4 else next_positions.expand(3, -1, -1)
+    position_embeddings = model.model.language_model.rotary_emb(embeddings, rope_positions)
+
+    mlp = model.mtp.mtp_block.mlp
+    if isinstance(mlp, BaseMoELayer):
+        mlp.set_runtime_inputs(MoERuntimeInputs(padding_mask=~valid))
+    return model.mtp(
+        embeddings,
+        hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=None,
+        position_ids=None if next_positions.size(0) == 3 else next_positions[0],
+        cache=None,
+        cu_seq_lens_q=cu_seq_lens_q,
+        **kwargs,
+    )
 
 
 class Qwen4ExpWeightConverter(FusedExpertWeightConverter):
@@ -272,16 +331,7 @@ class TurboQwen4ExpForConditionalGeneration(
 
         layers = list(language_model.layers)
         if self.mtp is not None:
-            prepare_inputs = MethodType(type(self.mtp)._prepare_inputs, self.mtp)
-
-            def prepare_local_inputs(*args):
-                # Shift before slicing so the last row on each rank can use the next rank's token.
-                return tuple(
-                    slice_input_tensor(tensor, dim=-1, group=sp_group, rank=sp_rank)
-                    for tensor in prepare_inputs(*args)
-                )
-
-            self.mtp._prepare_inputs = prepare_local_inputs if sp_size > 1 else prepare_inputs
+            self._mtp_sp = (sp_group, sp_rank) if sp_size > 1 else None
             layers.extend(self.mtp.layers)
         for layer in layers:
             if layer.layer_type == "linear_attention":
