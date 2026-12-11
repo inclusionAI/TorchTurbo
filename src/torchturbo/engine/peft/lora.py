@@ -669,16 +669,10 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
         x = permuted_local_hidden_states
 
         if x.nelement() != 0:
-            # Reshape base weights to 3-D for grouped GEMM.
-            w1 = base.fc1_linear.weight.view(E, H, -1)  # (E, H, fc1_out)
-            w2 = base.fc2_linear.weight.view(E, -1, H)  # (E, ffn, H)
-
             # ===== FC1: base GEMM + LoRA GEMM =====
             # Base fc1.
             fc1_base_dtype = x.dtype
-            fc1_output = ops.grouped_matmul(
-                x, w1, tokens_per_expert, trans_b=False
-            )
+            fc1_output = base.fc1_linear(x, tokens_per_expert)
 
             # LoRA fc1: additive residual via grouped GEMM.
             for adapter_name in active:
@@ -706,9 +700,7 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
 
             # ===== FC2: base GEMM + LoRA GEMM =====
             fc2_base_dtype = intermediate_parallel.dtype
-            fc2_output = ops.grouped_matmul(
-                intermediate_parallel, w2, tokens_per_expert, trans_b=False
-            )
+            fc2_output = base.fc2_linear(intermediate_parallel, tokens_per_expert)
 
             # LoRA fc2: additive residual via grouped GEMM.
             for adapter_name in active:

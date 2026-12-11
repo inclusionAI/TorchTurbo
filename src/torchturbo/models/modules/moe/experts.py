@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+from .execution import ExpertExecution
 from .grouped_linear import grouped_linear
 from .moe_config import MoEConfig
 from torchturbo.ops import ops
@@ -41,6 +42,7 @@ class NativeGroupedLinear(torch.nn.Module):
 
     def __init__(self, num_experts: int, in_features: int, out_features: int, dtype: torch.dtype):
         super().__init__()
+        self.quantization_config = None
         self.in_features = in_features
         self.out_features = out_features
         self.weight = Parameter(torch.empty(num_experts * in_features, out_features, dtype=dtype))
@@ -53,6 +55,17 @@ class NativeGroupedLinear(torch.nn.Module):
     ) -> torch.Tensor:
         if weight is None:
             weight = self.weight.view(-1, self.in_features, self.out_features)
+        config = self.quantization_config
+        if config is not None:
+            if wgrad_store is not None or wgrad_counts is not None or not isinstance(weight, torch.Tensor):
+                raise NotImplementedError("Quantized grouped linear requires a single native weight bank.")
+            if config.format == "hif8":
+                offsets = counts.to(device=hidden.device, dtype=torch.int64).cumsum(0)
+                return self.grouped_gemm(hidden, weight, offsets, trans_b=False)
+            return ops.quantized_grouped_matmul(
+                hidden, weight, counts, format=config.format,
+                dgrad=config.dgrad, wgrad=config.wgrad,
+            )
         return grouped_linear(
             hidden, counts, weight=weight,
             wgrad_store=wgrad_store if self.weight.requires_grad else None,
@@ -80,6 +93,7 @@ class GroupedMLP(torch.nn.Module):
                 "use fused-weight GroupedMLP."
             )
         self.config = config
+        self.quantization_config = None
         self._load_balancer: VirtualExpertLoadBalancer | None = None
         self.num_local_experts = num_local_experts
         self.layer_number = layer_number
@@ -252,8 +266,14 @@ class GroupedMLP(torch.nn.Module):
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor,
         permuted_probs: torch.Tensor,
+        *,
+        ep_execution: ExpertExecution | None = None,
     ) -> tuple[torch.Tensor, None]:
         """Apply routing probabilities inside each expert before its second linear."""
+        if ep_execution is not None:
+            return ep_execution(
+                self, permuted_local_hidden_states, tokens_per_expert, permuted_probs,
+            )
         hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
         # CUDA grouped_gemm reads host splits, including during checkpoint replay.
         if isinstance(counts, torch.Tensor) and counts.is_cuda:

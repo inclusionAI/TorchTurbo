@@ -1481,3 +1481,58 @@ def test_gbs_negative_raises():
 def test_gbs_zero_raises():
     with pytest.raises(ValueError):
         build_from_args(TorchTurboArgs(gbs=0))
+
+
+def test_quantization_file_and_cli_override(tmp_path):
+    path = tmp_path / "quantization.yaml"
+    path.write_text(
+        "engine_config:\n  quantization:\n"
+        "    enabled: true\n    format: e4m3\n    wgrad: false\n"
+        "    exclude_fqns: ['*.lm_head']\n"
+    )
+    args, _ = parse_torchturbo_args([
+        "--tt_config", str(path), "--tt_quantization_wgrad", "true",
+    ])
+    config = build_from_args(args)
+    assert config.quantization.enabled is True
+    assert config.quantization.backend == "torchao_npu"
+    assert config.quantization.format == "e4m3"
+    assert config.quantization.wgrad is True
+    assert config.quantization.exclude_fqns == ["*.lm_head"]
+
+
+def test_quantization_defaults_and_invalid_format():
+    from torchturbo.engine.config import QuantizationConfig
+
+    assert EngineConfig().quantization.enabled is False
+    assert EngineConfig().quantization.backend == "torchao_npu"
+    with pytest.raises(ValueError, match="quantization.backend"):
+        EngineConfig.from_dict({"quantization": {"backend": "torchao"}})
+    with pytest.raises(ValueError, match="quantization.backend"):
+        EngineConfig.from_dict({"quantization": {"backend": "unknown"}})
+    config = EngineConfig.from_dict({"quantization": {"format": "e4m3"}})
+    assert config.quantization.format == "e4m3"
+    assert "quantization" not in config.extra
+    with pytest.raises(ValueError, match="quantization.format"):
+        QuantizationConfig(format="int8")
+
+
+def test_quantization_rejects_mxfp8_as_an_operand_format():
+    with pytest.raises(ValueError, match="quantization.format"):
+        EngineConfig.from_dict({"quantization": {"format": "mxfp8"}})
+
+
+def test_hif8_yaml_and_cli_override(tmp_path):
+    path = tmp_path / "hif8.yaml"
+    path.write_text("engine_config:\n  quantization:\n    enabled: true\n    format: hif8\n")
+    args, _ = parse_torchturbo_args(["--tt_config", str(path)])
+    config = build_from_args(args)
+    assert config.quantization.format == "hif8"
+    assert config.quantization.dgrad and config.quantization.wgrad
+    args, _ = parse_torchturbo_args([
+        "--tt_config", str(path), "--tt_quantization_format", "e4m3",
+        "--tt_quantization_dgrad", "false",
+    ])
+    config = build_from_args(args)
+    assert config.quantization.format == "e4m3"
+    assert config.quantization.dgrad is False

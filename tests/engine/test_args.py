@@ -241,3 +241,42 @@ def test_parse_torchturbo_args_mtp_log_loss():
 
     assert args.mtp_log_loss is True
     assert remaining == ["--other"]
+
+
+def test_quantization_cli_backward_switches():
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    args, remaining = parse_torchturbo_args([
+        "--tt_quantization_enabled", "true",
+        "--tt_quantization_backend", "torchao_npu",
+        "--tt_quantization_format", "e4m3",
+        "--tt_quantization_dgrad", "false",
+        "--tt_quantization_wgrad", "true",
+        "--tt_quantization_include_fqns", "model.layers.*",
+        "--tt_quantization_include_fqns", "shared_expert.*",
+    ])
+    assert remaining == []
+    assert args.quantization_enabled is True
+    assert args.quantization_backend == "torchao_npu"
+    assert args.quantization_dgrad is False
+    assert args.quantization_wgrad is True
+    assert args.quantization_include_fqns == ["model.layers.*", "shared_expert.*"]
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--tt_quantization_backend", "torchao"),
+    ("--tt_quantization_format", "mxfp8"),
+])
+def test_quantization_cli_rejects_retired_values(flag, value):
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    with pytest.raises(SystemExit):
+        parse_torchturbo_args([flag, value])
+
+
+def test_hif8_cli_format():
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    args, remaining = parse_torchturbo_args(["--tt_quantization_format", "hif8"])
+    assert remaining == []
+    assert args.quantization_format == "hif8"

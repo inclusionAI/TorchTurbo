@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .execution import ExpertExecutionFactory
 from .moe_config import MoEConfig
 from .router import TopKRouter
 from .token_dispatcher import (
@@ -80,6 +81,7 @@ class BaseMoELayer(torch.nn.Module, ABC):
         self.shared_experts = None
         self.shared_expert = None
         self.shared_expert_gate = None
+        self.ep_execution_factory: ExpertExecutionFactory | None = None
         self.token_dispatcher: Optional[MoETokenDispatcher] = None
         self.layer_number = layer_number
         self._runtime_inputs = MoERuntimeInputs()
@@ -198,18 +200,31 @@ class MoELayer(BaseMoELayer):
                 if self.config.moe_virtual_expert_load_balance
                 else None
             )
-            expert_tokens, expert_probs = dispatcher.token_dispatch(expert_tokens, expert_probs)
-            expert_tokens, tokens_per_expert, expert_probs = dispatcher.dispatch_postprocess(
-                expert_tokens, expert_probs,
+            execution = (
+                self.ep_execution_factory(dispatcher, expert_tokens)
+                if self.ep_execution_factory is not None else None
             )
-            expert_tokens, bias = self.experts(
-                expert_tokens, tokens_per_expert, expert_probs,
-            )
-            del expert_probs
-            assert bias is None, "Bias is not supported in MoE token dispatch"
-            expert_tokens = dispatcher.combine_preprocess(expert_tokens)
-            expert_tokens = dispatcher.token_combine(expert_tokens)
-            expert_tokens = dispatcher.combine_postprocess(expert_tokens)
+            if execution is not None:
+                expert_tokens, bias = self.experts(
+                    expert_tokens, dispatcher.tokens_per_expert, expert_probs,
+                    ep_execution=execution,
+                )
+                del expert_probs
+                assert bias is None, "Bias is not supported in expert-parallel execution"
+                expert_tokens = dispatcher.combine_postprocess(expert_tokens)
+            else:
+                expert_tokens, expert_probs = dispatcher.token_dispatch(expert_tokens, expert_probs)
+                expert_tokens, tokens_per_expert, expert_probs = dispatcher.dispatch_postprocess(
+                    expert_tokens, expert_probs,
+                )
+                expert_tokens, bias = self.experts(
+                    expert_tokens, tokens_per_expert, expert_probs,
+                )
+                del expert_probs
+                assert bias is None, "Bias is not supported in MoE token dispatch"
+                expert_tokens = dispatcher.combine_preprocess(expert_tokens)
+                expert_tokens = dispatcher.token_combine(expert_tokens)
+                expert_tokens = dispatcher.combine_postprocess(expert_tokens)
             output = expert_tokens.to(hidden_states.dtype)
 
             if not self.config.moe_virtual_expert_load_balance:

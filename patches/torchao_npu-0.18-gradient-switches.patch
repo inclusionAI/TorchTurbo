@@ -1,0 +1,527 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 448bc6b..31c20c0 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -34,14 +34,6 @@ build = [
+ Homepage = "https://gitcode.com/Ascend/torchao_npu"
+ Repository = "https://gitcode.com/Ascend/torchao_npu"
+ 
+-# torch device-backend autoload channel (same channel torch_npu uses):
+-# `import torch` calls bootstrap() at the end of its __init__, which installs
+-# a meta-path hook so torchao_npu activates automatically on NPU machines.
+-# The entry point MUST target a standalone top-level module, never the
+-# torchao_npu package itself (see _torchao_npu_autoload.py docstring).
+-[project.entry-points."torch.backends"]
+-torchao_npu = "_torchao_npu_autoload:bootstrap"
+-
+ [tool.setuptools]
+ include-package-data = true
+ py-modules = ["_torchao_npu_autoload"]
+diff --git a/torchao_npu/features/training/mxfp8/config.py b/torchao_npu/features/training/mxfp8/config.py
+index a29c33e..cded5a1 100644
+--- a/torchao_npu/features/training/mxfp8/config.py
++++ b/torchao_npu/features/training/mxfp8/config.py
+@@ -120,6 +120,8 @@ class MXFP8LinearConfig(QuantBaseConfig):
+     mxfp8_apply_modules: list = field(default_factory=list)
+     converter: str = "quantize.linear.mx"
+     quant_mode: str = "jit_quant"
++    dgrad: bool = True
++    wgrad: bool = True
+     weight_quant_fn: Optional[Callable] = field(default=None, repr=False)
+     recompute_mark_fn: Optional[Callable] = field(
+         default=_mark_module_for_recompute, repr=False
+@@ -256,21 +258,25 @@ def _make_forward(module):
+             except (AttributeError, TypeError):
+                 pass
+ 
+-        y = mxfp8_linear_mod.mx_mm.apply(
+-            x,
+-            w,
+-            config.get_key_dtype("inputs"),
+-            config.get_key_dtype("weight"),
+-            config.get_key_dtype("grads"),
+-            32,
+-            KernelPreference.AUTO,
+-            None,
+-            None,
+-            ScaleCalculationMode.FLOOR,
+-            False,
+-            module if is_lp_ag else None,  # weight_owner
+-            quant_mode,
+-        )
++        if x.numel() == 0 and not is_lp_ag:
++            y = torch.nn.functional.linear(x, w)
++        else:
++            y = mxfp8_linear_mod.mx_mm.apply(
++                x,
++                w,
++                config.get_key_dtype("inputs"),
++                config.get_key_dtype("weight"),
++                config.get_key_dtype("grads"),
++                32,
++                KernelPreference.AUTO,
++                None,
++                None,
++                ScaleCalculationMode.FLOOR,
++                not config.wgrad,
++                module if is_lp_ag else None,  # weight_owner
++                quant_mode,
++                not config.dgrad,
++            )
+         if module.bias is not None:
+             y = y + module.bias
+ 
+diff --git a/torchao_npu/features/training/mxfp8/grouped_matmul.py b/torchao_npu/features/training/mxfp8/grouped_matmul.py
+index 7e35ead..1f5ffcb 100644
+--- a/torchao_npu/features/training/mxfp8/grouped_matmul.py
++++ b/torchao_npu/features/training/mxfp8/grouped_matmul.py
+@@ -50,6 +50,8 @@ class MxGroupedMatmul(torch.autograd.Function):
+         group_list_type: int,
+         weight_owner=None,
+         weight_attr=None,
++        dgrad=True,
++        wgrad=True,
+     ):
+         ctx.weight_2d_shape = weight_2d_shape
+         ctx.grad_fp8_dtype = grad_fp8_dtype
+@@ -63,11 +65,18 @@ class MxGroupedMatmul(torch.autograd.Function):
+         if hasattr(w, "to_local"):
+             w = w.to_local()
+         ctx.post_quant = hasattr(w, "_weight_fwd")
+-        ctx.weight_ref = weight
++        ctx.dgrad = dgrad
++        ctx.wgrad = wgrad
++        ctx.weight_ref = weight if ctx.post_quant else None
+         ctx.weight_owner_ref = weakref.ref(weight_owner) if weight_owner is not None else None
+         ctx.weight_attr = weight_attr
+ 
+-        ctx.save_for_backward(x, group_list, weight_bwd, weight_scale_bwd)
++        if ctx.post_quant and not dgrad:
++            raise ValueError("High precision dgrad requires non-LP-AG weights.")
++        ctx.save_for_backward(
++            x, group_list, weight_bwd, weight_scale_bwd,
++            weight if not dgrad else None,
++        )
+ 
+         output = _mx_grouped_matmul_kernel(
+             [x_fp8],
+@@ -87,91 +96,81 @@ class MxGroupedMatmul(torch.autograd.Function):
+ 
+     @staticmethod
+     def backward(ctx, grad_output: torch.Tensor):
+-        x, group_list, weight_bwd, weight_scale_bwd = ctx.saved_tensors
+-
+-        if ctx.post_quant:
+-            w = resolve_live_post_quant_weight(
+-                ctx.weight_ref,
+-                ctx.weight_owner_ref,
+-                ctx.weight_attr,
+-            )
+-            weight_bwd, weight_scale_bwd = w.get_backward_pair()
+-            # dx: grad [T, N] x W [E, N, K] - [E, K, N] transposed
+-            weight_bwd = to_gmm_3d(weight_bwd, len(group_list), k=x.shape[1]).transpose(1, 2).contiguous()
+-            weight_scale_bwd = weight_scale_bwd.transpose(1, 2).contiguous()
+-
+-        group_list_int32 = group_list.to(torch.int32)
+-        total_tokens = group_list[-1].item()
+-
+-        grad_fp8, grad_scale = dynamic_mx_quant(grad_output, axis=-1, dst_type=ctx.grad_fp8_dtype)
+-
+-        dx = _mx_grouped_matmul_kernel(
+-            [grad_fp8],
+-            [weight_bwd],
+-            scale=[weight_scale_bwd],
+-            per_token_scale=[grad_scale],
+-            group_list=group_list,
+-            group_type=0,
+-            output_dtype=grad_output.dtype,
+-            group_list_type=ctx.group_list_type,
+-            scale_dtype=float8_e8m0fnu,
+-            per_token_scale_dtype=float8_e8m0fnu,
+-            split_item=3,
+-        )[0]
+-
+-        if total_tokens == 0:
+-            dw = torch.zeros(ctx.weight_2d_shape, dtype=ctx.input_dtype, device=x.device)
+-        else:
+-            x_q, x_q_scale = grouped_dynamic_mx_quant(
+-                x,
+-                group_list_int32,
+-                round_mode="rint",
+-                dst_type=ctx.input_fp8_dtype,
+-                blocksize=32,
+-            )
+-            grad_q, grad_q_scale = grouped_dynamic_mx_quant(
+-                grad_output,
+-                group_list_int32,
+-                round_mode="rint",
+-                dst_type=ctx.grad_fp8_dtype,
+-                blocksize=32,
+-            )
+-            dw = _mx_grouped_matmul_kernel(
+-                [x_q.t()],
+-                [grad_q],
+-                scale=[grad_q_scale],
+-                per_token_scale=[x_q_scale.transpose(0, 1)],
+-                group_list=group_list,
+-                group_type=2,
+-                output_dtype=ctx.input_dtype,
+-                group_list_type=ctx.group_list_type,
+-                scale_dtype=float8_e8m0fnu,
+-                per_token_scale_dtype=float8_e8m0fnu,
+-                split_item=3,
+-            )[0]
+-            dw = from_gmm_3d(dw, ctx.weight_2d_shape)
+-
+-        if ctx.post_quant and hasattr(ctx.weight_ref, "to_local"):
+-            dw = DTensor.from_local(dw, ctx.weight_ref.device_mesh, ctx.weight_ref.placements)
+-
+-        return (
+-            dx,
+-            dw,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-            None,
+-        )
++        x, group_list, weight_bwd, weight_scale_bwd, weight_hp = ctx.saved_tensors
++        grad_output = grad_output.contiguous()
++        need_x, need_w = ctx.needs_input_grad[:2]
++        dx = dw = None
++
++        if need_x:
++            if ctx.dgrad:
++                if ctx.post_quant:
++                    w = resolve_live_post_quant_weight(
++                        ctx.weight_ref, ctx.weight_owner_ref, ctx.weight_attr,
++                    )
++                    weight_bwd, weight_scale_bwd = w.get_backward_pair()
++                    weight_bwd = to_gmm_3d(
++                        weight_bwd, len(group_list), k=x.shape[1]
++                    ).transpose(1, 2).contiguous()
++                    weight_scale_bwd = weight_scale_bwd.transpose(1, 2).contiguous()
++                grad_fp8, grad_scale = dynamic_mx_quant(
++                    grad_output, axis=-1, dst_type=ctx.grad_fp8_dtype
++                )
++                dx = _mx_grouped_matmul_kernel(
++                    [grad_fp8], [weight_bwd],
++                    scale=[weight_scale_bwd], per_token_scale=[grad_scale],
++                    group_list=group_list, group_type=0,
++                    output_dtype=ctx.input_dtype,
++                    group_list_type=ctx.group_list_type,
++                    scale_dtype=float8_e8m0fnu,
++                    per_token_scale_dtype=float8_e8m0fnu, split_item=3,
++                )[0]
++            else:
++                weight_3d = to_gmm_3d(weight_hp, len(group_list), k=x.shape[1])
++                dx = _mx_grouped_matmul_kernel(
++                    [grad_output], [weight_3d.transpose(1, 2)],
++                    group_list=group_list, group_type=0,
++                    group_list_type=ctx.group_list_type, split_item=3,
++                )[0]
++
++        if need_w:
++            if x.shape[0] == 0:
++                dw = torch.zeros(
++                    ctx.weight_2d_shape, dtype=ctx.input_dtype, device=x.device
++                )
++            elif ctx.wgrad:
++                ends = group_list.to(torch.int32)
++                if ctx.group_list_type == 1:
++                    ends = ends.cumsum(0, dtype=torch.int32)
++                x_q, x_scale = grouped_dynamic_mx_quant(
++                    x, ends, dst_type=ctx.input_fp8_dtype,
++                )
++                grad_q, grad_scale = grouped_dynamic_mx_quant(
++                    grad_output, ends, dst_type=ctx.grad_fp8_dtype,
++                )
++                dw = _mx_grouped_matmul_kernel(
++                    [x_q.t()], [grad_q],
++                    scale=[grad_scale], per_token_scale=[x_scale.transpose(0, 1)],
++                    group_list=group_list, group_type=2,
++                    output_dtype=ctx.input_dtype,
++                    group_list_type=ctx.group_list_type,
++                    scale_dtype=float8_e8m0fnu,
++                    per_token_scale_dtype=float8_e8m0fnu, split_item=3,
++                )[0]
++                dw = from_gmm_3d(dw, ctx.weight_2d_shape)
++            else:
++                dw = _mx_grouped_matmul_kernel(
++                    [x.t()], [grad_output],
++                    group_list=group_list, group_type=2,
++                    group_list_type=ctx.group_list_type, split_item=3,
++                )[0]
++                dw = from_gmm_3d(dw, ctx.weight_2d_shape)
++
++            if ctx.post_quant and isinstance(ctx.weight_ref, DTensor):
++                dw = DTensor.from_local(
++                    dw, ctx.weight_ref.device_mesh, ctx.weight_ref.placements
++                )
++
++        return (dx, dw) + (None,) * (len(ctx.needs_input_grad) - 2)
+ 
+ 
+ def mx_quant_grouped_matmul(
+@@ -191,6 +190,8 @@ def mx_quant_grouped_matmul(
+     group_list_type,
+     weight_owner=None,
+     weight_attr=None,
++    dgrad=True,
++    wgrad=True,
+ ):
+     """Autograd entry mirroring the historical op-layer argument list."""
+     return MxGroupedMatmul.apply(
+@@ -210,4 +211,6 @@ def mx_quant_grouped_matmul(
+         group_list_type,
+         weight_owner,
+         weight_attr,
++        dgrad,
++        wgrad,
+     )
+diff --git a/torchao_npu/features/training/mxfp8/mx_gmm.py b/torchao_npu/features/training/mxfp8/mx_gmm.py
+index 073d3c4..02fe1d2 100644
+--- a/torchao_npu/features/training/mxfp8/mx_gmm.py
++++ b/torchao_npu/features/training/mxfp8/mx_gmm.py
+@@ -101,65 +101,68 @@ def mx_quant_group_gemm(
+         grad_enabled: Whether gradients are enabled.
+         group_list_type: 0=cumsum, 1=counts.
+     """
+-    x_fp8, x_scale = dynamic_mx_quant(x, axis=-1, dst_type=config.get_key_dtype("inputs"))
+-    x_fp8 = view_as_n_dim(x_fp8, 2)
+-
+-    weight_unwrapped = weight
+-    if isinstance(weight_unwrapped, torch.nn.Parameter):
+-        weight_unwrapped = weight_unwrapped.data
+-    if isinstance(weight_unwrapped, PreQuantWeight):
+-        weight_unwrapped = weight_unwrapped._tensor
+-    if hasattr(weight_unwrapped, 'to_local'):
+-        weight_unwrapped = weight_unwrapped.to_local()
+-
+-    is_post_quant = isinstance(weight_unwrapped, PostQuantWeight)
+-
+-    weight_2d_shape = weight_unwrapped.shape
+-    if weight_unwrapped.dtype == torch.float32:
+-        weight_unwrapped = weight_unwrapped.to(torch.bfloat16)
+-
+-    num_experts = len(group_list)
+-
+-    if is_post_quant:
+-        pq = weight_unwrapped
+-        weight_fwd, weight_scale_fwd = pq.get_forward_pair()
+-        weight_bwd = None
+-        weight_scale_bwd = None
+-        weight_fwd = to_gmm_3d(weight_fwd, num_experts, k=x.shape[1])
+-    else:
+-        weight_3d = to_gmm_3d(weight_unwrapped, num_experts, k=x.shape[1])
+-
+-        if grad_enabled:
+-            if config.quant_format == 'W4A8':
+-                weight_mxfp4, weight_mxscale_mxfp4 = dynamic_mx_quant(
+-                    weight_3d,
+-                    axis=-1,
+-                    round_mode="rint",
+-                    dst_type=float4_dtype(),
+-                    block_size=32,
+-                    scale_alg=0,
+-                )
+-                # See weight_quant_gmm for the axis-swap rationale: GMM forward
+-                # contracts on axis -2, backward on axis -1 (opposite of Linear),
+-                # so the two scales returned by mx_to_block_mx_quant are swapped.
+-                weight_fwd, weight_scale_bwd_raw, weight_scale_fwd = mx_to_block_mx_quant(
+-                    weight_mxfp4,
+-                    weight_mxscale_mxfp4,
+-                    dst_type=torch.float8_e4m3fn,
+-                    x_type=float4_dtype(),
+-                )
+-                weight_bwd = weight_fwd.transpose(1, 2).contiguous()
+-                weight_scale_bwd = weight_scale_bwd_raw.transpose(1, 2).contiguous()
+-            else:
+-                weight_bwd_raw, weight_scale_bwd_raw, weight_fwd, weight_scale_fwd = dynamic_mx_quant_with_dual_axis(
+-                    weight_3d, dst_type=config.get_key_dtype("weight")
+-                )
+-                weight_bwd = weight_bwd_raw.transpose(1, 2).contiguous()
+-                weight_scale_bwd = weight_scale_bwd_raw.transpose(1, 2).contiguous()
++    # Quantized operands are auxiliary inputs to the explicit custom backward.
++    # Keep their casts out of the autograd graph; x and weight remain its inputs.
++    with torch.no_grad():
++        x_fp8, x_scale = dynamic_mx_quant(x, axis=-1, dst_type=config.get_key_dtype("inputs"))
++        x_fp8 = view_as_n_dim(x_fp8, 2)
++
++        weight_unwrapped = weight
++        if isinstance(weight_unwrapped, torch.nn.Parameter):
++            weight_unwrapped = weight_unwrapped.data
++        if isinstance(weight_unwrapped, PreQuantWeight):
++            weight_unwrapped = weight_unwrapped._tensor
++        if hasattr(weight_unwrapped, 'to_local'):
++            weight_unwrapped = weight_unwrapped.to_local()
++
++        is_post_quant = isinstance(weight_unwrapped, PostQuantWeight)
++
++        weight_2d_shape = weight_unwrapped.shape
++        if weight_unwrapped.dtype == torch.float32:
++            weight_unwrapped = weight_unwrapped.to(torch.bfloat16)
++
++        num_experts = len(group_list)
++
++        if is_post_quant:
++            pq = weight_unwrapped
++            weight_fwd, weight_scale_fwd = pq.get_forward_pair()
++            weight_bwd = None
++            weight_scale_bwd = None
++            weight_fwd = to_gmm_3d(weight_fwd, num_experts, k=x.shape[1])
+         else:
+-            weight_fwd, weight_scale_fwd = dynamic_mx_quant(weight_3d, axis=-2, dst_type=config.get_key_dtype("weight"))
+-            weight_bwd = torch.empty(0, device=weight_unwrapped.device)
+-            weight_scale_bwd = torch.empty(0, device=weight_unwrapped.device)
++            weight_3d = to_gmm_3d(weight_unwrapped, num_experts, k=x.shape[1])
++
++            if grad_enabled:
++                if config.quant_format == 'W4A8':
++                    weight_mxfp4, weight_mxscale_mxfp4 = dynamic_mx_quant(
++                        weight_3d,
++                        axis=-1,
++                        round_mode="rint",
++                        dst_type=float4_dtype(),
++                        block_size=32,
++                        scale_alg=0,
++                    )
++                    # See weight_quant_gmm for the axis-swap rationale: GMM forward
++                    # contracts on axis -2, backward on axis -1 (opposite of Linear),
++                    # so the two scales returned by mx_to_block_mx_quant are swapped.
++                    weight_fwd, weight_scale_bwd_raw, weight_scale_fwd = mx_to_block_mx_quant(
++                        weight_mxfp4,
++                        weight_mxscale_mxfp4,
++                        dst_type=torch.float8_e4m3fn,
++                        x_type=float4_dtype(),
++                    )
++                    weight_bwd = weight_fwd.transpose(1, 2).contiguous()
++                    weight_scale_bwd = weight_scale_bwd_raw.transpose(1, 2)
++                else:
++                    weight_bwd_raw, weight_scale_bwd_raw, weight_fwd, weight_scale_fwd = dynamic_mx_quant_with_dual_axis(
++                        weight_3d, dst_type=config.get_key_dtype("weight")
++                    )
++                    weight_bwd = weight_bwd_raw.transpose(1, 2)
++                    weight_scale_bwd = weight_scale_bwd_raw.transpose(1, 2)
++            else:
++                weight_fwd, weight_scale_fwd = dynamic_mx_quant(weight_3d, axis=-2, dst_type=config.get_key_dtype("weight"))
++                weight_bwd = torch.empty(0, device=weight_unwrapped.device)
++                weight_scale_bwd = torch.empty(0, device=weight_unwrapped.device)
+ 
+     return mx_quant_grouped_matmul(
+         x,
+@@ -178,6 +181,8 @@ def mx_quant_group_gemm(
+         group_list_type,
+         weight_owner,
+         weight_attr,
++        config.dgrad,
++        config.wgrad,
+     )
+ 
+ 
+diff --git a/torchao_npu/patches/torchao/prototype/mx_formats/mxfp8_linear.py b/torchao_npu/patches/torchao/prototype/mx_formats/mxfp8_linear.py
+index 11b50f9..38373e6 100644
+--- a/torchao_npu/patches/torchao/prototype/mx_formats/mxfp8_linear.py
++++ b/torchao_npu/patches/torchao/prototype/mx_formats/mxfp8_linear.py
+@@ -80,6 +80,7 @@ def _patch_mxfp8_linear() -> None:
+         wgrad_with_hp: bool,
+         weight_owner=None,
+         quant_mode=None,
++        dgrad_with_hp: bool = False,
+     ) -> torch.Tensor:
+         del mxfp8_dim0_cast_kernel_choice, mxfp8_dim1_cast_kernel_choice
+ 
+@@ -124,6 +125,9 @@ def _patch_mxfp8_linear() -> None:
+         ctx.input_orig_shape = input_orig_shape
+         ctx.grad_elem_dtype = grad_elem_dtype
+         ctx.wgrad_with_hp = wgrad_with_hp
++        ctx.dgrad_with_hp = dgrad_with_hp
++        if dgrad_with_hp and quant_mode == "lp_ag":
++            raise ValueError("High precision dgrad requires jit_quant or plain weights.")
+ 
+         # ------------------------------------------------------------------
+         # Path-specific: quantize operands, compute forward output
+@@ -262,6 +266,8 @@ def _patch_mxfp8_linear() -> None:
+         # ------------------------------------------------------------------
+         if wgrad_with_hp:
+             saved_tensors.append(input_hp_2d)
++        if dgrad_with_hp:
++            saved_tensors.append(weight_hp)
+         ctx.save_for_backward(*saved_tensors)
+         return output.reshape(*input_orig_shape[:-1], output.shape[-1])
+ 
+@@ -320,14 +326,19 @@ def _patch_mxfp8_linear() -> None:
+                         weight_pq = weight_pq_saved
+ 
+                     weight_bwd, weight_scale_bwd = weight_pq.get_backward_pair()
+-                grad_input = mx_quant_matmul(
+-                    grad_fwd,
+-                    weight_bwd,
+-                    weight_scale_bwd,
+-                    pertoken_scale=grad_scale_fwd,
+-                    output_dtype=ori_dtype,
+-                    group_sizes=[1, 1, 32],
+-                ).reshape(ctx.input_orig_shape)
++                if ctx.dgrad_with_hp:
++                    grad_input = torch.mm(
++                        grad_output_hp_2d, saved_tensors[-1]
++                    ).reshape(ctx.input_orig_shape)
++                else:
++                    grad_input = mx_quant_matmul(
++                        grad_fwd,
++                        weight_bwd,
++                        weight_scale_bwd,
++                        pertoken_scale=grad_scale_fwd,
++                        output_dtype=ori_dtype,
++                        group_sizes=[1, 1, 32],
++                    ).reshape(ctx.input_orig_shape)
+ 
+             if ctx.needs_input_grad[1]:
+                 if ctx.wgrad_with_hp:
+@@ -359,14 +370,19 @@ def _patch_mxfp8_linear() -> None:
+                     scale_calculation_mode=ctx.scale_calculation_mode,
+                     return_packed_scale=True,
+                 )
+-                grad_input = torch._scaled_mm(
+-                    grad_di,
+-                    weight_bwd.t(),
+-                    scale_a=grad_scale_di,
+-                    scale_b=weight_scale_bwd.transpose(0, 1),
+-                    out_dtype=grad_output_hp.dtype,
+-                    use_fast_accum=False,
+-                ).reshape(ctx.input_orig_shape)
++                if ctx.dgrad_with_hp:
++                    grad_input = torch.mm(
++                        grad_output_hp_2d, saved_tensors[-1]
++                    ).reshape(ctx.input_orig_shape)
++                else:
++                    grad_input = torch._scaled_mm(
++                        grad_di,
++                        weight_bwd.t(),
++                        scale_a=grad_scale_di,
++                        scale_b=weight_scale_bwd.transpose(0, 1),
++                        out_dtype=grad_output_hp.dtype,
++                        use_fast_accum=False,
++                    ).reshape(ctx.input_orig_shape)
+ 
+             if ctx.needs_input_grad[1]:
+                 if ctx.wgrad_with_hp:
+@@ -402,7 +418,8 @@ def _patch_mxfp8_linear() -> None:
+             None,
+             None,
+             None,
+-        )
++            None,
++        )[:len(ctx.needs_input_grad)]
+ 
+     @classmethod
+     def _torch_function(cls, func, types, args, kwargs=None):

@@ -1,0 +1,36 @@
+engine_config:
+  parallel_plan:
+    sp_size: 2
+    ep_size: 4
+  freeze_policy:
+    vision_tower: true
+    multi_modal_projector: true
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: true
+  backend_config:
+    cpu_offload:
+      enabled: true
+      mode: optimizer
+      optimizer_memory_fraction: 0.5
+  moe:
+    aux_loss_coeff: 1e-6
+  mfu:
+    enabled: false
+  quantization:
+    enabled: false
+    backend: torchao_npu
+    format: hif8
+    linear: true
+    moe: true
+    dgrad: true
+    wgrad: true
+    include_fqns: []
+    exclude_fqns: []
+  loss_chunk:
+    enabled: true
+    chunk_size: 512
+  gbs: 2
+  ops:
+    overrides:
+      cross_entropy_loss: torch_cross_entropy_loss
