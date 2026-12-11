@@ -16,7 +16,7 @@ from triton.language.extra.cann.extension import sort as cann_sort
 
 @triton.jit
 def _argmax_lowest(values, ids, valid, SENTINEL: tl.constexpr):
-    maximum = tl.max(tl.where(valid, values, -9223372036854775807), axis=0)
+    maximum = tl.max(tl.where(valid, values, -2147483647), axis=0)
     selected = tl.min(tl.where(valid & (values == maximum), ids, SENTINEL), axis=0)
     return maximum, selected
 
@@ -48,14 +48,14 @@ def _histogram_kernel(
     offsets = tl.arange(0, ROUTE_TILE)
     start = program * ROUTES_PER_PROGRAM
     end = tl.minimum(start + ROUTES_PER_PROGRAM, NUM_ROUTES)
-    counts = tl.zeros((BLOCK_EXPERTS,), tl.int64)
+    counts = tl.zeros((BLOCK_EXPERTS,), tl.int32)
     for tile in range(start, end, ROUTE_TILE):
         positions = tile + offsets
         valid = positions < end
         ids = tl.load(routes + positions, mask=valid, other=0).to(tl.int32)
         # Triton 3.2 has no histogram mask; remove padding counted in bin zero.
         padding = tl.sum((~valid).to(tl.int32), axis=0)
-        counts += tl.histogram(ids, BLOCK_EXPERTS).to(tl.int64) - tl.where(experts == 0, padding, 0)
+        counts += tl.histogram(ids, BLOCK_EXPERTS).to(tl.int32) - tl.where(experts == 0, padding, 0)
     tl.store(histograms + program * NUM_EXPERTS + experts, counts, experts < NUM_EXPERTS)
 
 
@@ -74,7 +74,7 @@ def _totals_kernel(
     values = tl.load(
         counts + sources[:, None] * NUM_EXPERTS + experts[None, :],
         mask=valid, other=0,
-    ).to(tl.int64)
+    ).to(tl.int32)
     expert_totals = tl.sum(values, axis=0)
     tl.store(totals + experts, expert_totals, local < NUM_LOCAL_EXPERTS)
     tl.store(loads + owner, tl.sum(expert_totals, axis=0))
@@ -97,12 +97,12 @@ def _allocation_kernel(
     valid_local = local < NUM_LOCAL_EXPERTS
     native_totals = tl.load(
         totals + owner * NUM_LOCAL_EXPERTS + local, valid_local, other=0,
-    ).to(tl.int64)
-    rank_loads = tl.load(loads + ranks, valid_ranks, other=0).to(tl.int64)
+    ).to(tl.int32)
+    rank_loads = tl.load(loads + ranks, valid_ranks, other=0).to(tl.int32)
     total = tl.sum(rank_loads, axis=0)
-    targets = total // EP_SIZE + (ranks < total % EP_SIZE).to(tl.int64)
+    targets = total // EP_SIZE + (ranks < total % EP_SIZE).to(tl.int32)
     balances = tl.where(valid_ranks, rank_loads - targets, 0)
-    quotas = tl.zeros((BLOCK_EP,), tl.int64)
+    quotas = tl.zeros((BLOCK_EP,), tl.int32)
     step = 0
     # A receiver takes its entire deficit from one sender so its replicas fit.
     while (step < EP_SIZE) & (tl.max(balances, axis=0) > 0):
@@ -113,7 +113,7 @@ def _allocation_kernel(
         balances = tl.where(ranks == receiver, 0, balances)
         step += 1
 
-    # Ascend does not provide the int64 2D last-axis broadcast used by [L, EP].
+    # Ascend does not provide the 2D last-axis broadcast used by [L, EP].
     cells = tl.arange(0, BLOCK_LOCAL * BLOCK_EP)
     cell_experts = cells // BLOCK_EP
     cell_ranks = cells % BLOCK_EP
@@ -162,9 +162,9 @@ def _copies_kernel(
     valid_remote = (experts < NUM_EXPERTS) & ~native
     values = tl.load(
         allocations + experts * EP_SIZE + destination, valid_remote, other=-1,
-    ).to(tl.int64)
-    expert_slots = tl.full((BLOCK_EXPERTS,), -1, tl.int64)
-    copy_ids = tl.full((BLOCK_EXPERTS,), -1, tl.int64)
+    ).to(tl.int32)
+    expert_slots = tl.full((BLOCK_EXPERTS,), -1, tl.int32)
+    copy_ids = tl.full((BLOCK_EXPERTS,), -1, tl.int32)
     for slot in range(NUM_LOCAL_EXPERTS):
         maximum = tl.max(values, axis=0)
         expert = tl.max(tl.where(valid_remote & (values == maximum), experts, -1), axis=0)
@@ -227,13 +227,13 @@ def _remap_kernel(
         # Restore original lanes in the tile so the output store stays contiguous.
         original = packed % ROUTE_TILE
         earlier_in_tile = _sort_route_keys(original * ROUTE_TILE + (lanes - starts)) % ROUTE_TILE
-        ordinal = _gather_int64(running, ids) + earlier_in_tile.to(tl.int64)
+        ordinal = _gather_int32(running, ids) + earlier_in_tile
         destination = tl.zeros((ROUTE_TILE,), tl.int32)
         for bit in tl.static_range(LOG_EP - 1, -1, -1):
             probe = destination + (1 << bit)
             boundary = tl.load(
                 boundaries + ids * EP_SIZE + probe - 1,
-                valid & (probe < EP_SIZE), other=9223372036854775807,
+                valid & (probe < EP_SIZE), other=2147483647,
             )
             destination = tl.where(boundary <= ordinal, probe, destination)
         remote = valid & (destination != ids // NUM_LOCAL_EXPERTS)
@@ -243,7 +243,7 @@ def _remap_kernel(
         )
         tl.store(mapped + positions, runtime, valid)
         padding = tl.sum((~valid).to(tl.int32), axis=0)
-        running += tl.histogram(ids, BLOCK_EXPERTS).to(tl.int64) - tl.where(experts == 0, padding, 0)
+        running += tl.histogram(ids, BLOCK_EXPERTS).to(tl.int32) - tl.where(experts == 0, padding, 0)
 
 
 @triton.jit(do_not_specialize=["rank"])
@@ -257,12 +257,12 @@ def _publish_histograms_kernel(
     offsets = tl.where(valid, experts, 0)
     counts = tl.load(local_counts + offsets, valid, other=0)
     bases = peer_ptrs.to(tl.pointer_type(tl.int64))
-    window = tl.load(bases + peer).to(tl.pointer_type(tl.int64))
+    window = tl.load(bases + peer).to(tl.pointer_type(tl.int32))
     tl.store(window + rank * NUM_EXPERTS + offsets, counts, valid)
 
 
 def _allocate_scratch(num_experts: int, ep_size: int, device: torch.device) -> dict[str, torch.Tensor]:
-    """Allocate persistent views of the staged kernels' int64 scratch arena."""
+    """Allocate persistent views of the staged kernels' int32 scratch arena."""
     shapes = {
         "program_histogram": (32, num_experts),
         "tokens_per_expert": (num_experts,),
@@ -276,7 +276,7 @@ def _allocate_scratch(num_experts: int, ep_size: int, device: torch.device) -> d
     sizes = [prod(shape) for shape in shapes.values()]
     # An evaluation warmup may allocate scratch needed by later training forwards.
     with torch.inference_mode(False):
-        arena = torch.empty(sum(sizes), dtype=torch.int64, device=device)
+        arena = torch.empty(sum(sizes), dtype=torch.int32, device=device)
         return {
             name: section.view(shape)
             for (name, shape), section in zip(shapes.items(), arena.split(sizes), strict=True)
@@ -298,7 +298,7 @@ def _place_routes(
     allocations = scratch["allocation"]
     boundaries = scratch["destination_boundaries"]
     slots = scratch["virtual_expert_slots"]
-    copies = torch.empty((ep_size, num_local_experts), dtype=torch.int64, device=counts.device)
+    copies = torch.empty((ep_size, num_local_experts), dtype=torch.int32, device=counts.device)
     _totals_kernel[(ep_size,)](
         counts, totals, loads, prefixes, ep_size, num_experts, num_local_experts,
         block_ep, block_local,
@@ -322,9 +322,16 @@ def launch_virtual_expert_planner(
         workspace.scratch = _allocate_scratch(num_experts, ep_size, workspace.gathered_counts.device)
     scratch = workspace.scratch
     rank = workspace.rank
-    routes = top_indices.contiguous()
+    routes = top_indices.to(torch.int32).contiguous()
     num_routes = routes.numel()
-    route_tile = 512
+    if num_routes * ep_size > 2147483647:
+        raise RuntimeError(
+            "Virtual-expert planner int32 metadata supports at most "
+            "INT32_MAX global routes; reduce tokens * topk or run with a "
+            "smaller expert-parallel group."
+        )
+    # 2048 gives the best _remap throughput and still fits UB (4096 overflows).
+    route_tile = 2048
     # Keep reduction shapes fixed so changing token counts reuses the kernels.
     histograms = scratch["program_histogram"]
     num_programs = histograms.shape[0]
@@ -346,7 +353,7 @@ def launch_virtual_expert_planner(
     )
     handle.barrier()
     _, copies, boundaries, slots, prefixes = _place_routes(gathered, scratch)
-    mapped = torch.empty(top_indices.shape, dtype=torch.int64, device=routes.device)
+    mapped = torch.empty(top_indices.shape, dtype=torch.int32, device=routes.device)
     if num_routes:
         _remap_kernel[(num_programs,)](
             routes, histograms, prefixes, boundaries, slots, mapped,

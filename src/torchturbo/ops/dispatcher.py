@@ -852,8 +852,9 @@ class OpDispatcher:
         ep_group: dist.ProcessGroup,
         num_local_experts: int,
         router_topk: int,
-        expert_indices: torch.Tensor | None = None,
         *,
+        expert_indices: torch.Tensor | None = None,
+        dtoh_stream: object | None = None,
         impl: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, HybridEPHandle]:
         """Permute tokens, exchange across EP, and sort by local expert.
@@ -873,6 +874,8 @@ class OpDispatcher:
             router_topk: Number of experts selected per token.
             expert_indices: Top-k expert IDs for full-width probabilities.
                 May also supply cached IDs for a boolean routing mask.
+            dtoh_stream: Optional caller-owned side stream for async
+                device-to-host metadata copies before the dispatch communication.
             impl: Optional explicit implementation name.
 
         Returns:
@@ -887,6 +890,7 @@ class OpDispatcher:
             num_local_experts,
             router_topk,
             expert_indices=expert_indices,
+            dtoh_stream=dtoh_stream,
             impl=impl,
         )
 

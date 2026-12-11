@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 from torchturbo.ops import ops
 from torchturbo.ops.moe import HybridEPHandle, MoEPermutation, get_expert_indices
-from torchturbo.runtime import get_device_runtime
+from torchturbo.runtime import TurboDevice, get_device_runtime
 
 from ..comm.comm import all_to_all, gather_from_sequence_parallel_region
 from .moe_config import MoEConfig
@@ -267,9 +267,12 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             if on_side_stream:
                 self.dtoh_stream.wait_stream(current_stream)
             with self.device_runtime.stream(self.dtoh_stream):
-                self.tokens_per_expert = maybe_move_tensor_to_cpu(
-                    self.tokens_per_expert, record_stream=on_side_stream,
-                )
+                # CUDA grouped matmuls read host counts; other backends keep
+                # them on device.
+                if self.device_runtime.turbo_device is TurboDevice.CUDA:
+                    self.tokens_per_expert = maybe_move_tensor_to_cpu(
+                        self.tokens_per_expert, record_stream=on_side_stream,
+                    )
                 self.input_splits = maybe_move_tensor_to_cpu(
                     self.input_splits, as_numpy=True, record_stream=on_side_stream,
                 )
@@ -288,7 +291,6 @@ class _DispatchManager(ABC):
         self,
         routing_map: torch.Tensor,
         probs: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
     ) -> None:
         """Set up metadata of routing_map and probs."""
         raise NotImplementedError
@@ -339,12 +341,14 @@ class _HybridEPManager(_DispatchManager):
         num_experts: int,
         config: MoEConfig,
         router_topk: int | None = None,
+        dtoh_stream: object | None = None,
     ) -> None:
         self.group = group
         self.num_local_experts = num_local_experts
         self.num_experts = num_experts
         self.router_topk = router_topk if router_topk is not None else config.moe_router_topk
         self.config = config
+        self.dtoh_stream = dtoh_stream
 
         self.routing_map: torch.Tensor | None = None
         self.topk_idx: torch.Tensor | None = None
@@ -357,24 +361,9 @@ class _HybridEPManager(_DispatchManager):
         self,
         routing_map: torch.Tensor,
         probs: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
     ) -> None:
         num_tokens = routing_map.shape[0]
         probs = probs.reshape(num_tokens, self.num_experts)
-        if padding_mask is not None:
-            padding_rows = padding_mask.reshape(-1).bool()
-            assert padding_rows.shape[0] == num_tokens, (
-                f"padding_mask has {padding_rows.shape[0]} tokens, routing_map has {num_tokens}"
-            )
-            probs = probs.masked_fill(padding_rows.unsqueeze(-1), 0)
-            if routing_map.dtype == torch.bool:
-                routing_map = routing_map.reshape(num_tokens, self.num_experts) & (
-                    ~padding_rows
-                ).unsqueeze(-1)
-            else:
-                routing_map = routing_map.reshape(num_tokens, self.router_topk).masked_fill(
-                    padding_rows.unsqueeze(-1), -1
-                )
 
         if routing_map.dtype == torch.bool:
             self.routing_map = routing_map.reshape(num_tokens, self.num_experts)
@@ -394,6 +383,7 @@ class _HybridEPManager(_DispatchManager):
             ops.hybrid_ep_dispatch(
                 hidden_states, self.routing_map, self.token_probs, self.group,
                 self.num_local_experts, self.router_topk, expert_indices=self.topk_idx,
+                dtoh_stream=self.dtoh_stream,
             )
         )
         return dispatched_hidden
@@ -432,6 +422,7 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
         num_experts: int,
         config: MoEConfig,
         router_topk: int | None = None,
+        dtoh_stream: object | None = None,
     ) -> None:
         router_topk = router_topk if router_topk is not None else config.moe_router_topk
         self.initialize_virtual_expert_load_balancer(
@@ -448,13 +439,13 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             num_experts=self.ep_size * self.num_runtime_experts,
             config=config,
             router_topk=router_topk,
+            dtoh_stream=dtoh_stream,
         )
 
     def setup_metadata(
         self,
         routing_map: torch.Tensor,
         probs: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
     ) -> None:
         """Consume compact router metadata and start the planner and weight push."""
         if (
@@ -464,11 +455,7 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             or probs.shape != routing_map.shape
         ):
             raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
-        top_indices = routing_map.long()
-        if padding_mask is not None:
-            if padding_mask.numel() != routing_map.shape[0]:
-                raise ValueError("MoonEP padding_mask must contain one entry per token.")
-            probs = probs.masked_fill(padding_mask.reshape(-1, 1).bool(), 0)
+        top_indices = routing_map.to(torch.int32)
         self.token_probs = probs
         self.plan_dispatch(top_indices)
 
@@ -521,6 +508,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
         self.hidden_shape: torch.Size | None = None
+
+        self.device_runtime = get_device_runtime()
+        self.dtoh_stream = self.device_runtime.new_stream()
+
         manager_cls = (
             _VirtualExpertHybridEPManager
             if self.config.moe_virtual_expert_load_balance
@@ -531,6 +522,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             num_local_experts=num_local_experts,
             num_experts=config.num_moe_experts,
             config=config,
+            dtoh_stream=self.dtoh_stream,
         )
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -549,11 +541,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         hidden_states: torch.Tensor,
         routing_map: torch.Tensor,
         probs: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
-        self._comm_manager.setup_metadata(routing_map, probs, padding_mask=padding_mask)
+        self._comm_manager.setup_metadata(routing_map, probs)
         return hidden_states, self._comm_manager.token_probs
 
     def token_dispatch(
