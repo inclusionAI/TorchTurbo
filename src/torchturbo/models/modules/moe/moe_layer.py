@@ -186,7 +186,6 @@ class MoELayer(BaseMoELayer):
             if self.config.moe_token_dispatcher_type == "flex":
                 expert_tokens, expert_probs = dispatcher.dispatch_preprocess(
                     hidden_states, routing_map, probs,
-                    padding_mask=self._runtime_inputs.padding_mask,
                 )
             else:
                 expert_tokens, expert_probs = dispatcher.dispatch_preprocess(

@@ -60,6 +60,11 @@ class VirtualExpertPlan:
     # The FC layers whose reduction was launched in the backward.
     started: set[int] = field(default_factory=set)
     ready: object | None = None
+    # This rank's replica slots receiving tokens this step (the old
+    # ``counts[num_owned:].count_nonzero()``), staged to a pinned scalar on
+    # the planner stream before ``ready`` so expert time reads it without a
+    # count readback.
+    num_replicas: torch.Tensor | None = None
 
 
 def plan_virtual_expert_routes(
@@ -69,8 +74,18 @@ def plan_virtual_expert_routes(
     if top_indices.dim() != 2 or top_indices.dtype not in (torch.int32, torch.int64):
         raise ValueError("Virtual-expert planner takes int32/int64 [num_tokens, topk] expert ids.")
     assert alignment == 1, "Virtual experts currently require alignment == 1."
+    virtual_experts, copies = ops.plan_virtual_expert_routes(
+        top_indices.contiguous(), workspace=workspace,
+    )
+    # Placement fully determines this rank's active-replica count; stage it
+    # host-side on the planner stream (pinned, or the D2H would block the
+    # host) so expert wgrad trims its group list without a count readback.
+    num_replicas = torch.empty((), dtype=torch.int32, pin_memory=True)
+    num_replicas.copy_(
+        (copies[workspace.rank] >= 0).sum().to(torch.int32), non_blocking=True,
+    )
     return VirtualExpertPlan(
-        *ops.plan_virtual_expert_routes(top_indices.contiguous(), workspace=workspace)
+        virtual_experts, copies, num_replicas=num_replicas,
     )
 
 

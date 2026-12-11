@@ -18,6 +18,7 @@ from .grouped_linear import grouped_linear
 from .moe_config import MoEConfig
 from torchturbo.ops import ops
 from torchturbo.logging import get_logger
+from torchturbo.runtime import TurboDevice, get_device_runtime
 
 if TYPE_CHECKING:
     from torchturbo.engine.optimizers import MuonParameterSpec
@@ -232,13 +233,16 @@ class GroupedMLP(torch.nn.Module):
                 virtual_experts._on_grouped_wgrad_ready(fc_layer, dw)
 
             def project(hidden, counts):
-                # HybridEP's host counts list the occupied replica slots first.
-                num_replicas = int(counts[num_owned:].count_nonzero())
+                # The planner staged this rank's active-replica count host-side
+                # behind the plan's ready event, so no count readback is needed.
+                plan = load_balancer._plan
+                num_replicas = plan.num_replicas if plan is not None else None
+                wgrad_counts = counts if num_replicas is None else counts[:num_owned + int(num_replicas)]
                 return forward(
                     hidden,
                     counts,
                     weight=(native, storage.slot_weight_view(fc_layer)),
-                    wgrad_counts=counts[:num_owned + num_replicas],
+                    wgrad_counts=wgrad_counts,
                     wgrad_store=store_wgrad,
                 )
 
@@ -256,7 +260,14 @@ class GroupedMLP(torch.nn.Module):
         """Apply routing probabilities inside each expert before its second linear."""
         hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
         # CUDA grouped_gemm reads host splits, including during checkpoint replay.
-        if isinstance(counts, torch.Tensor) and counts.is_cuda:
+        # Under transfer_to_npu both `is_cuda` and `torch.cuda.is_available()`
+        # report True for NPU, so only the selected runtime's own device kind is
+        # a reliable discriminator; the NPU grouped matmul keeps counts on device.
+        if (
+            isinstance(counts, torch.Tensor)
+            and counts.is_cuda
+            and get_device_runtime().turbo_device is TurboDevice.CUDA
+        ):
             counts = counts.cpu()
         manager = self._load_balancer
         if manager is not None:
