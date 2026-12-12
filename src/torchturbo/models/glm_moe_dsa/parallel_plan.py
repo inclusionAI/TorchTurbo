@@ -27,6 +27,7 @@ def _replace_moe_only(
         num_moe_experts=hf_config.n_routed_experts,
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance

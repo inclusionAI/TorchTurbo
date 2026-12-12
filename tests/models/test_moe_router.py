@@ -86,9 +86,15 @@ def test_flex_router_metadata_and_training_losses(hash_routing, virtual):
     padding = torch.tensor([[True, False, False], [False, True, False]])
     probs, routes, indices, _ = router(inputs, ids, padding)
     dense, ref_map, ref_indices, _ = reference(ref_inputs, ids, padding)
-    expected = dense.gather(1, ref_indices) if virtual else dense
-    torch.testing.assert_close(routes, ref_indices if virtual else ref_map)
-    torch.testing.assert_close(indices, ref_indices)
+    if virtual:
+        # Compact routes keep top-k slot order. The dense reference sorts by expert ID.
+        torch.testing.assert_close(routes, indices)
+        torch.testing.assert_close(indices.sort(dim=-1).values, ref_indices)
+        expected = dense.gather(1, indices)
+    else:
+        torch.testing.assert_close(routes, ref_map)
+        torch.testing.assert_close(indices, ref_indices)
+        expected = dense
     torch.testing.assert_close(probs, expected)
     if not hash_routing:
         torch.testing.assert_close(router.local_tokens_per_expert, reference.local_tokens_per_expert)

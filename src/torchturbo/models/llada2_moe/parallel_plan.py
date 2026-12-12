@@ -27,6 +27,7 @@ def _replace_llada2_moe_only(
         ep_size=ep_size,
         num_moe_experts=hf_config.num_experts,
         params_dtype=hf_config.torch_dtype,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
