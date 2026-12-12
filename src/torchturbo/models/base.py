@@ -244,6 +244,21 @@ class TurboModel:
             "implement get_flops_class(self) to enable MFU/HFU logging."
         )
 
+    def get_cost_profile(self) -> Optional[dict[str, float]]:
+        """Cost hints consumed by DP rebalance scoring (the ``hybrid`` cost model).
+
+        Keys name the weights of the hybrid pack score
+        ``alpha * sum(len^2) + beta * sum(len) + gamma * segment_count``:
+        ``alpha`` scales the quadratic FA/MLA attention term, ``beta`` the
+        linear token term (KDA/GDN linear attention, fixed-width sparse
+        attention such as local window or constant top-k, and FFN), and
+        ``gamma`` the fixed overhead added per packed segment. The default
+        returns no hints, so the engine keeps its built-in weights; models
+        that know their own cost mix override this with architecture-specific
+        values (``None`` entries are ignored by the consumer).
+        """
+        return {}
+
     @staticmethod
     def _force_config_dtype_float32(config: Any) -> dict[str, Any]:
         state: dict[str, Any] = {}
