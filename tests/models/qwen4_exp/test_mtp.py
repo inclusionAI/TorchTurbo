@@ -8,11 +8,7 @@ from torch.nn import functional as F
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
-from torchturbo.models.qwen4_exp.model import (
-    TurboQwen4ExpForConditionalGeneration,
-    _forward_mtp,
-    _prepare_mtp_inputs,
-)
+from torchturbo.models.qwen4_exp.model import TurboQwen4ExpForConditionalGeneration
 from torchturbo.models.qwen4_exp.modeling_qwen4_exp import MtpLayerHC
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -59,8 +55,11 @@ def test_mtp_keeps_checkpoint_parameter_names(model):
 
 def test_mtp_inputs_shift_before_sp_slicing(model, monkeypatch):
     batch = _batch()
-    inputs = batch["input_ids"], batch["position_ids"], batch["cu_seq_lens_q"]
-    full = _prepare_mtp_inputs(model, *inputs)
+    inputs = (
+        batch["input_ids"], batch["position_ids"], batch["cu_seq_lens_q"],
+        model.config.text_config.pad_token_id or 0,
+    )
+    full = model._mtp_forwarder._prepare_mtp_inputs(*inputs)
     next_ids, next_positions, valid = full
     # Row 3 ends a packed sample. Row 4 needs the first token on SP rank 1.
     assert not valid[0, 3] and valid[0, 4]
@@ -73,11 +72,11 @@ def test_mtp_inputs_shift_before_sp_slicing(model, monkeypatch):
     for rank, owner in enumerate(owners):
         owner.on_parallelized({"sp": {"sp_group": group, "sp_size": 2, "sp_rank": rank}})
     for owner, shard in zip(owners, (slice(0, 5), slice(5, 10)), strict=True):
-        torch.testing.assert_close(_prepare_mtp_inputs(owner, *inputs), tuple(x[..., shard] for x in full))
+        torch.testing.assert_close(owner._mtp_forwarder._prepare_mtp_inputs(*inputs), tuple(x[..., shard] for x in full))
 
     model.on_parallelized({"sp": {"sp_group": None, "sp_size": 1, "sp_rank": 0}})
-    torch.testing.assert_close(_prepare_mtp_inputs(model, *inputs), full)
-    torch.testing.assert_close(_prepare_mtp_inputs(owners[1], *inputs), tuple(x[..., 5:] for x in full))
+    torch.testing.assert_close(model._mtp_forwarder._prepare_mtp_inputs(*inputs), full)
+    torch.testing.assert_close(owners[1]._mtp_forwarder._prepare_mtp_inputs(*inputs), tuple(x[..., 5:] for x in full))
 
 
 def test_hf_hc_fusion_and_shifted_mrope(model):
@@ -97,7 +96,7 @@ def test_hf_hc_fusion_and_shifted_mrope(model):
         draft.register_forward_pre_hook(lambda _layer, args: layer_inputs.append(args)),
         draft.layers[0].register_forward_pre_hook(capture_block, with_kwargs=True),
     ):
-        _forward_mtp(
+        model._mtp_forwarder._forward_mtp(
             model, hc.flatten(-2), batch["input_ids"], batch["position_ids"],
             cu_seq_lens_q=batch["cu_seq_lens_q"], cu_seq_lens_k=batch["cu_seq_lens_k"],
         )

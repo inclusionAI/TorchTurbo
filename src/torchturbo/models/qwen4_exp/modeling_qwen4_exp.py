@@ -2467,7 +2467,6 @@ class Qwen4ExpCausalLMOutputWithPast(CausalLMOutputWithPast):
 
 class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
-    _mtp_sp: tuple[torch.distributed.ProcessGroup, int] | None = None
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
     _tp_plan = {"lm_head": "colwise_gather_output"}
@@ -2480,6 +2479,9 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.mtp = None
         if config.num_nextn_predict_layers:
+            from .model import Qwen4ExpMTPForwarder
+
+            self._mtp_forwarder = Qwen4ExpMTPForwarder()
             mtp_config = copy(config.text_config)
             mtp_config.num_hidden_layers = 1
             mtp_config.layer_types = ["full_attention"]
@@ -2607,9 +2609,9 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
         mtp_logits = None
         if run_mtp:
-            from .model import _forward_mtp
-
-            draft = _forward_mtp(self, outputs.mtp_hidden_state, input_ids, outputs.mtp_position_ids, **kwargs)
+            draft = self._mtp_forwarder._forward_mtp(
+                self, outputs.mtp_hidden_state, input_ids, outputs.mtp_position_ids, **kwargs,
+            )
             mtp_logits = [self.lm_head(draft[:, slice_indices, :])]
 
         loss = None
