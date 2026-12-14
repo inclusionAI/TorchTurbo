@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 from torchturbo.ops import ops
 from torchturbo.ops.moe import HybridEPHandle, MoEPermutation, get_expert_indices
-from torchturbo.runtime import TurboDevice, get_device_runtime
+from torchturbo.runtime import get_device_runtime
 
 from ..comm.comm import all_to_all, gather_from_sequence_parallel_region
 from .moe_config import MoEConfig
@@ -265,7 +265,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             with self.device_runtime.stream(self.dtoh_stream):
                 # CUDA grouped matmuls read host counts; other backends keep
                 # them on device.
-                if self.device_runtime.turbo_device is TurboDevice.CUDA:
+                if self.tokens_per_expert.is_cuda:
                     self.tokens_per_expert = maybe_move_tensor_to_cpu(
                         self.tokens_per_expert, record_stream=on_side_stream,
                     )

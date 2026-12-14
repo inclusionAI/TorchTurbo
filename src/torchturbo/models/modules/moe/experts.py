@@ -18,7 +18,6 @@ from .grouped_linear import grouped_linear
 from .moe_config import MoEConfig
 from torchturbo.ops import ops
 from torchturbo.logging import get_logger
-from torchturbo.runtime import TurboDevice, get_device_runtime
 
 if TYPE_CHECKING:
     from torchturbo.engine.optimizers import MuonParameterSpec
@@ -262,14 +261,7 @@ class GroupedMLP(torch.nn.Module):
         """Apply routing probabilities inside each expert before its second linear."""
         hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
         # CUDA grouped_gemm reads host splits, including during checkpoint replay.
-        # Under transfer_to_npu both `is_cuda` and `torch.cuda.is_available()`
-        # report True for NPU, so only the selected runtime's own device kind is
-        # a reliable discriminator; the NPU grouped matmul keeps counts on device.
-        if (
-            isinstance(counts, torch.Tensor)
-            and counts.is_cuda
-            and get_device_runtime().turbo_device is TurboDevice.CUDA
-        ):
+        if isinstance(counts, torch.Tensor) and counts.is_cuda:
             counts = counts.cpu()
         manager = self._load_balancer
         if manager is not None:
