@@ -203,7 +203,7 @@ def test_activation_checkpointing_rejects_nested_targets():
 
 
 def test_compress_fqn_runs_groups_specs_across_dfs_order():
-    from torchturbo.parallel.fsdp import _compress_fqn_runs
+    from torchturbo.parallel.fsdp import _ResolvedFSDPPlan
 
     summary_ac = {"activation_checkpoint": True}
     summary_mlp = {"activation_checkpoint": False}
@@ -216,7 +216,7 @@ def test_compress_fqn_runs_groups_specs_across_dfs_order():
         ("model.layers.10.mlp", summary_mlp),
     ]
 
-    lines = _compress_fqn_runs(entries)
+    lines = _ResolvedFSDPPlan._compress_fqn_runs(entries)
 
     assert lines == [
         f"model.layers.[0~1], model.layers.10 -> {summary_ac}",
