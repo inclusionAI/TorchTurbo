@@ -232,13 +232,10 @@ class GroupedMLP(torch.nn.Module):
                 virtual_experts._on_grouped_wgrad_ready(fc_layer, dw)
 
             def project(hidden, counts):
-                # The planner staged this count host-side behind its ready
-                # event; wait for that event before reading the scalar.
+                # The planner staged num_replicas host-side behind plan.ready.
                 plan = load_balancer._plan
-                if plan is not None and plan.ready is not None:
-                    plan.ready.synchronize()
-                num_replicas = plan.num_replicas if plan is not None else None
-                wgrad_counts = counts if num_replicas is None else counts[:num_owned + int(num_replicas)]
+                plan.ready.synchronize()
+                wgrad_counts = counts[:num_owned + int(plan.num_replicas)]
                 return forward(
                     hidden,
                     counts,
