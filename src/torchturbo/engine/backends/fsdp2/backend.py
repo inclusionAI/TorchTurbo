@@ -42,6 +42,7 @@ from torchturbo.models.modules.lm_head import LMHead
 from torchturbo.models.modules.loss import chunk_loss, logits_loss
 from torchturbo.models.modules.vision import register_vision_balance
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
+from torchturbo.parallel.fsdp import _ResolvedFSDPPlan
 from torchturbo.runtime import CommPattern, DeviceRuntime
 from torchturbo.utils.torch_utils import torch_version
 
@@ -81,12 +82,6 @@ class _FSDPUnit:
     modules: list[nn.Module]
     mesh: Any
     reshard_after_forward: bool | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _ResolvedFSDPPlan:
-    modules: Mapping[str, FSDPPlanSpec]
-    parameters: Mapping[str, FSDPPlanSpec]
 
 
 def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
@@ -448,11 +443,12 @@ class FSDP2Backend(BaseBackend):
                 unmatched_user_patterns,
             )
 
-        default_plan.log_effective_plan(modules, logger=logger)
-        return _ResolvedFSDPPlan(
+        resolved = _ResolvedFSDPPlan(
             modules=MappingProxyType(modules),
             parameters=MappingProxyType(parameters),
         )
+        resolved.log_effective_plan(logger=logger)
+        return resolved
 
     def _register_no_shard_params_grad_sync(self, model: nn.Module) -> None:
         """Synchronize gradients for ``no_shard`` parameters.
