@@ -1271,12 +1271,21 @@ class TorchTurboEngine:
             Callable[[Any, dict[str, Any], float], torch.Tensor]
         ] = None,
     ) -> None:
-        """Run packed-token forward and optional backward over micro-batches."""
+        """Run packed-token forward and optional backward over micro-batches.
+
+        ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
+        each packed micro-batch (matching its ``Callable[..., torch.Tensor]``
+        contract).
+        """
 
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before forward_backward_batch().")
 
-        total_loss_weight = self._compute_total_loss_weight(mb_list, device)
+        mb_weights = [
+            loss_weight_fn(get_packed_mb_orig(mb_item)).detach()
+            for mb_item in mb_list
+        ]
+        total_loss_weight = self._compute_total_loss_weight(mb_weights, device=device)
         loss_multiplier = self._get_loss_multiplier()
 
         for mb_idx, mb_item in enumerate(mb_list):
@@ -1303,10 +1312,9 @@ class TorchTurboEngine:
 
             scaled_policy_loss = self._scale_loss(
                 loss,
-                ctx,
+                mb_weights[mb_idx],
                 total_loss_weight,
                 loss_multiplier,
-                loss_weight_fn,
             )
             total_loss = scaled_policy_loss
 
@@ -1410,34 +1418,31 @@ class TorchTurboEngine:
     def _scale_loss(
         self,
         loss: torch.Tensor,
-        ctx: Any,
+        weight: torch.Tensor,
         total_loss_weight: torch.Tensor,
         loss_multiplier: float,
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
     ) -> torch.Tensor:
-        loss_scale = loss_weight_fn(ctx["mb_input"]) / total_loss_weight * loss_multiplier
+        weight = weight.detach().to(
+            device=total_loss_weight.device,
+            dtype=total_loss_weight.dtype,
+        )
+        loss_scale = (weight / total_loss_weight * loss_multiplier).to(
+            device=loss.device,
+        )
         return loss * loss_scale
 
     def _compute_total_loss_weight(
         self,
-        mb_list: list[Any],
+        mb_weights: list[torch.Tensor],
         device: Optional[torch.device] = None,
     ) -> torch.Tensor:
-        sp_info = self.get_sp_info()
-        sp_size = int(sp_info.get("sp_size", 1))
+        total = torch.tensor(0.0, device=device, dtype=torch.float32)
 
-        total = torch.tensor(0.0, device=device)
-
-        for mb_item in mb_list:
-            mb = get_packed_mb_orig(mb_item)
-            if "ppo_loss_mask" in mb:
-                total += mb["ppo_loss_mask"].float().sum()
-            else:
-                if "input_ids" in mb:
-                    local_tokens = float(mb["input_ids"].numel())
-                    if sp_size > 1:
-                        local_tokens *= sp_size
-                    total += local_tokens
+        for weight in mb_weights:
+            weight = weight.detach()
+            if device is None and total.device != weight.device:
+                total = total.to(device=weight.device)
+            total = total + weight.to(device=total.device, dtype=total.dtype)
 
         dp_info = self.get_dp_info()
         dp_group = dp_info.get("dp_group")
@@ -1446,15 +1451,11 @@ class TorchTurboEngine:
             self._sync_device()
             dist.all_reduce(total, op=dist.ReduceOp.SUM, group=dp_group)
             dist.barrier(group=dp_group)
-        return total.clamp(min=1.0)
+        return torch.where(total > 0, total, torch.ones_like(total))
 
     def _get_loss_multiplier(self) -> float:
-        sp_info = self.get_sp_info()
         dp_info = self.get_dp_info()
-        sp_size = int(sp_info.get("sp_size", 1))
         dp_size = int(dp_info.get("dp_size", 1))
-        if sp_size > 1:
-            return float(dp_size) / float(sp_size)
         return float(dp_size)
 
     def _backward_loss(self, loss: torch.Tensor) -> None:
