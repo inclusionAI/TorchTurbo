@@ -55,12 +55,22 @@ class CpuRuntime(DeviceRuntime):
         )
 
     def stream(self, stream=None):
-        return nullcontext()
+        if stream is None:
+            return nullcontext()
+        return torch.cpu.stream(stream)
 
     def current_stream(self):
-        return None
+        return torch.cpu.current_stream()
 
     def new_stream(self, priority: int = 0):
+        return torch.cpu.Stream()
+
+    def synchronize_stream(self, stream) -> None:
+        # CPU work is ordered on the process; nothing to wait on.
+        return None
+
+    def record_stream(self, tensor: torch.Tensor, stream) -> None:
+        # CPU tensors cannot migrate between streams; ordering is sequential.
         return None
 
     def manual_seed_all(self, seed: int) -> None:

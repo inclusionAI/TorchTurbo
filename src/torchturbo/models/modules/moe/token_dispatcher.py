@@ -259,11 +259,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
     def _maybe_dtoh_and_synchronize(self, point: str) -> None:
         if point == "before_permutation_1":
             current_stream = self.device_runtime.current_stream()
-            on_side_stream = (
-                current_stream is not None
-                and self.dtoh_stream is not None
-                and current_stream != self.dtoh_stream
-            )
+            on_side_stream = current_stream != self.dtoh_stream
             if on_side_stream:
                 self.dtoh_stream.wait_stream(current_stream)
             with self.device_runtime.stream(self.dtoh_stream):
@@ -340,8 +336,8 @@ class _HybridEPManager(_DispatchManager):
         num_local_experts: int,
         num_experts: int,
         config: MoEConfig,
+        dtoh_stream: object,
         router_topk: int | None = None,
-        dtoh_stream: object | None = None,
     ) -> None:
         self.group = group
         self.num_local_experts = num_local_experts
@@ -421,8 +417,8 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
         num_local_experts: int,
         num_experts: int,
         config: MoEConfig,
+        dtoh_stream: object,
         router_topk: int | None = None,
-        dtoh_stream: object | None = None,
     ) -> None:
         router_topk = router_topk if router_topk is not None else config.moe_router_topk
         self.initialize_virtual_expert_load_balancer(

@@ -30,22 +30,22 @@ class NpuShmemVirtualExpertWeightExchange(OpImpl):
 
     def __call__(
         self,
-        fc1_ptrs: torch.Tensor,
-        fc2_ptrs: torch.Tensor,
+        fc1_bank: torch.Tensor,
+        fc2_bank: torch.Tensor,
         context: torch.Tensor,
         *,
         ep_group: dist.ProcessGroup | None = None,
         out: tuple[torch.Tensor, torch.Tensor],
         buffer_handle: object,
-        ptr_dtype: torch.dtype,
+        dtype: torch.dtype,
     ) -> None:
         """Push both FCs' native weight banks into peer replica slots."""
         from ._kernels.virtual_expert_weights import push_weights
 
         count = context.size(1)
-        for bank, slots in zip((fc1_ptrs, fc2_ptrs), out, strict=True):
+        for bank, slots in zip((fc1_bank, fc2_bank), out, strict=True):
             if (
-                bank.dtype != ptr_dtype
+                bank.dtype != dtype
                 or bank.device != slots.device
                 or bank.size(0) != count
                 or bank.shape[1:] != slots.shape[1:]
@@ -64,11 +64,11 @@ class NpuShmemVirtualExpertWeightExchange(OpImpl):
         rank = dist.get_rank(ep_group) if copies.size(0) > 1 else 0
         stream = torch.npu.current_stream()
         copies.record_stream(stream)
-        fc1_ptrs.record_stream(stream)
-        fc2_ptrs.record_stream(stream)
+        fc1_bank.record_stream(stream)
+        fc2_bank.record_stream(stream)
         buffer_handle.barrier()
         push_weights(
-            fc1_ptrs, fc2_ptrs, copies, buffer_handle.buffer_ptrs_dev, rank,
-            elements=tuple(slots.shape[1:].numel() for slots in out), dtype=ptr_dtype,
+            fc1_bank, fc2_bank, copies, buffer_handle.buffer_ptrs_dev, rank,
+            elements=tuple(slots.shape[1:].numel() for slots in out), dtype=dtype,
         )
         buffer_handle.barrier()

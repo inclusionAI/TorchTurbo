@@ -16,7 +16,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 from torchturbo.models.modules.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime import get_device_runtime
@@ -72,7 +72,7 @@ def mirrored_ep(edp_mesh, monkeypatch):
         VirtualExpertLoadBalancer.finalize()
 
 
-def _reference(tokens, state, padding):
+def _reference(tokens, state):
     fc1 = state["experts.fc1_linear.weight"].reshape(2, 2, 3)
     fc2 = state["experts.fc2_linear.weight"].reshape(2, 3, 2)
     all_outputs = torch.stack([F.gelu(tokens @ w1) @ w2 for w1, w2 in zip(fc1, fc2)], dim=-2)
@@ -80,21 +80,18 @@ def _reference(tokens, state, padding):
     scores, ids = logits.topk(2, dim=-1)
     # Logical experts 2 and 3 have the same weights as 0 and 1 on the mirrored peer.
     indices = (ids % 2).unsqueeze(-1).expand_as(all_outputs)
-    output = (all_outputs.gather(-2, indices) * scores.softmax(-1).unsqueeze(-1)).sum(-2)
-    return output.masked_fill(padding.unsqueeze(-1), 0)
+    return (all_outputs.gather(-2, indices) * scores.softmax(-1).unsqueeze(-1)).sum(-2)
 
 
 def _full_tensor(value):
     return value.full_tensor() if isinstance(value, DTensor) else value
 
 
-def _compare_backward(layer, state, values, padding):
+def _compare_backward(layer, state, values):
     inputs = torch.tensor(values, requires_grad=True)
     ref_inputs = inputs.detach().clone().requires_grad_()
-    mask = torch.tensor(padding)
-    layer.set_runtime_inputs(MoERuntimeInputs(padding_mask=mask))
     output, _ = layer(inputs)
-    expected = _reference(ref_inputs, state, mask)
+    expected = _reference(ref_inputs, state)
     torch.testing.assert_close(output, expected)
 
     output.square().sum().backward()
@@ -104,10 +101,10 @@ def _compare_backward(layer, state, values, padding):
         torch.testing.assert_close(_full_tensor(parameter.grad), state[name].grad)
 
 
-def _compare_training_step(layer, state, values, padding):
+def _compare_training_step(layer, state, values):
     reference_optimizer = torch.optim.SGD(state.values(), lr=0.05)
     reference_optimizer.zero_grad(set_to_none=True)
-    _compare_backward(layer, state, values, padding)
+    _compare_backward(layer, state, values)
     torch.optim.SGD(layer.parameters(), lr=0.05).step()
     reference_optimizer.step()
     torch.testing.assert_close({name: _full_tensor(value) for name, value in layer.state_dict().items()}, state)
@@ -168,9 +165,7 @@ def test_freezing_one_projection_preserves_other_gradients(mirrored_ep, edp_mesh
     state[name].requires_grad_(False)
     fully_shard(layer.experts, mesh=edp_mesh, reshard_after_forward=True)
 
-    _compare_backward(
-        layer, state, [[[2., -1.], [-3., 2.], [1., 0.25]]], [[False, False, False]],
-    )
+    _compare_backward(layer, state, [[[2., -1.], [-3., 2.], [1., 0.25]]])
     assert layer.get_parameter(name).grad is None
 
 
@@ -181,23 +176,20 @@ def test_owner_gradients_accumulate_across_changing_replica_routes(mirrored_ep, 
     fully_shard(layer.experts, mesh=edp_mesh, reshard_after_forward=True)
     # The three microbatches select experts (2, 3), (1, 2), and (0, 1).
     for token in ([0.5, 0.], [0., 0.5], [-0.5, 0.]):
-        _compare_backward(layer, state, [[token]], [[False]])
+        _compare_backward(layer, state, [[token]])
 
 
 def test_virtual_experts_train_and_resume_from_owner_weights(mirrored_ep, edp_mesh, tmp_path):
     layer, state = _make_layer(mirrored_ep, seed=56)
     fully_shard(layer.experts, mesh=edp_mesh, reshard_after_forward=True)
-    _compare_training_step(
-        layer, state, [[[2., -1.], [-1., 2.]], [[1., 3.], [-2., -1.]]],
-        [[False, True], [False, False]],
-    )
+    _compare_training_step(layer, state, [[[2., -1.], [-1., 2.]], [[1., 3.], [-2., -1.]]])
 
     checkpoint = tmp_path / "model.pt"
     torch.save({name: _full_tensor(value) for name, value in layer.state_dict().items()}, checkpoint)
     resumed = MoELayer(layer.config, mirrored_ep, submodules=MoESubmodules(experts=GroupedMLP))
     resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
     fully_shard(resumed.experts, mesh=edp_mesh, reshard_after_forward=True)
-    _compare_training_step(resumed, state, [[[1., -0.5], [-2., 0.25], [-1., -3.]]], [[False, False, True]])
+    _compare_training_step(resumed, state, [[[1., -0.5], [-2., 0.25], [-1., -3.]]])
 
 
 def test_two_layers_apply_their_own_replica_weights_in_backward(mirrored_ep, edp_mesh):
@@ -207,10 +199,9 @@ def test_two_layers_apply_their_own_replica_weights_in_backward(mirrored_ep, edp
         fully_shard(layer.experts, mesh=edp_mesh, reshard_after_forward=True)
     x = torch.tensor([[[2., -1.], [-3., 2.], [1., 0.25]]], requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
-    mask = torch.zeros(x.shape[:2], dtype=torch.bool)
     hidden, _ = first(x)
     output, _ = second(hidden)
-    expected = _reference(_reference(ref_x, first_state, mask), second_state, mask)
+    expected = _reference(_reference(ref_x, first_state), second_state)
     torch.testing.assert_close(output, expected)
 
     output.square().sum().backward()
@@ -218,4 +209,7 @@ def test_two_layers_apply_their_own_replica_weights_in_backward(mirrored_ep, edp
     torch.testing.assert_close(x.grad, ref_x.grad)
     for layer, state in ((first, first_state), (second, second_state)):
         for name, parameter in layer.named_parameters():
-            torch.testing.assert_close(_full_tensor(parameter.grad), state[name].grad)
+            # Multi-layer fp32 accumulation order drifts across torch builds.
+            torch.testing.assert_close(
+                _full_tensor(parameter.grad), state[name].grad, atol=2e-5, rtol=1.3e-6,
+            )

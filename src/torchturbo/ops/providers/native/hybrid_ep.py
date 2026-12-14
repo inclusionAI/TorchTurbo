@@ -33,11 +33,15 @@ class TorchHybridEPDispatch(OpImpl):
         ep_group: dist.ProcessGroup,
         num_local_experts: int,
         router_topk: int,
+        dtoh_stream: object,
         *,
         expert_indices: torch.Tensor | None = None,
-        dtoh_stream: object | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, HybridEPHandle]:
-        """Permute tokens, exchange across EP, and sort by local expert."""
+        """Permute tokens, exchange across EP, and sort by local expert.
+
+        Routes are clean top-k by contract: every row holds exactly
+        ``router_topk`` valid expert IDs and contributes one packed row each.
+        """
         ep_size = dist.get_world_size(ep_group)
         num_experts = ep_size * num_local_experts
         num_tokens = hidden_states.shape[0]
@@ -45,8 +49,7 @@ class TorchHybridEPDispatch(OpImpl):
             if routing_map.shape != (num_tokens, num_experts):
                 raise ValueError("Routing mask must have shape [num_tokens, num_experts].")
             if expert_indices is None:
-                selected, expert_indices = routing_map.to(probs.dtype).topk(router_topk, dim=-1)
-                expert_indices = expert_indices.masked_fill(selected == 0, -1)
+                expert_indices = routing_map.to(probs.dtype).topk(router_topk, dim=-1).indices
         elif routing_map is not None:
             expert_indices = routing_map
 
@@ -64,7 +67,6 @@ class TorchHybridEPDispatch(OpImpl):
         counts = ids.new_zeros(num_experts + 1)
         counts.scatter_add_(0, ids + 1, torch.ones_like(ids))
         num_local_tokens_per_expert = counts[1:]
-
         if ep_size > 1:
             ep_rank = dist.get_rank(ep_group)
             global_tokens_per_expert = torch.empty(
@@ -91,41 +93,38 @@ class TorchHybridEPDispatch(OpImpl):
         # Copy count metadata to pinned host memory on the caller's D2H side
         # stream, overlapping the permutation (a pageable copy would block
         # even with ``non_blocking=True``). Device-counts backends keep
-        # ep_size == 1 counts on device and skip the copy.
+        # ep_size == 1 counts on device and skip the copy. Only pin
+        # accelerator sources; pinning is meaningless (and unavailable) on
+        # plain CPU.
         needs_host_counts = ep_size > 1 or not self._chunk_metadata_on_device
-        if needs_host_counts and dtoh_stream is not None:
+        if needs_host_counts:
             current_stream = self.device_runtime.current_stream()
-            if current_stream is not None and current_stream != dtoh_stream:
+            if current_stream != dtoh_stream:
                 dtoh_stream.wait_stream(current_stream)
 
         if ep_size > 1:
-            if dtoh_stream is not None:
-                with self.device_runtime.stream(dtoh_stream):
-                    metadata = torch.cat((
-                        input_splits_tensor,
-                        num_global_tokens_per_local_expert.flatten(),
-                    ))
-                    host_metadata = torch.empty_like(
-                        metadata, device="cpu", pin_memory=True,
-                    )
-                    host_metadata.copy_(metadata, non_blocking=True)
-            else:
-                host_metadata = torch.cat((
+            with self.device_runtime.stream(dtoh_stream):
+                metadata = torch.cat((
                     input_splits_tensor,
                     num_global_tokens_per_local_expert.flatten(),
-                )).to("cpu")
+                ))
+                host_metadata = torch.empty_like(
+                    metadata, device="cpu",
+                    pin_memory=metadata.device.type != "cpu",
+                )
+                host_metadata.copy_(metadata, non_blocking=True)
         elif not self._chunk_metadata_on_device:
-            if dtoh_stream is not None:
-                with self.device_runtime.stream(dtoh_stream):
-                    host_tokens_per_expert = torch.empty_like(
-                        num_local_tokens_per_expert, device="cpu", pin_memory=True,
-                    )
-                    host_tokens_per_expert.copy_(
-                        num_local_tokens_per_expert, non_blocking=True,
-                    )
-            else:
-                host_tokens_per_expert = num_local_tokens_per_expert.to("cpu")
+            with self.device_runtime.stream(dtoh_stream):
+                host_tokens_per_expert = torch.empty_like(
+                    num_local_tokens_per_expert, device="cpu",
+                    pin_memory=num_local_tokens_per_expert.device.type != "cpu",
+                )
+                host_tokens_per_expert.copy_(
+                    num_local_tokens_per_expert, non_blocking=True,
+                )
 
+        # Routes carry no padding, so the permutation starts on the main
+        # stream while the D2H copy is in flight.
         permutation = self._permute(
             hidden_states, expert_indices=expert_indices, probs=probs,
         )
@@ -133,7 +132,7 @@ class TorchHybridEPDispatch(OpImpl):
         # Host split lists feed all_to_all. Wait for the side-stream copy to
         # land before converting to Python lists; the permutation was already
         # enqueued on the main stream and can run while the copy is in flight.
-        if needs_host_counts and dtoh_stream is not None:
+        if needs_host_counts:
             self.device_runtime.synchronize_stream(dtoh_stream)
         if ep_size > 1:
             input_splits = host_metadata[:ep_size].tolist()

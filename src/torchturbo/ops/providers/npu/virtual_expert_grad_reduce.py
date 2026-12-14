@@ -30,7 +30,7 @@ class NpuShmemVirtualExpertGradReduce(OpImpl):
 
     def __call__(
         self,
-        grad_ptrs: torch.Tensor,
+        grad_bank: torch.Tensor,
         replica_grad: torch.Tensor,
         context: torch.Tensor,
         *,
@@ -38,18 +38,18 @@ class NpuShmemVirtualExpertGradReduce(OpImpl):
         grad_buffer: torch.Tensor,
         arena_offset: int = 0,
         buffer_handle: object,
-        ptr_dtype: torch.dtype,
+        dtype: torch.dtype,
     ) -> None:
         """Publish this FC's replica gradients and add peer contributions to each owner."""
         from ._kernels.virtual_expert_weights import reduce_fc_gradients
 
         count = context.size(1)
         if (
-            grad_ptrs.device != grad_buffer.device
-            or grad_ptrs.dtype != ptr_dtype
-            or grad_ptrs.size(0) != count
-            or grad_ptrs.shape[1:] != replica_grad.shape[1:]
-            or not grad_ptrs.is_contiguous()
+            grad_bank.device != grad_buffer.device
+            or grad_bank.dtype != dtype
+            or grad_bank.size(0) != count
+            or grad_bank.shape[1:] != replica_grad.shape[1:]
+            or not grad_bank.is_contiguous()
         ):
             raise ValueError(
                 "Owner gradients must be a contiguous native bank on the grad "
@@ -77,10 +77,10 @@ class NpuShmemVirtualExpertGradReduce(OpImpl):
             if replica_grad.device == grad_buffer.device:
                 replica_grad.record_stream(stream)
             destination.copy_(source)
-        grad_ptrs.record_stream(stream)
+        grad_bank.record_stream(stream)
         buffer_handle.barrier()
         reduce_fc_gradients(
-            grad_ptrs, grad_buffer, copies, buffer_handle.buffer_ptrs_dev, rank, arena_offset,
-            elements=replica_grad.shape[1:].numel(), dtype=ptr_dtype,
+            grad_bank, grad_buffer, copies, buffer_handle.buffer_ptrs_dev, rank, arena_offset,
+            elements=replica_grad.shape[1:].numel(), dtype=dtype,
         )
         buffer_handle.barrier()

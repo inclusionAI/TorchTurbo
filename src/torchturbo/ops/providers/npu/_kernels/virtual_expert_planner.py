@@ -28,14 +28,6 @@ def _gather_int32(values, indices):
     return bits.to(tl.int32, bitcast=True)
 
 
-@triton.jit
-def _gather_int64(values, indices):
-    low = _gather_int32(values.to(tl.int32), indices)
-    high = _gather_int32((values >> 32).to(tl.int32), indices)
-    # Ascend sign-extends even through uint32; clear the widened sign bits.
-    return (low.to(tl.int64) & 4294967295) | (high.to(tl.int64) << 32)
-
-
 @triton.jit(do_not_specialize=["NUM_ROUTES", "ROUTES_PER_PROGRAM"])
 def _histogram_kernel(
     routes, histograms,

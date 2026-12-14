@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import math
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from types import MethodType
-from typing import Literal, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -60,10 +59,7 @@ class VirtualExpertPlan:
     # The FC layers whose reduction was launched in the backward.
     started: set[int] = field(default_factory=set)
     ready: object | None = None
-    # This rank's replica slots receiving tokens this step (the old
-    # ``counts[num_owned:].count_nonzero()``), staged to a pinned scalar on
-    # the planner stream before ``ready`` so expert time reads it without a
-    # count readback.
+    # Host-staged count of this rank's active replica slots.
     num_replicas: torch.Tensor | None = None
 
 
@@ -77,10 +73,10 @@ def plan_virtual_expert_routes(
     virtual_experts, copies = ops.plan_virtual_expert_routes(
         top_indices.contiguous(), workspace=workspace,
     )
-    # Placement fully determines this rank's active-replica count; stage it
-    # host-side on the planner stream (pinned, or the D2H would block the
-    # host) so expert wgrad trims its group list without a count readback.
-    num_replicas = torch.empty((), dtype=torch.int32, pin_memory=True)
+    # Stage the active-replica count host-side so wgrad avoids a count readback.
+    num_replicas = torch.empty(
+        (), dtype=torch.int32, pin_memory=copies.device.type != "cpu",
+    )
     num_replicas.copy_(
         (copies[workspace.rank] >= 0).sum().to(torch.int32), non_blocking=True,
     )
@@ -208,7 +204,7 @@ class _FSDPWeightBridge:
         (fc1,), (fc2,) = self.parameters
         return fc1, fc2
 
-    def _peek_fsdp_weights(self, fc_layer: int, direction: WeightDirection) -> torch.Tensor:
+    def _peek_fsdp_weights(self, fc_layer: int) -> torch.Tensor:
         """Gather and return this FC's native weight bank for the push."""
         experts = self._experts
         if fc_layer == 0:
@@ -289,11 +285,11 @@ class _VirtualExperts(_FSDPWeightBridge):
             self.native_weights.append((native,))
             self.runtime_weights.append((native, *slots))
 
-    def weight_banks(self, direction: WeightDirection) -> tuple[torch.Tensor, ...]:
+    def weight_banks(self) -> tuple[torch.Tensor, ...]:
         """Prepare gathered weights and return one contiguous native bank per FC."""
         for fc_layer, _ in enumerate(self.parameters):
             if isinstance(self._experts, FSDPModule):
-                self._peek_fsdp_weights(fc_layer, direction)
+                self._peek_fsdp_weights(fc_layer)
             else:
                 raise RuntimeError("MoonEP requires FSDP2-wrapped experts.")
         return tuple(native for (native,) in self.native_weights)
@@ -449,7 +445,7 @@ class VirtualExpertLoadBalancer:
             # Size the SHMEM heap for the planner histogram and slot arenas before allocation.
             arena_numel = self.num_owned_experts * sum(math.prod(shape) for shape in config.member_shapes)
             runtime.shmem.prepare_heap([
-                self.ep_size * num_experts * torch.int64.itemsize if cls.planner is None else None,
+                self.ep_size * num_experts * torch.int32.itemsize if cls.planner is None else None,
                 arena_numel * config.dtype.itemsize if storage is None else None,
                 arena_numel * config.grad_dtype.itemsize if storage is None else None,
             ])
@@ -580,7 +576,7 @@ class VirtualExpertLoadBalancer:
         storage = self.virtual_experts.storage
         plan = self._plan
         runtime = get_device_runtime()
-        weight_banks = self.virtual_experts.weight_banks(direction)
+        weight_banks = self.virtual_experts.weight_banks()
         with self._on_side_stream(self.weight_streams, self.prefetch_done) as weight_stream:
             if direction == WeightDirection.FORWARD and plan.ready is not None:
                 weight_stream.wait_event(plan.ready)
@@ -593,7 +589,7 @@ class VirtualExpertLoadBalancer:
             out = tuple(storage.slot_weight_view(fc_layer).data for fc_layer in range(len(weight_banks)))
             ops.virtual_expert_weight_exchange(
                 *weight_banks, plan.experts_to_copy,
-                ep_group=self.group, out=out, ptr_dtype=storage.config.dtype,
+                ep_group=self.group, out=out, dtype=storage.config.dtype,
                 buffer_handle=storage.weight_handle,
             )
         self._plan.push_in_flight = True
@@ -668,7 +664,7 @@ class VirtualExpertLoadBalancer:
                 grad_bank, virtual_experts.replica_grads[fc_layer], plan.experts_to_copy,
                 ep_group=self.group, grad_buffer=storage.grad_arena,
                 arena_offset=0 if fc_layer == 0 else storage._sections[0],
-                buffer_handle=storage.grad_handle, ptr_dtype=storage.config.grad_dtype,
+                buffer_handle=storage.grad_handle, dtype=storage.config.grad_dtype,
             )
         virtual_experts.replica_grads[fc_layer] = None
         plan.started.add(fc_layer)

@@ -72,9 +72,9 @@ def test_planner_matches_megatron_routes_and_copy_table(shmem_ops, topk, routes,
         ids = ids.reshape(-1, topk)
         with planner_workspace(runtime, size * len(copy_table[0]), group) as workspace:
             mapped, copies = dispatcher.plan_virtual_expert_routes(ids, workspace=workspace)
-            expected = torch.tensor(mapped_routes[rank], dtype=torch.long).reshape_as(ids)
+            expected = torch.tensor(mapped_routes[rank], dtype=torch.int32).reshape_as(ids)
             torch.testing.assert_close(mapped.cpu(), expected)
-            torch.testing.assert_close(copies.cpu(), torch.tensor(copy_table))
+            torch.testing.assert_close(copies.cpu(), torch.tensor(copy_table, dtype=torch.int32))
     finally:
         dist.destroy_process_group(group)
 
@@ -107,7 +107,7 @@ def test_variable_batches_preserve_assignments_and_balance_receivers(shmem_ops):
                 torch.testing.assert_close(peer_copies, peer_plans[0][2])
                 assert runtime_ids.shape == logical_ids.shape
                 assert torch.all((runtime_ids >= 0) & (runtime_ids < slots.numel()))
-                torch.testing.assert_close(slots[runtime_ids], logical_ids)
+                torch.testing.assert_close(slots[runtime_ids.long()], logical_ids)
                 receivers = runtime_ids.flatten() // (2 * local_experts)
                 received += torch.bincount(receivers, minlength=size)
             total = sum(logical_ids.numel() for logical_ids, _, _ in peer_plans)

@@ -1,11 +1,7 @@
 """CPU substitutes for the virtual-expert backend used by MoE layer tests."""
 
-from weakref import WeakValueDictionary
-
 import torch
 import torch.distributed as dist
-
-from torchturbo.models.modules.moe.virtual_expert_load_balancer import _VirtualExperts
 
 
 def use_cpu_stream_stubs(monkeypatch, runtime):
@@ -21,50 +17,33 @@ def use_cpu_stream_stubs(monkeypatch, runtime):
 
 def _install_expert_ops(monkeypatch, dispatcher, plan, *, distributed):
     use_cpu_stream_stubs(monkeypatch, dispatcher.device_runtime)
-    # CPU tensors are kept by the real runtime until the pointer-table consumer returns.
-    banks = WeakValueDictionary()
-    get_table = _VirtualExperts.get_weight_table
 
-    def register(experts, fc, key, sources):
-        table = get_table(experts, fc, key, sources)
-        bank = experts.native_grads[fc] if key == "grad" else experts.native_weights[fc][0]
-        banks[table.data_ptr()] = bank
-        return table
-
-    monkeypatch.setattr(_VirtualExperts, "get_weight_table", register)
-
-    def bank_at(pointers, dtype):
-        bank = banks[pointers.data_ptr()]
-        assert bank.dtype == dtype
-        assert pointers.tolist() == [matrix.data_ptr() for matrix in bank]
-        return bank
-
-    def push(fc1, fc2, copies, *, ep_group, out, buffer_handle, ptr_dtype):
+    def push(fc1, fc2, copies, *, ep_group, out, buffer_handle, dtype):
         placements = copies[dist.get_rank(ep_group)]
         occupied = placements >= 0
         expert_ids = placements[occupied]
-        for pointers, slots in zip((fc1, fc2), out, strict=True):
-            owner = bank_at(pointers, ptr_dtype)
+        for bank, slots in zip((fc1, fc2), out, strict=True):
+            assert bank.dtype == dtype
             if distributed:
-                sources = owner.new_empty((copies.numel(), *owner.shape[1:]))
-                dist.all_gather_into_tensor(sources, owner.contiguous(), group=ep_group)
+                sources = bank.new_empty((copies.numel(), *bank.shape[1:]))
+                dist.all_gather_into_tensor(sources, bank.contiguous(), group=ep_group)
                 slots[occupied] = sources[expert_ids]
             else:
-                slots[occupied] = owner[expert_ids % len(owner)]
+                slots[occupied] = bank[expert_ids % len(bank)]
 
-    def reduce(pointers, replicas, copies, *, ep_group, ptr_dtype, **kwargs):
-        owner = bank_at(pointers, ptr_dtype)
+    def reduce(grad_bank, replicas, copies, *, ep_group, dtype, **kwargs):
+        assert grad_bank.dtype == dtype
         rank = dist.get_rank(ep_group)
         slots = (copies[rank] >= 0).nonzero().flatten()
         expert_ids = copies[rank, slots]
         if distributed:
             # Sum all replica contributions by logical expert, then return each rank's rows.
-            contributions = owner.new_zeros((copies.numel(), *owner.shape[1:]))
+            contributions = grad_bank.new_zeros((copies.numel(), *grad_bank.shape[1:]))
             contributions.index_add_(0, expert_ids, replicas[slots])
             dist.all_reduce(contributions, group=ep_group)
-            owner.add_(contributions.narrow(0, rank * len(owner), len(owner)))
+            grad_bank.add_(contributions.narrow(0, rank * len(grad_bank), len(grad_bank)))
         else:
-            owner.index_add_(0, expert_ids % len(owner), replicas[slots])
+            grad_bank.index_add_(0, expert_ids % len(grad_bank), replicas[slots])
 
     replacements = {
         "plan_virtual_expert_routes": plan,
