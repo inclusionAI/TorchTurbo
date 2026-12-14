@@ -114,8 +114,8 @@ def test_cpu_runtime_contract():
     assert runtime.device == torch.device("cpu")
     assert runtime.dist_backend == "gloo"
     assert runtime.supports_async_streams is False
-    assert runtime.new_stream() is None
-    assert runtime.current_stream() is None
+    assert isinstance(runtime.new_stream(), torch.cpu.Stream)
+    assert runtime.current_stream() == torch.cpu.current_stream()
     buffer, handle = runtime.allocate_communication_buffer(3, dtype=torch.float32, device=runtime.device, group=None)
     assert buffer.device == runtime.device and buffer.shape == (3,)
     assert handle is None
@@ -156,7 +156,7 @@ def test_use_deterministic_algorithms_sets_process_state(monkeypatch):
 
 
 def test_device_runtime_synchronize_stream():
-    runtime = CpuRuntime()
+    runtime = FakeRuntime(TurboDevice.CPU)
 
     class FakeStream:
         def __init__(self) -> None:
@@ -167,7 +167,6 @@ def test_device_runtime_synchronize_stream():
 
     stream = FakeStream()
 
-    runtime.synchronize_stream(None)
     runtime.synchronize_stream(stream)
 
     assert stream.synchronized == 1
