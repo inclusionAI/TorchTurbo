@@ -1153,6 +1153,36 @@ class TestEngineSetup:
             ref_model.weight.grad.item(), rel=1e-6
         )
 
+    def test_forward_backward_batch_evaluates_loss_weight_fn_once_per_mb(self):
+        mb0 = {
+            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4])},
+            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
+        }
+        mb1 = {
+            "orig_mb": {"input_ids": torch.tensor([5, 6])},
+            "padded_mb": {"input_ids": torch.tensor([[5, 6]])},
+        }
+        calls = []
+
+        def counting_weight_fn(mb):
+            calls.append(mb)
+            return torch.tensor(float(mb["input_ids"].numel()), dtype=torch.float32)
+
+        engine = object.__new__(TorchTurboEngine)
+        engine.model = TinyLogitsModel()
+        engine.get_sp_info = lambda: {"sp_size": 1}
+        engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+        engine.forward_backward_batch(
+            [mb0, mb1],
+            process_fn=lambda logits, _ctx, loss_fn: loss_fn(logits),
+            loss_fn=lambda logits: logits.square().mean(),
+            loss_weight_fn=counting_weight_fn,
+        )
+
+        assert len(calls) == 2
+        assert calls[0] is mb0["orig_mb"]
+        assert calls[1] is mb1["orig_mb"]
+
     def test_loss_multiplier_and_legacy_sp_weight_invariance(self):
         """_get_loss_multiplier returns dp_size regardless of sp_size, and a legacy
         caller scaling loss_weight_fn by sp_size yields the exact same loss scale."""
