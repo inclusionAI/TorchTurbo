@@ -28,7 +28,13 @@ class MSSwiftAdapter(BaseAdapter):
         return is_swift_supported()
 
     def activate(self) -> None:
-        """Register turbo models/trainers + swap stage pipeline globals (idempotent)."""
+        """Register turbo models/trainers + swap stage pipeline globals (idempotent).
+
+        Only builtin models are known at this point. ``TurboEnginePipelineMixin``
+        calls :func:`register_turbo_models_to_swift` again after the engine has
+        consumed model plugins; that pass adds the plugin models and skips the
+        entries already installed here.
+        """
         if self._active:
             return
         import importlib
@@ -49,7 +55,9 @@ class MSSwiftAdapter(BaseAdapter):
             setattr(_mod, _spec.pipeline_attr, stage_wiring(_spec.name)[0])
 
         self._active = True
-        logger.info_rank0("ms-swift adapter activated (turbo models/trainers registered)")
+        logger.info_rank0(
+            "ms-swift adapter activated (builtin turbo models/trainers registered)"
+        )
 
     def deactivate(self) -> None:
         from . import engine_registry

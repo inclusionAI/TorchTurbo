@@ -176,14 +176,80 @@ def test_registration_and_worker_pickle(tokenizer):
     assert _texts(restored, _conversation()) == before
 
 
+def test_existing_model_entry_still_runs_integration(monkeypatch):
+    from torchturbo.adapters.msswift import model_registry
+
+    monkeypatch.setattr(
+        model_registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5": model_registry.get_model_spec("qwen3_5")},
+    )
+    model_mapping = MODEL_MAPPING.copy()
+    model_mapping["turbo_qwen3_5"] = object()
+    monkeypatch.setattr("swift.model.register.MODEL_MAPPING", model_mapping)
+    calls = []
+    monkeypatch.setattr(
+        model_registry,
+        "_register_model_integration",
+        lambda spec, *, protocol: calls.append((spec.name, protocol)),
+    )
+
+    model_registry.register_turbo_models_to_swift()
+
+    assert calls == [("qwen3_5", "msswift")]
+
+
+def test_plugin_models_registered_before_swift_arg_parsing(tmp_path, monkeypatch):
+    """swift resolves --model_type while parsing args, before the engine exists."""
+    from torchturbo.adapters.msswift import model_registry
+    from torchturbo.engine import plugins as turbo_plugins
+    from torchturbo.models import registry as turbo_models
+
+    monkeypatch.setattr(turbo_models, "_MODELS", dict(turbo_models._MODELS))
+    monkeypatch.setattr(
+        turbo_models, "_MODELS_BY_TYPE", dict(turbo_models._MODELS_BY_TYPE)
+    )
+    previous_manager = turbo_plugins.PluginManager._instance
+    turbo_plugins.PluginManager.clear()
+    try:
+        mapping = MODEL_MAPPING.copy()
+        monkeypatch.setattr("swift.model.register.MODEL_MAPPING", mapping)
+        monkeypatch.setattr("swift.model.model_meta.MODEL_MAPPING", mapping)
+
+        plugin_file = tmp_path / "plugin.py"
+        plugin_file.write_text(
+            "from torchturbo.engine.plugins import ModelPlugin, register_plugin\n"
+            "from torchturbo.models import ImportRef, TurboModelSpec\n"
+            "\n"
+            "@register_plugin('tmp_model')\n"
+            "class TmpModelPlugin(ModelPlugin):\n"
+            "    def get_model_specs(self):\n"
+            "        return [TurboModelSpec(\n"
+            "            name='tmp_model',\n"
+            "            model_type='tmp_model',\n"
+            "            model_cls=ImportRef('torch.nn', 'Linear'),\n"
+            "            modality='text',\n"
+            "        )]\n"
+        )
+
+        model_registry.register_plugin_models_to_swift([str(plugin_file)])
+
+        assert "turbo_tmp_model" in mapping
+    finally:
+        turbo_plugins.PluginManager._instance = previous_manager
+
+
 @pytest.mark.parametrize("failure", [None, "import", "register"])
 def test_adapter_registers_qwen38_template(tokenizer, monkeypatch, failure):
     from torchturbo.adapters.msswift import model_registry
     from torchturbo.adapters.msswift.loader import TurboModelMixin
     from torchturbo.models.qwen3_5 import swift_qwen3_8
 
-    models = model_registry.get_all_models()
-    monkeypatch.setattr(model_registry, "get_all_models", lambda: {"qwen3_5": models["qwen3_5"]})
+    monkeypatch.setattr(
+        model_registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5": model_registry.get_model_spec("qwen3_5")},
+    )
     model_mapping = MODEL_MAPPING.copy()
     model_mapping.pop("turbo_qwen3_5", None)
     monkeypatch.setattr("swift.model.register.MODEL_MAPPING", model_mapping)

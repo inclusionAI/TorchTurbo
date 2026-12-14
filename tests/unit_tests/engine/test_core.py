@@ -236,7 +236,10 @@ class RecordingProfiler:
 def _clean_engine_state(monkeypatch):
     saved = dict(_BACKENDS)
     ops_module = importlib.import_module("torchturbo.ops.ops")
+    from torchturbo.engine.plugins import PluginManager
+
     monkeypatch.setattr(ops_module, "_OPS", None)
+    PluginManager.clear()
     monkeypatch.setattr(engine_core, "get_device_runtime", CpuRuntime)
     yield
     _BACKENDS.clear()
@@ -427,11 +430,12 @@ class TestEngineSetup:
         engine.config = EngineConfig()
         engine.model = previous_model = TinyModel()
         engine.model_name_or_path = "previous_model"
-        engine.plugin_manager = Mock()
+        from torchturbo.engine.plugins import PluginManager
+
+        engine.plugin_manager = PluginManager()
         engine.parallel_plan = None
         engine._checkpoint = None
         engine.backend = Mock(spec=BaseBackend)
-        engine.plugin_manager = Mock()
         checkpoint_manager = Mock(spec=BaseCheckpointManager)
         checkpoint_manager.load_hf.side_effect = checkpoint_load
         engine.backend.prepare_model.side_effect = backend_prepare

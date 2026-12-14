@@ -78,13 +78,21 @@ def build_lora_config_from_swift_args(args: Any) -> Any | None:
     alpha = int(getattr(args, "lora_alpha", None) or rank * 2)
     target = getattr(args, "target_modules", None) or "all-linear"
 
-    if isinstance(target, str):
-        target_modules = "all-linear" if target in ("all", "all-linear") else [
-            m.strip() for m in target.split(",") if m.strip()
-        ]
+    # swift declares ``target_modules`` as ``List[str]`` but its CLI keeps a
+    # comma-separated value as one element (``--target_modules a,b`` →
+    # ``["a,b"]``), while config files may supply either a plain string or an
+    # already-split list. Normalize every form before handing it to PEFT.
+    raw_modules = target.split(",") if isinstance(target, str) else list(target)
+    modules = [
+        part.strip()
+        for raw in raw_modules
+        for part in str(raw).split(",")
+        if part.strip()
+    ]
+    if {module.lower() for module in modules} & {"all", "all-linear"}:
+        target_modules = "all-linear"
     else:
-        names = {str(m).strip().lower() for m in target}
-        target_modules = "all-linear" if names & {"all", "all-linear"} else list(target)
+        target_modules = modules
 
     return LoraConfig(
         r=rank,
