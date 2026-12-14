@@ -857,6 +857,19 @@ def test_lora_config_explicit_targets():
     assert lora.target_modules == {"k_proj", "q_proj"}
 
 
+def test_lora_config_comma_string_inside_list():
+    """swift's CLI parses ``--target_modules a,b`` into a single list element."""
+    pytest.importorskip("peft")
+    _set_tt()
+    lora = build_lora_config_from_swift_args(
+        _base_args(
+            tuner_type="lora",
+            target_modules=["q_a_proj,q_b_proj", "dense, g_proj"],
+        )
+    )
+    assert lora.target_modules == {"q_a_proj", "q_b_proj", "dense", "g_proj"}
+
+
 def test_lora_config_dora_rslora_flags():
     pytest.importorskip("peft")
     _set_tt()

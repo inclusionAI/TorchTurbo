@@ -68,11 +68,12 @@ from .optimizers import (
 )
 from .plugins import (
     DatasetPlugin,
+    DatasetPrepareContext,
+    ModelPlugin,
     OpPlugin,
     Plugin,
     PluginConsumer,
     PluginManager,
-    DatasetPrepareContext,
     register_plugin,
 )
 
@@ -128,12 +129,13 @@ __all__ = [
     "build_model_fqn_map",
     # Distributed
     "init_process_group_if_needed",
-    # Plugins
+    # Plugins (generic plugin lifecycle and contracts)
     "DatasetPlugin",
+    "DatasetPrepareContext",
+    "ModelPlugin",
     "OpPlugin",
     "Plugin",
     "PluginConsumer",
     "PluginManager",
-    "DatasetPrepareContext",
     "register_plugin",
 ]

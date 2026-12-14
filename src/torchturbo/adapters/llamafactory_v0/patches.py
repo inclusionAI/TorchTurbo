@@ -212,6 +212,11 @@ class RunExpPatch(BasePatch):
             adapter.stage = stage
             adapter.peft_config = peft_config
 
+            # Model plugins are consumed inside TorchTurboEngine.__init__. Run
+            # model-owned LF integrations only now, so plugin model specs are
+            # visible before adapter.apply_patches() installs their patches.
+            adapter._register_lf_templates()
+
             # Stash template name for downstream use (e.g. collator upgrade)
             engine._lf_template_name = getattr(data_args, "template", None)
             # Stash model/data args for downstream use (e.g. BDDataset in get_train_dataloader)
