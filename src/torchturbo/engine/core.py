@@ -1285,11 +1285,7 @@ class TorchTurboEngine:
             loss_weight_fn(get_packed_mb_orig(mb_item)).detach()
             for mb_item in mb_list
         ]
-        total_loss_weight = self._compute_total_loss_weight(
-            mb_list,
-            device=device,
-            mb_weights=mb_weights,
-        )
+        total_loss_weight = self._compute_total_loss_weight(mb_weights, device=device)
         loss_multiplier = self._get_loss_multiplier()
 
         for mb_idx, mb_item in enumerate(mb_list):
@@ -1316,11 +1312,9 @@ class TorchTurboEngine:
 
             scaled_policy_loss = self._scale_loss(
                 loss,
-                ctx,
+                mb_weights[mb_idx],
                 total_loss_weight,
                 loss_multiplier,
-                loss_weight_fn,
-                weight=mb_weights[mb_idx],
             )
             total_loss = scaled_policy_loss
 
@@ -1424,21 +1418,13 @@ class TorchTurboEngine:
     def _scale_loss(
         self,
         loss: torch.Tensor,
-        ctx: Any,
+        weight: torch.Tensor,
         total_loss_weight: torch.Tensor,
         loss_multiplier: float,
-        loss_weight_fn: Optional[Callable[[dict[str, Any]], torch.Tensor]] = None,
-        *,
-        weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if weight is None:
-            if loss_weight_fn is None:
-                raise ValueError("Either weight or loss_weight_fn must be provided.")
-            weight = loss_weight_fn(ctx["mb_input"])
-        weight = (
-            weight.detach()
-            .to(device=total_loss_weight.device, dtype=total_loss_weight.dtype)
-            .sum()
+        weight = weight.detach().to(
+            device=total_loss_weight.device,
+            dtype=total_loss_weight.dtype,
         )
         loss_scale = (weight / total_loss_weight * loss_multiplier).to(
             device=loss.device,
@@ -1447,35 +1433,16 @@ class TorchTurboEngine:
 
     def _compute_total_loss_weight(
         self,
-        mb_list: list[Any],
+        mb_weights: list[torch.Tensor],
         device: Optional[torch.device] = None,
-        loss_weight_fn: Optional[Callable[[dict[str, Any]], torch.Tensor]] = None,
-        *,
-        mb_weights: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
         total = torch.tensor(0.0, device=device, dtype=torch.float32)
 
-        if mb_weights is None and loss_weight_fn is not None:
-            mb_weights = [
-                loss_weight_fn(get_packed_mb_orig(mb_item)) for mb_item in mb_list
-            ]
-
-        if mb_weights is not None:
-            for weight in mb_weights:
-                weight = weight.detach()
-                if device is None and total.device != weight.device:
-                    total = total.to(device=weight.device)
-                total = total + weight.to(device=total.device, dtype=total.dtype).sum()
-        else:
-            for mb_item in mb_list:
-                mb = get_packed_mb_orig(mb_item)
-                if "ppo_loss_mask" in mb:
-                    mask_sum = mb["ppo_loss_mask"].float().sum()
-                    if device is None and total.device != mask_sum.device:
-                        total = total.to(device=mask_sum.device)
-                    total = total + mask_sum.to(device=total.device, dtype=total.dtype)
-                elif "input_ids" in mb:
-                    total = total + float(mb["input_ids"].numel())
+        for weight in mb_weights:
+            weight = weight.detach()
+            if device is None and total.device != weight.device:
+                total = total.to(device=weight.device)
+            total = total + weight.to(device=total.device, dtype=total.dtype)
 
         dp_info = self.get_dp_info()
         dp_group = dp_info.get("dp_group")

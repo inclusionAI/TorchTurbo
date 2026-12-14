@@ -1187,58 +1187,27 @@ class TestEngineSetup:
         """_get_loss_multiplier returns dp_size regardless of sp_size, and a legacy
         caller scaling loss_weight_fn by sp_size yields the exact same loss scale."""
 
-        mb0 = {
-            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4]), "w": 2.0},
-            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
-        }
-        mb1 = {
-            "orig_mb": {"input_ids": torch.tensor([5, 6]), "w": 6.0},
-            "padded_mb": {"input_ids": torch.tensor([[5, 6]])},
-        }
-
         engine = object.__new__(TorchTurboEngine)
         engine.get_sp_info = lambda: {"sp_size": 4}
         engine.get_dp_info = lambda: {"dp_size": 2, "dp_group": None}
 
         assert engine._get_loss_multiplier() == 2.0
 
-        clean_fn = lambda mb: torch.tensor(mb["w"], dtype=torch.float32)
-        legacy_sp_fn = lambda mb: torch.tensor(mb["w"] * 4.0, dtype=torch.float32)
+        clean_weights = [torch.tensor(2.0), torch.tensor(6.0)]
+        legacy_weights = [w * 4.0 for w in clean_weights]
 
-        total_clean = engine._compute_total_loss_weight([mb0, mb1], loss_weight_fn=clean_fn)
-        total_legacy = engine._compute_total_loss_weight([mb0, mb1], loss_weight_fn=legacy_sp_fn)
+        total_clean = engine._compute_total_loss_weight(clean_weights)
+        total_legacy = engine._compute_total_loss_weight(legacy_weights)
         assert total_clean.item() == pytest.approx(8.0)
         assert total_legacy.item() == pytest.approx(32.0)
 
         loss = torch.tensor(3.0)
         mult = engine._get_loss_multiplier()
-        scaled_clean = engine._scale_loss(
-            loss, {"mb_input": mb0["orig_mb"]}, total_clean, mult, clean_fn
-        )
-        scaled_legacy = engine._scale_loss(
-            loss, {"mb_input": mb0["orig_mb"]}, total_legacy, mult, legacy_sp_fn
-        )
+        scaled_clean = engine._scale_loss(loss, clean_weights[0], total_clean, mult)
+        scaled_legacy = engine._scale_loss(loss, legacy_weights[0], total_legacy, mult)
         assert scaled_clean.item() == pytest.approx(3.0 * (2.0 / 8.0) * 2.0)
         assert scaled_legacy.item() == pytest.approx(scaled_clean.item())
-
-    def test_compute_total_loss_weight_fallback_without_weight_fn(self):
-        engine = object.__new__(TorchTurboEngine)
-        engine.get_sp_info = lambda: {"sp_size": 4}
-        engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
-
-        mb_with_mask = {
-            "orig_mb": {
-                "input_ids": torch.tensor([1, 2, 3, 4]),
-                "ppo_loss_mask": torch.tensor([0, 1, 1]),
-            },
-            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
-        }
-        mb_without_mask = {
-            "orig_mb": {"input_ids": torch.tensor([1, 2, 3, 4])},
-            "padded_mb": {"input_ids": torch.tensor([[1, 2, 3, 4]])},
-        }
-        assert engine._compute_total_loss_weight([mb_with_mask]).item() == pytest.approx(2.0)
-        assert engine._compute_total_loss_weight([mb_without_mask]).item() == pytest.approx(4.0)
+        assert engine._compute_total_loss_weight([]).item() == pytest.approx(1.0)
 
     def test_fit_is_unsupported_compatibility_stub(self):
         engine = object.__new__(TorchTurboEngine)
