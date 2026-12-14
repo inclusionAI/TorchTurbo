@@ -1140,7 +1140,7 @@ class TestEngineSetup:
             [mb0, mb1],
             process_fn=lambda logits, _ctx, loss_fn: loss_fn(logits),
             loss_fn=lambda logits: logits.square().mean(),
-            loss_weight_fn=lambda _: 0.25,
+            loss_weight_fn=lambda _: torch.tensor(0.25),
         )
 
         ref_model = TinyLogitsModel()

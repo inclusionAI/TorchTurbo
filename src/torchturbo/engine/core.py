@@ -1271,7 +1271,12 @@ class TorchTurboEngine:
             Callable[[Any, dict[str, Any], float], torch.Tensor]
         ] = None,
     ) -> None:
-        """Run packed-token forward and optional backward over micro-batches."""
+        """Run packed-token forward and optional backward over micro-batches.
+
+        ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
+        each packed micro-batch (matching its ``Callable[..., torch.Tensor]``
+        contract).
+        """
 
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before forward_backward_batch().")
@@ -1419,18 +1424,12 @@ class TorchTurboEngine:
         loss_multiplier: float,
         loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
     ) -> torch.Tensor:
-        weight = loss_weight_fn(ctx["mb_input"])
-        if isinstance(weight, torch.Tensor):
-            weight = weight.detach().to(
-                device=total_loss_weight.device,
-                dtype=total_loss_weight.dtype,
-            ).sum()
-        else:
-            weight = torch.tensor(
-                float(weight),
-                device=total_loss_weight.device,
-                dtype=total_loss_weight.dtype,
-            )
+        weight = (
+            loss_weight_fn(ctx["mb_input"])
+            .detach()
+            .to(device=total_loss_weight.device, dtype=total_loss_weight.dtype)
+            .sum()
+        )
         loss_scale = (weight / total_loss_weight * loss_multiplier).to(
             device=loss.device,
         )
@@ -1447,16 +1446,10 @@ class TorchTurboEngine:
         for mb_item in mb_list:
             mb = get_packed_mb_orig(mb_item)
             if loss_weight_fn is not None:
-                weight = loss_weight_fn(mb)
-                if isinstance(weight, torch.Tensor):
-                    if device is None and total.device != weight.device:
-                        total = total.to(device=weight.device)
-                    total = total + weight.detach().to(
-                        device=total.device,
-                        dtype=total.dtype,
-                    ).sum()
-                else:
-                    total = total + float(weight)
+                weight = loss_weight_fn(mb).detach()
+                if device is None and total.device != weight.device:
+                    total = total.to(device=weight.device)
+                total = total + weight.to(device=total.device, dtype=total.dtype).sum()
             elif "ppo_loss_mask" in mb:
                 mask_sum = mb["ppo_loss_mask"].float().sum()
                 if device is None and total.device != mask_sum.device:
@@ -1477,9 +1470,6 @@ class TorchTurboEngine:
     def _get_loss_multiplier(self) -> float:
         dp_info = self.get_dp_info()
         dp_size = int(dp_info.get("dp_size", 1))
-        # Under FSDP2 (ReduceOp.AVG over world_size = dp_size * sp_size) +
-        # Ulysses SP all_gather_sp_with_grad_reduce (reduce_scatter SUM = *sp_size),
-        # the sp_size factors cancel identically, leaving only 1/dp_size to compensate.
         return float(dp_size)
 
     def _backward_loss(self, loss: torch.Tensor) -> None:
