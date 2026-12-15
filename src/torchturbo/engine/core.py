@@ -1270,7 +1270,6 @@ class TorchTurboEngine:
         auxiliary_loss_fn: Optional[
             Callable[[Any, dict[str, Any], float], torch.Tensor]
         ] = None,
-        *,
         entropy_requires_grad: bool = True,
     ) -> None:
         """Run packed-token forward and optional backward over micro-batches."""
@@ -1366,7 +1365,6 @@ class TorchTurboEngine:
         ctx: Any,
         temperature: float,
         grad_scaler: bool,
-        *,
         entropy_requires_grad: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         sp_info = self.get_sp_info()

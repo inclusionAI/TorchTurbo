@@ -35,7 +35,6 @@ def _gather_logprobs_entropy(
     logits: torch.Tensor,
     labels: torch.Tensor,
     temperature: float = 1.0,
-    *,
     entropy_requires_grad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     log_probs = torch.nn.functional.log_softmax(logits.float() / temperature, dim=-1)
@@ -50,7 +49,6 @@ def gather_logprobs_entropy(
     labels: torch.Tensor,
     temperature: float = 1.0,
     chunk_size: int = 1024,
-    *,
     entropy_requires_grad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather token log-probabilities and entropy from dense logits in chunks."""
