@@ -13,10 +13,8 @@ from torch.utils.checkpoint import checkpoint
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.deepseek_v4 import mtp
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
@@ -43,7 +41,6 @@ class RouterMTPStage(torch.nn.Module):
         super().__init__()
         self.ffn = MoELayer(
             config, object(),
-            submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         )
         self.checkpoint_mode = checkpoint_mode
 

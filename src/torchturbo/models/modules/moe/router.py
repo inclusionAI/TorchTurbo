@@ -288,10 +288,10 @@ class TopKRouter(Router):
 
         Returns:
             probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk] for
-                MoonEP, or [num_tokens, num_experts] otherwise.
+                MoonEP and MegaMoE, or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): Top-k expert IDs shaped [num_tokens, topk]
-                for MoonEP, or a boolean assignment mask shaped [num_tokens, num_experts]
-                otherwise.
+                for MoonEP and MegaMoE, or a boolean assignment mask shaped
+                [num_tokens, num_experts] otherwise.
             expert_indices (torch.Tensor): Selected expert IDs shaped [num_tokens, topk].
         """
         seq_length, bsz = logits.shape[:2]
@@ -316,7 +316,7 @@ class TopKRouter(Router):
                 use_hash_routing=self.use_hash_routing,
                 hash_table=getattr(self, "tid2eid", None),
                 input_ids=input_ids,
-                compact_output=self.config.moe_virtual_expert_load_balance,
+                compact_output=self.config.moe_virtual_expert_load_balance or self.config.mega_moe.enable,
             )
         else:
             raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")

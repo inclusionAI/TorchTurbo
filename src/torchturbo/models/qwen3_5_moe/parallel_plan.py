@@ -2,9 +2,7 @@ from typing import Any
 import torch.nn.functional as F
 
 from ...parallel import FSDPPlanSpec, FSDPParallelPlan
-from ..modules.moe.moe_layer import MoELayer, MoEConfig, MoESubmodules
-from ..modules.moe.module import ModuleSpec
-from ..modules.moe.experts import GroupedMLP
+from ..modules.moe.moe_layer import MoELayer, MoEConfig
 from ..modules.moe.config_converter import get_base_moe_config
 
 
@@ -17,7 +15,6 @@ def _replace_qwen3_5_moe_only(
     hf_config,
     sp_info,
     ep_info,
-    moe_submodules,
     engine_config,
     **kwargs,
 ):
@@ -34,6 +31,7 @@ def _replace_qwen3_5_moe_only(
         num_moe_experts=text_config.num_experts,
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
@@ -44,7 +42,6 @@ def _replace_qwen3_5_moe_only(
     moe_layer = MoELayer(
         config=moe_config,
         ep_group=ep_group,
-        submodules=moe_submodules,
         sp_group=sp_info["sp_group"],
     )
 
@@ -60,8 +57,6 @@ def get_parallel_plan() -> FSDPParallelPlan:
     from torch.distributed._tensor import Shard
     from ...parallel import FSDPPlacementSpec
 
-    moe_submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
-
     return FSDPParallelPlan(
         plan={
             "model.language_model.layers.*": FSDPPlanSpec(
@@ -73,10 +68,7 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "model.language_model.layers.*.mlp.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
-            "model.language_model.layers.*.mlp": FSDPPlanSpec(
-                replace_module=_replace_qwen3_5_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "model.language_model.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_qwen3_5_moe_only),
             "model.visual": FSDPPlanSpec(
                 standalone_world_shard=True,
             ),
@@ -96,10 +88,7 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "mtp.layers.*": FSDPPlanSpec(
                 activation_checkpoint=True,
             ),
-            "mtp.layers.*.mlp": FSDPPlanSpec(
-                replace_module=_replace_qwen3_5_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "mtp.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_qwen3_5_moe_only),
         },
         sp_size=1,
         ep_size=1,

@@ -23,9 +23,6 @@ from torchturbo.models.kimi_k25.parallel_plan import _replace_kimi_moe_only
 from torchturbo.models.llada2_moe.configuration_llada2_moe import LLaDA2MoeConfig
 from torchturbo.models.llada2_moe.modeling_llada2_moe import LLaDA2MoeSparseMoeBlock
 from torchturbo.models.llada2_moe.parallel_plan import _replace_llada2_moe_only
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 from torchturbo.models.modules.moe.utils import topk_softmax_with_capacity
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -45,7 +42,6 @@ def replace_layer(replace, original, config):
     return replace(
         original, config, sp_info={"sp_group": None},
         ep_info={"ep_group": object(), "ep_size": 1},
-        moe_submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         engine_config=EngineConfig(),
     )
 

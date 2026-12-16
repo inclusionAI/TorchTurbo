@@ -14,10 +14,8 @@ from torchturbo.engine.peft.lora import GroupedMLPLoRA
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.modules.moe import token_dispatcher as dispatch_module
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
@@ -35,17 +33,16 @@ def cpu_dispatch(monkeypatch):
     get_or_create_ops(device_runtime=runtime, default_policy=OpPolicy.NATIVE)
 
 
-def _layer(*, on_input, use_lora=False, dtype=torch.float32):
+def _layer(*, on_input, use_lora=False, dtype=torch.float32, num_experts=2, mega_moe=False):
     config = MoEConfig(
-        hidden_size=4, moe_ffn_hidden_size=3, num_moe_experts=2,
+        hidden_size=4, moe_ffn_hidden_size=3, num_moe_experts=num_experts,
         gated_linear_unit=True, activation_func=F.silu,
         moe_router_topk=1 if on_input else 2,
         moe_router_score_function="sigmoid", moe_router_dtype="fp32",
         moe_apply_probs_on_input=on_input, params_dtype=dtype,
     )
-    layer = MoELayer(
-        config, object(), submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
-    )
+    config.mega_moe.enable = mega_moe
+    layer = MoELayer(config, object())
     if use_lora:
         layer.experts = GroupedMLPLoRA(layer.experts, "default", r=2, lora_alpha=2)
     with torch.no_grad():
@@ -106,9 +103,7 @@ def test_softmax_layer_preserves_router_probabilities_and_gradients(topk, pre_so
         activation_func=torch.nn.Identity(), moe_router_topk=topk,
         moe_router_pre_softmax=pre_softmax, moe_router_topk_scaling_factor=scale,
     )
-    layer = MoELayer(
-        config, object(), submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
-    )
+    layer = MoELayer(config, object())
     with torch.no_grad():
         layer.router.weight.copy_(torch.tensor([[2.0], [1.0], [0.0]]))
         layer.experts.fc1_linear.weight.fill_(1.0)
@@ -372,3 +367,49 @@ def test_frozen_experts_preserve_the_router_gradient_graph(freeze_router):
         actual.sum().backward()
         expected.sum().backward()
         torch.testing.assert_close(layer.router.weight.grad, reference.router.weight.grad)
+
+
+def test_mega_moe_reads_fp32_master_weights_inside_standard_forward(monkeypatch):
+    from torchturbo.models.modules.moe.experts import MegaMoeGMM
+    import sys
+
+    from torchturbo.ops.providers.npu.mega_moe import HmcMegaMoe
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    layer = _layer(on_input=False, dtype=torch.float32, num_experts=4, mega_moe=True)
+    assert isinstance(layer.experts, MegaMoeGMM)
+    assert list(layer.experts.state_dict()) == ["fc1_linear.weight", "fc2_linear.weight"]
+    order = []
+    layer.experts.register_forward_pre_hook(lambda module, args: order.append("unshard"))
+    layer.experts.register_forward_hook(lambda module, args, output: order.append("reshard"))
+
+    class Executor(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+
+        def forward(self, inputs, ids, probs, *, expert_weights):
+            assert order == ["unshard"]
+            assert ids.dtype == torch.int32 and probs.dtype == torch.float32
+            assert ids.shape == probs.shape == (6, 2)
+            w1, w2 = expert_weights
+            assert w1.shape == (2, 4, 6) and w2.shape == (2, 3, 4)
+            assert w1.dtype == w2.dtype == inputs.dtype == torch.bfloat16
+            coeff = probs[:, 0].reshape(3, 2, 1).to(inputs.dtype)
+            return inputs * coeff * (w1.mean() + w2.mean())
+
+    monkeypatch.setitem(sys.modules, "hyper_multicore", SimpleNamespace(
+        MegaMoeExperts=Executor, MegaMoeNumericsOptions=SimpleNamespace, SwiGLUParameters=SimpleNamespace,
+    ))
+    monkeypatch.setattr(
+        "torchturbo.models.modules.moe.experts.ops", SimpleNamespace(mega_moe=HmcMegaMoe()),
+    )
+    x = torch.randn(3, 2, 4, dtype=torch.bfloat16, requires_grad=True)
+    output, _ = layer(x)
+    assert order == ["unshard", "reshard"]
+    output.float().sum().backward()
+    order.clear()
+    layer(x)
+    assert order == ["unshard", "reshard"]
+    for p in (layer.experts.fc1_linear.weight, layer.experts.fc2_linear.weight, layer.router.weight):
+        assert p.grad is not None and p.grad.dtype == torch.float32
+    assert x.grad is not None

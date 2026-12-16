@@ -5,9 +5,7 @@ from typing import Any
 from torch.distributed._tensor import Shard
 
 from torchturbo.models.modules.moe.config_converter import get_base_moe_config
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoEConfig, MoELayer, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoEConfig, MoELayer
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec
 
 from .modeling_qwen4_exp import Qwen4ExpTextSparseMoeBlock
@@ -18,7 +16,6 @@ def _replace_qwen4_moe(
     hf_config: Any,
     sp_info: dict[str, Any],
     ep_info: dict[str, Any],
-    moe_submodules: MoESubmodules,
     engine_config: Any,
     **kwargs: Any,
 ) -> Any:
@@ -36,6 +33,7 @@ def _replace_qwen4_moe(
         moe_router_pre_softmax=not text_config.norm_topk_prob,
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
@@ -44,7 +42,6 @@ def _replace_qwen4_moe(
     moe_layer = MoELayer(
         config=MoEConfig(**moe_config_kwargs),
         ep_group=ep_info["ep_group"],
-        submodules=moe_submodules,
         sp_group=sp_info["sp_group"],
     )
     moe_layer.shared_expert = original_module.shared_expert
@@ -55,7 +52,6 @@ def _replace_qwen4_moe(
 def get_parallel_plan() -> FSDPParallelPlan:
     """Return the initial FSDP and expert-parallel plan for Qwen4."""
 
-    moe_submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
     return FSDPParallelPlan(
         plan={
             "model.language_model.layers.*": FSDPPlanSpec(
@@ -64,10 +60,7 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "model.language_model.layers.*.mlp.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp")
             ),
-            "model.language_model.layers.*.mlp": FSDPPlanSpec(
-                replace_module=_replace_qwen4_moe,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "model.language_model.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_qwen4_moe),
             "model.visual": FSDPPlanSpec(standalone_world_shard=True),
             "model.language_model.embed_tokens": FSDPPlanSpec(standalone_world_shard=True),
             "lm_head": FSDPPlanSpec(standalone_world_shard=True),

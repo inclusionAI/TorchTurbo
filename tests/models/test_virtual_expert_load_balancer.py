@@ -14,9 +14,8 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
 from torchturbo.models.modules.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime import get_device_runtime
@@ -118,8 +117,7 @@ def _make_layer(group, seed, *, router_weights=((1., 0.), (-1., 0.), (0., 1.), (
         hidden_size=2, moe_ffn_hidden_size=3, num_moe_experts=4, expert_model_parallel_size=2,
         moe_router_topk=2, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
     )
-    submodules = MoESubmodules(experts=GroupedMLP)
-    layer = MoELayer(config, group, submodules=submodules)
+    layer = MoELayer(config, group)
     generator = torch.Generator().manual_seed(seed)
     state = {
         "router.weight": torch.tensor(router_weights),
@@ -194,7 +192,7 @@ def test_virtual_experts_train_and_resume_from_owner_weights(mirrored_ep, edp_me
 
     checkpoint = tmp_path / "model.pt"
     torch.save({name: _full_tensor(value) for name, value in layer.state_dict().items()}, checkpoint)
-    resumed = MoELayer(layer.config, mirrored_ep, submodules=MoESubmodules(experts=GroupedMLP))
+    resumed = MoELayer(layer.config, mirrored_ep)
     resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
     fully_shard(resumed.experts, mesh=edp_mesh, reshard_after_forward=True)
     _compare_training_step(resumed, state, [[[1., -0.5], [-2., 0.25], [-1., -3.]]], [[False, False, True]])

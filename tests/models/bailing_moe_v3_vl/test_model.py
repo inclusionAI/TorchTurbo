@@ -854,7 +854,6 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
 def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):
     import torchturbo.models.bailing_hybrid.parallel_plan as shared
     from torchturbo.models.bailing_moe_v3_vl.parallel_plan import _replace_vl_moe
-    from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 
     model = make_model()
     model.save_pretrained(tmp_path, max_shard_size="10KB")
@@ -880,7 +879,6 @@ def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):
         model.config,
         {"sp_group": None},
         context["ep"],
-        MoESubmodules(),
         EngineConfig(),
     )
     dense = model.model.layers[0].mlp

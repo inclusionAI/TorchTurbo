@@ -4,7 +4,7 @@ import torch
 
 from ...parallel import FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec
 from ..modules.moe.config_converter import get_base_moe_config
-from ..modules.moe.moe_layer import MoEConfig, MoELayer, MoESubmodules
+from ..modules.moe.moe_layer import MoEConfig, MoELayer
 
 
 def _is_moe_module(module: Any) -> bool:
@@ -21,7 +21,6 @@ def _replace_moe_only(
     hf_config,
     sp_info,
     ep_info,
-    moe_submodules,
     engine_config,
     **kwargs,
 ):
@@ -44,6 +43,7 @@ def _replace_moe_only(
         moe_router_score_function=hf_config.scoring_func,
         moe_router_dtype=hf_config.router_dtype,
         moe_router_enable_expert_bias=True,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
@@ -58,7 +58,6 @@ def _replace_moe_only(
     moe_layer = MoELayer(
         config=moe_config,
         ep_group=ep_group,
-        submodules=moe_submodules,
         layer_number=layer_number,
         sp_group=sp_info["sp_group"],
     )
@@ -71,20 +70,13 @@ def _replace_moe_only(
 
 def get_parallel_plan() -> FSDPParallelPlan:
     from torch.distributed._tensor import Shard
-    from ..modules.moe.experts import GroupedMLP
-    from ..modules.moe.module import ModuleSpec
-
-    moe_submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
 
     return FSDPParallelPlan(
         plan={
             "model.layers.*.mlp.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
-            "model.layers.*.mlp": FSDPPlanSpec(
-                replace_module=_replace_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "model.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_moe_only),
             "model.layers.*": FSDPPlanSpec(
                 activation_checkpoint=True,
             ),
