@@ -1272,7 +1272,15 @@ class TorchTurboEngine:
         ] = None,
         entropy_requires_grad: bool = True,
     ) -> None:
-        """Run packed-token forward and optional backward over micro-batches."""
+        """Run packed-token forward and optional backward over micro-batches.
+
+        Args:
+            entropy_requires_grad: Whether to track gradients for entropy.
+                Defaults to True. Set to False only when entropy is a metric
+                and is excluded from the loss. This leaves sampled-token
+                log-probabilities differentiable. A custom process_fn bypasses
+                the built-in entropy computation, so this flag has no effect.
+        """
 
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before forward_backward_batch().")

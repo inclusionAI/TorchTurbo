@@ -51,7 +51,14 @@ def gather_logprobs_entropy(
     chunk_size: int = 1024,
     entropy_requires_grad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather token log-probabilities and entropy from dense logits in chunks."""
+    """Gather token log-probabilities and entropy from dense logits in chunks.
+
+    Args:
+        entropy_requires_grad: Whether to track gradients for entropy.
+            Defaults to True. When False, entropy is computed from detached
+            log-probabilities, while sampled-token log-probabilities remain
+            differentiable. Do not include entropy in the loss in this mode.
+    """
 
     total = logits.shape[0]
     lp_parts, ent_parts = [], []
