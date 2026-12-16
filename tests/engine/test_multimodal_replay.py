@@ -196,21 +196,25 @@ def test_no_replay_layers():
 def test_forward_only_and_exception_restore_inputs():
     engine = _engine()
     item = _packed(engine)
-    layer = engine.model.layers[0]
-    previous = layer._runtime_inputs
+    layers = engine.model.layers
+    previous = [layer._runtime_inputs for layer in layers]
     _train(engine, [item], forward_only=True)
-    assert layer._runtime_inputs is previous
-    assert layer.router.weight.grad is None
+    for layer, runtime in zip(layers, previous, strict=True):
+        assert layer._runtime_inputs is runtime
+        assert layer.router.weight.grad is None
 
-    def fail(*args):
+    def fail(logits, ctx, loss_fn):
+        for layer in layers:
+            assert layer._runtime_inputs.replay_expert_ids is ctx["rollout_expert_ids"]
         raise RuntimeError("loss error")
 
     with pytest.raises(RuntimeError, match="loss error"):
         engine.forward_backward_batch(
             [item], process_fn=fail, loss_fn=None, loss_weight_fn=lambda _: torch.tensor(1.),
         )
-    assert layer._runtime_inputs is previous
-    assert layer._runtime_inputs.replay_expert_ids is None
+    for layer, runtime in zip(layers, previous, strict=True):
+        assert layer._runtime_inputs is runtime
+        assert layer._runtime_inputs.replay_expert_ids is None
 
 
 @pytest.mark.parametrize("error", [

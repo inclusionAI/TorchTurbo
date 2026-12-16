@@ -37,6 +37,7 @@ from torchturbo.engine.optimizers import (
     OptimizersContainer,
     Owned,
 )
+from torchturbo.engine.routing_replay import ValidatedReplay
 from torchturbo.models.base import TurboModel
 from torchturbo.models.modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
@@ -55,6 +56,15 @@ class TinyModel(nn.Module):
 
     def forward(self, x):
         return self.linear(x)
+
+
+class RuntimeMoELayer(BaseMoELayer):
+    def __init__(self):
+        nn.Module.__init__(self)
+        self._runtime_inputs = MoERuntimeInputs()
+
+    def forward(self, hidden_states, input_ids=None):
+        return hidden_states
 
 
 def _minimal_packed_inputs(**extra):
@@ -751,14 +761,6 @@ class TestEngineSetup:
     def test_compute_loss_sets_moe_runtime_inputs(self):
         calls = []
 
-        class RuntimeMoELayer(BaseMoELayer):
-            def __init__(self):
-                nn.Module.__init__(self)
-                self._runtime_inputs = MoERuntimeInputs()
-
-            def forward(self, hidden_states, input_ids=None):
-                return self._runtime_inputs.padding_mask
-
         class RuntimeModel(TurboModel, nn.Module):
             def __init__(self):
                 nn.Module.__init__(self)
@@ -807,6 +809,28 @@ class TestEngineSetup:
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
 
+    def test_prepare_moe_runtime_replay_preserves_layer_state_and_aux_scale(self, monkeypatch):
+        engine = object.__new__(TorchTurboEngine)
+        model = nn.ModuleList([RuntimeMoELayer(), RuntimeMoELayer()])
+        mask = torch.tensor([[False, True]])
+        previous = MoERuntimeInputs(padding_mask=mask, accumulate_tokens_per_expert=False)
+        model[0].set_runtime_inputs(previous)
+        unmapped = model[1]._runtime_inputs
+        replay = ValidatedReplay(layers=(model[0],), ids=torch.tensor([[[0]], [[-1]]]))
+        set_scale = Mock()
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "set_loss_scale", set_scale)
+
+        engine._prepare_moe_runtime(model, {}, replay=replay)
+
+        runtime = model[0]._runtime_inputs
+        assert runtime.replay_expert_ids is replay.ids
+        assert runtime.replay_validated
+        assert runtime.padding_mask is mask
+        assert not runtime.accumulate_tokens_per_expert
+        assert previous.replay_expert_ids is None
+        assert model[1]._runtime_inputs is unmapped
+        set_scale.assert_not_called()
+
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
         # Eval/reference forwards must preserve the pending policy aux scale.
@@ -848,13 +872,6 @@ class TestEngineSetup:
                     "ep": self.get_ep_info(),
                     "sp": self.get_sp_info(),
                 }
-
-        class RuntimeMoELayer(BaseMoELayer):
-            def __init__(self):
-                nn.Module.__init__(self)
-
-            def forward(self, hidden_states, input_ids=None):
-                return hidden_states
 
         class RuntimeModel(TurboModel, nn.Module):
             def __init__(self):
