@@ -754,6 +754,7 @@ class TestEngineSetup:
         class RuntimeMoELayer(BaseMoELayer):
             def __init__(self):
                 nn.Module.__init__(self)
+                self.router = None
                 self._runtime_inputs = MoERuntimeInputs()
 
             def forward(self, hidden_states, input_ids=None):
@@ -852,6 +853,7 @@ class TestEngineSetup:
         class RuntimeMoELayer(BaseMoELayer):
             def __init__(self):
                 nn.Module.__init__(self)
+                self.router = None
 
             def forward(self, hidden_states, input_ids=None):
                 return hidden_states

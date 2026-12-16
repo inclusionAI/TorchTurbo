@@ -87,11 +87,6 @@ def _replace_moe_only(
         ep_group=ep_group,
         submodules=moe_submodules,
         layer_number=layer_number,
-        replay_layer_index=(
-            layer_number
-            if layer_number is not None and 0 <= layer_number < hf_config.num_hidden_layers
-            else None
-        ),
         sp_group=sp_info["sp_group"],
     )
 

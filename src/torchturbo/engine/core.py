@@ -1281,15 +1281,15 @@ class TorchTurboEngine:
             yield
             return
 
+        from ..models.modules.moe.router_replay import RouterReplay
+
         ctx["rollout_expert_ids"] = replay.ids
         previous = [(layer, layer._runtime_inputs) for layer in replay.layers]
         try:
             for layer, runtime in previous:
-                layer.set_runtime_inputs(dataclasses.replace(
-                    runtime,
-                    replay_expert_ids=replay.ids,
-                    replay_validated=True,
-                ))
+                indices = replay.ids[:, layer.layer_number, :]
+                router_replay = RouterReplay(indices, replay.missing_rows)
+                layer.set_runtime_inputs(dataclasses.replace(runtime, router_replay=router_replay))
             yield
         finally:
             for layer, runtime in previous:

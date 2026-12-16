@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.router import TopKRouter
+from torchturbo.models.modules.moe.router_replay import RouterReplay
 from torchturbo.models.modules.moe.utils import topk_softmax_with_capacity
 
 
@@ -27,7 +28,7 @@ def test_replace_scores_and_gradients(score, pre, topk, compact, use_hash):
     )
     dynamic = topk_softmax_with_capacity(logits, topk, **options)
     probs, mapping, selected = topk_softmax_with_capacity(
-        logits, topk, replay_expert_ids=ids, **options,
+        logits, topk, router_replay=RouterReplay.from_ids(ids, 4), **options,
     )
     for actual, baseline in zip((probs, mapping, selected), dynamic):
         torch.testing.assert_close(actual[1], baseline[1], rtol=0, atol=0)
@@ -56,6 +57,54 @@ def test_replace_scores_and_gradients(score, pre, topk, compact, use_hash):
     )
 
 
+@pytest.mark.parametrize("missing", [[], [1], [0, 1, 2]])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_dynamic_topk_only_visits_missing_rows(monkeypatch, missing, grouped):
+    logits = torch.tensor([[5., 4., 2., 1.], [4., 3., 2., 1.], [3., 2., 1., 0.]])
+    ids = torch.tensor([[3, 1], [2, 3], [0, 2]])
+    expected = ids.clone()
+    if missing:
+        ids[missing] = -1
+        expected[missing] = torch.tensor([0, 1])
+    replay = RouterReplay.from_ids(ids, 4)
+    original = ids.clone()
+    calls = []
+    topk = torch.topk
+
+    def capture(scores, *args, **kwargs):
+        calls.append(scores.size(0))
+        return topk(scores, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", capture)
+    _, _, selected = topk_softmax_with_capacity(
+        logits, 2, num_groups=2, group_topk=1 if grouped else None,
+        compact_output=True, router_replay=replay,
+    )
+    if missing:
+        assert calls and all(size == len(missing) for size in calls)
+    else:
+        assert not calls
+    torch.testing.assert_close(selected, expected)
+    torch.testing.assert_close(ids, original)
+
+
+def test_hash_lookup_only_visits_missing_rows():
+    logits = torch.zeros(3, 4)
+    ids = torch.tensor([[3, 1], [-1, -1], [0, 2]])
+    # Only the missing row has an input ID in the hash table.
+    _, _, selected = topk_softmax_with_capacity(
+        logits, 2, use_hash_routing=True, hash_table=torch.tensor([[1, 2]]),
+        input_ids=torch.tensor([9, 0, 9]), compact_output=True,
+        router_replay=RouterReplay.from_ids(ids, 4),
+    )
+    assert selected.tolist() == [[3, 1], [1, 2], [0, 2]]
+    router = TopKRouter(MoEConfig(
+        hidden_size=4, num_moe_experts=4, moe_router_topk=2, num_hash_layers=1, vocab_size=4,
+    ), layer_number=0)
+    router.router_replay = RouterReplay.from_ids(selected, 4)
+    assert router.routing(logits)[2].tolist() == [[1, 3], [1, 2], [0, 2]]
+
+
 def test_replace_counts_final_experts():
     router = TopKRouter(MoEConfig(
         hidden_size=4, num_moe_experts=4, moe_router_topk=2,
@@ -69,7 +118,8 @@ def test_replace_counts_final_experts():
     _, _, dynamic, _ = router(x, accumulate_tokens_per_expert=False)
     assert dynamic.tolist() == [[0, 1], [0, 1]]
 
-    probs, _, selected, _ = router(x, replay_expert_ids=ids, replay_validated=True)
+    router.router_replay = RouterReplay.from_ids(ids, 4)
+    probs, _, selected, _ = router(x)
     assert selected.tolist() == [[1, 3], [0, 1]]
     assert router.local_tokens_per_expert.tolist() == [1., 2., 0., 1.]
     assert not router.pop_metrics()
@@ -83,10 +133,17 @@ def test_replace_counts_final_experts():
 
 @pytest.mark.parametrize("bad", [[-2, -2], [-1, 0], [2, 2], [0, 4]])
 def test_direct_invalid_rows(bad):
-    logits = torch.zeros(1, 4)
     ids = torch.tensor([bad])
     with pytest.raises(ValueError, match="distinct"):
-        topk_softmax_with_capacity(logits, 2, replay_expert_ids=ids)
+        RouterReplay.from_ids(ids, 4)
+
+
+def test_replay_shape_must_match_tokens_and_topk():
+    replay = RouterReplay.from_ids(torch.tensor([[1, 2]]), 4)
+    with pytest.raises(ValueError, match="shape"):
+        topk_softmax_with_capacity(torch.zeros(2, 4), 2, router_replay=replay)
+    with pytest.raises(ValueError, match="shape"):
+        topk_softmax_with_capacity(torch.zeros(1, 4), 1, router_replay=replay)
 
 
 @pytest.mark.parametrize("num_experts", [256, 512])
@@ -94,7 +151,9 @@ def test_highest_id_and_zero_are_legal(num_experts):
     ids = torch.tensor([[0], [num_experts - 1], [-1]], dtype=torch.int16)
     logits = torch.zeros(3, num_experts)
     logits[:, 2] = 1
-    _, _, indices = topk_softmax_with_capacity(logits, 1, replay_expert_ids=ids)
+    _, _, indices = topk_softmax_with_capacity(
+        logits, 1, router_replay=RouterReplay.from_ids(ids, num_experts),
+    )
     assert indices.tolist() == [[0], [num_experts - 1], [2]]
 
 
@@ -112,7 +171,8 @@ def test_replaying_dynamic_ids_preserves_padding_and_loss_gradients(compact):
     ids = reference[2].masked_fill(mask.reshape(-1, 1), -1)
     counts = router.local_tokens_per_expert.clone()
     metrics = router.pop_metrics()
-    replayed = router(x, padding_mask=mask, replay_expert_ids=ids, replay_validated=True)
+    router.router_replay = RouterReplay.from_ids(ids, 4)
+    replayed = router(x, padding_mask=mask)
     torch.testing.assert_close(replayed, reference)
     torch.testing.assert_close(router.local_tokens_per_expert, counts * 2)
     torch.testing.assert_close(router.pop_metrics(), metrics)
@@ -123,14 +183,13 @@ def test_replaying_dynamic_ids_preserves_padding_and_loss_gradients(compact):
     torch.testing.assert_close(*gradients)
 
 
-def test_validated_replace_has_no_scalar_reads():
+@pytest.mark.parametrize("last", [[1, 2], [-1, -1]])
+def test_validated_replace_has_no_scalar_reads(last):
     class CheckOps(torch.utils._python_dispatch.TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            assert func != torch.ops.aten._local_scalar_dense.default
+            assert func not in (torch.ops.aten._local_scalar_dense.default, torch.ops.aten.nonzero.default)
             return func(*args, **(kwargs or {}))
 
+    replay = RouterReplay.from_ids(torch.tensor([[1, 3], last]), 4)
     with CheckOps():
-        topk_softmax_with_capacity(
-            torch.zeros(1, 4), 2, replay_expert_ids=torch.tensor([[1, 3]]),
-            replay_validated=True,
-        )
+        topk_softmax_with_capacity(torch.zeros(2, 4), 2, router_replay=replay)

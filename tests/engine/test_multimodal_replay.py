@@ -16,6 +16,7 @@ from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.core import TorchTurboEngine
 from torchturbo.engine.metrics import MetricTracker
+from torchturbo.engine.routing_replay import validate_replay_batch
 from torchturbo.models.base import TurboVLMModel
 from torchturbo.models.modules.attention.ulysses import (
     SequenceParallelInputSlicingSpec,
@@ -29,30 +30,31 @@ from torchturbo.models.modules.moe.router import TopKRouter
 class _Layer(BaseMoELayer):
     def __init__(self, index):
         nn.Module.__init__(self)
-        self.layer_number = self.replay_layer_index = index
+        self.layer_number = index
         self._runtime_inputs = MoERuntimeInputs()
         self.router = TopKRouter(MoEConfig(
             hidden_size=4, num_moe_experts=4, moe_router_topk=2,
             moe_router_score_function="sigmoid",
-        ))
+        ), layer_number=index)
         with torch.no_grad():
             self.router.weight.copy_(torch.eye(4))
         self.seen = []
 
     def forward(self, hidden_states, input_ids=None):
-        ids = self._get_replay_expert_ids()
-        self.seen.append((ids, self._runtime_inputs.replay_validated))
-        probs, _, _, _ = self.router(
-            hidden_states, replay_expert_ids=ids,
-            replay_validated=self._runtime_inputs.replay_validated,
-        )
+        assert self.router.router_replay is self._runtime_inputs.router_replay
+        self.seen.append(self.router.router_replay)
+        probs, _, _, _ = self.router(hidden_states)
         return probs.reshape_as(hidden_states)
 
 
 class _Model(TurboVLMModel, nn.Module):
     def __init__(self, reentrant):
         super().__init__()
-        self.config = PretrainedConfig(num_hidden_layers=3)
+        self.config = PretrainedConfig(
+            num_hidden_layers=3, first_k_dense_replace=1, num_nextn_predict_layers=0,
+            dspark_block_size=0, dspark_num_layers=0,
+        )
+        self.config.model_type = "bailing_hybrid"
         self.embedding = nn.Embedding(4, 4)
         self.layers = nn.ModuleList([_Layer(1), _Layer(2)])
         self.reentrant = reentrant
@@ -127,6 +129,7 @@ def test_repeated_logprobs_and_training_cleanup(mode):
     reference = engine.compute_logprobs([item])
     assert not engine.metric_tracker.counts
     assert layer._runtime_inputs is previous
+    assert layer.router.router_replay is None
 
     def loss(logprobs, entropy, mb_input):
         torch.testing.assert_close(logprobs, reference)
@@ -138,11 +141,12 @@ def test_repeated_logprobs_and_training_cleanup(mode):
         [item], process_fn=None, loss_fn=loss, loss_weight_fn=lambda _: torch.tensor(1.),
     )
     assert layer._runtime_inputs is previous
+    assert layer.router.router_replay is None
     assert layer.seen
     if mode == "disabled":
-        assert all(ids is None and not validated for ids, validated in layer.seen)
+        assert all(replay is None for replay in layer.seen)
     else:
-        assert all(ids is not None and validated for ids, validated in layer.seen)
+        assert all(replay is not None for replay in layer.seen)
     assert not engine.metric_tracker.counts
 
 
@@ -167,6 +171,66 @@ def test_partial_moe_replacement_is_rejected(model_type):
     engine.model.layers[-1] = nn.Identity()
     with pytest.raises(ValueError, match="decoder columns"):
         engine.compute_logprobs([item])
+
+
+@pytest.mark.parametrize("model_type,dspark", [
+    ("bailing_hybrid", False), ("bailing_moe_v3_vl", False),
+    ("deepseek_v4", False), ("deepseek_v4", True),
+])
+def test_replay_uses_absolute_columns_and_skips_prediction_layers(model_type, dspark):
+    engine = _engine()
+    config = engine.model.config
+    config.model_type = model_type
+    config.num_nextn_predict_layers = 0 if dspark else 1
+    if dspark:
+        config.dspark_block_size = 4
+        config.dspark_num_layers = 1
+    layers = engine.model.layers
+    layers[0], layers[1] = layers[1], layers[0]
+    item = _packed(engine)
+    ids = item["padded_mb"]["rollout_expert_ids"]
+    if model_type == "deepseek_v4":
+        layers.append(_Layer(0))
+        ids[:, 0] = ids[:, 1]
+    prediction = _Layer(3)
+    layers.append(prediction)
+    engine.compute_logprobs([item])
+    assert prediction.seen == [None]
+    for layer in layers[:-1]:
+        replay = layer.seen[0]
+        torch.testing.assert_close(replay.topk_indices, ids[:, layer.layer_number])
+        assert replay.missing_rows is layers[0].seen[0].missing_rows
+
+
+def test_replay_missing_rows_are_local_to_each_microbatch():
+    engine = _engine()
+    items = []
+    for length, missing in [(3, []), (5, [1, 4]), (2, [0, 1]), (4, [2])]:
+        tokens = torch.arange(length)
+        ids = torch.tensor([0, 1]).expand(length, 3, 2).clone()
+        if missing:
+            ids[missing] = -1
+        items.append({
+            "orig_mb": {"input_ids": tokens},
+            "padded_mb": {"input_ids": tokens.unsqueeze(0), "rollout_expert_ids": ids},
+        })
+    replays = validate_replay_batch(engine.model, items, engine.config.moe.routing_replay_mode, 1)
+    assert [r.missing_rows.tolist() for r in replays] == [[], [1, 4], [0, 1], [2]]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_prediction_layer_numbers_are_checked_before_exclusion(duplicate):
+    engine = _engine()
+    engine.model.config.num_nextn_predict_layers = 1
+    prediction = _Layer(3)
+    engine.model.layers.append(prediction)
+    if duplicate:
+        engine.model.layers.append(_Layer(3))
+    else:
+        prediction.router.layer_number = 1
+    with pytest.raises(ValueError, match="layer number"):
+        engine.compute_logprobs([_packed(engine)])
+    assert not engine.model.layers[0].seen
 
 
 def test_replay_rejects_reordered_prefix(monkeypatch):
@@ -202,7 +266,13 @@ def test_forward_only_and_exception_restore_inputs():
     assert layer._runtime_inputs is previous
     assert layer.router.weight.grad is None
 
-    def fail(*args):
+    def fail(logits, ctx, loss_fn):
+        for module in engine.model.layers:
+            assert module.router.router_replay is module._runtime_inputs.router_replay
+            torch.testing.assert_close(
+                module.router.router_replay.topk_indices,
+                ctx["rollout_expert_ids"][:, module.layer_number],
+            )
         raise RuntimeError("loss error")
 
     with pytest.raises(RuntimeError, match="loss error"):
@@ -210,12 +280,15 @@ def test_forward_only_and_exception_restore_inputs():
             [item], process_fn=fail, loss_fn=None, loss_weight_fn=lambda _: torch.tensor(1.),
         )
     assert layer._runtime_inputs is previous
-    assert layer._runtime_inputs.replay_expert_ids is None
+    for module in engine.model.layers:
+        assert module._runtime_inputs.router_replay is None
+        assert module.router.router_replay is None
 
 
 @pytest.mark.parametrize("error", [
     "missing", "duplicate", "range", "partial", "float", "bool", "layers", "topk",
-    "unmapped", "duplicate_index", "out_of_bounds", "different_experts", "swapped",
+    "unmapped", "duplicate_index", "out_of_bounds", "different_experts", "mismatch",
+    "negative", "unsupported",
 ])
 def test_reject_bad_replay_before_forward(error):
     engine = _engine()
@@ -239,11 +312,14 @@ def test_reject_bad_replay_before_forward(error):
         mb["rollout_expert_ids"] = ids[..., :1]
     elif error == "different_experts":
         layer.router.config.num_moe_experts = 3
-    elif error == "swapped":
-        engine.model.layers[0].replay_layer_index = 2
-        layer.replay_layer_index = 1
+    elif error == "unsupported":
+        engine.model.config.model_type = "unsupported"
+    elif error == "mismatch":
+        layer.router.layer_number = 1
     else:
-        layer.replay_layer_index = {"unmapped": None, "duplicate_index": 1, "out_of_bounds": 3}[error]
+        numbers = {"unmapped": None, "duplicate_index": 1, "out_of_bounds": 3, "negative": -1}
+        layer.layer_number = numbers[error]
+        layer.router.layer_number = layer.layer_number
     with pytest.raises(ValueError):
         _train(engine, items)
     assert not engine.model.layers[0].seen
@@ -282,14 +358,15 @@ def _sp_worker(rank, init_file):
                     loss_fn=None, loss_weight_fn=lambda _: torch.tensor(1.),
                 )
                 for layer in engine.model.layers:
-                    assert layer._runtime_inputs.replay_expert_ids is None
+                    assert layer._runtime_inputs.router_replay is None
+                    assert layer.router.router_replay is None
                     assert layer.seen
-                    for ids, validated in layer.seen:
+                    for replay in layer.seen:
                         if mode == "disabled":
-                            assert ids is None and not validated
+                            assert replay is None
                         else:
-                            assert validated
-                            torch.testing.assert_close(ids, expected[:, layer.replay_layer_index])
+                            torch.testing.assert_close(replay.topk_indices, expected[:, layer.layer_number])
+                            assert replay.missing_rows.tolist() == ([] if rank == 0 else [2, 3])
                 for actual, ref in (
                     (engine.model.embedding.weight, reference.model.embedding.weight),
                     (padded["pixel_values"], ref_item["padded_mb"]["pixel_values"]),

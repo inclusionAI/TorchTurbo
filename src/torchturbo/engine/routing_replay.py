@@ -22,42 +22,53 @@ class ValidatedReplay:
 
     layers: tuple[BaseMoELayer, ...]
     ids: torch.Tensor
+    missing_rows: torch.Tensor
 
 
 def _decoder_layers(model: nn.Module) -> tuple[int, tuple[BaseMoELayer, ...]]:
     from ..models.modules.moe.moe_layer import BaseMoELayer
 
     modules = [m for m in model.modules() if isinstance(m, BaseMoELayer)]
-    if not any(m.replay_layer_index is not None for m in modules):
+    if not modules:
         raise ValueError("rollout_expert_ids require a model with replayable decoder MoE layers")
 
+    model_type = model.config.model_type
+    if model_type not in ("bailing_hybrid", "bailing_moe_v3_vl", "deepseek_v4"):
+        raise ValueError(f"Unsupported model for routing replay: {model_type}")
     text_config = model.config.get_text_config()
     num_layers = text_config.num_hidden_layers
-    mapped = {}
-    for layer in modules:
-        index = layer.replay_layer_index
-        if index is None:
-            # Prediction layers follow the decoder and have no rollout column.
-            if layer.layer_number is not None and layer.layer_number >= num_layers:
-                continue
-            raise ValueError(f"Missing replay index for decoder MoE layer {layer.layer_number}")
-        if not 0 <= index < num_layers or index in mapped:
-            raise ValueError(f"Expected unique replay layer indices in [0, {num_layers}), got {index}")
-        if index != layer.layer_number:
-            raise ValueError(f"Replay column {index} does not match decoder layer {layer.layer_number}")
-        mapped[index] = layer
+    if model_type == "deepseek_v4":
+        first = 0
+        prediction_layers = (
+            text_config.dspark_num_layers
+            if text_config.dspark_block_size > 0
+            else text_config.num_nextn_predict_layers
+        )
+    else:
+        first = text_config.first_k_dense_replace
+        prediction_layers = text_config.num_nextn_predict_layers
 
+    by_number = {}
+    for layer in modules:
+        index = layer.layer_number
+        if index is None or not 0 <= index < num_layers + prediction_layers:
+            raise ValueError(f"Invalid MoE layer number for {model_type}: {index}")
+        if index in by_number:
+            raise ValueError(f"Duplicate MoE layer number: {index}")
+        if index != layer.router.layer_number:
+            raise ValueError(f"Router layer number {layer.router.layer_number} differs from layer {index}")
+        by_number[index] = layer
+
+    # MTP and DSpark layers follow the decoder and have no rollout column.
+    mapped = {index for index in by_number if index < num_layers}
     # A partial parallel plan can leave a native MoE outside BaseMoELayer.
-    model_type = model.config.model_type
-    if model_type in ("bailing_hybrid", "bailing_moe_v3_vl", "deepseek_v4"):
-        first = 0 if model_type == "deepseek_v4" else text_config.first_k_dense_replace
-        expected = set(range(first, num_layers))
-        if mapped.keys() != expected:
-            raise ValueError(
-                f"Replay decoder columns differ from {model_type}: "
-                f"missing={sorted(expected - mapped.keys())}, extra={sorted(mapped.keys() - expected)}"
-            )
-    return num_layers, tuple(mapped.values())
+    expected = set(range(first, num_layers))
+    if not mapped or mapped != expected:
+        raise ValueError(
+            f"Replay decoder columns differ from {model_type}: "
+            f"missing={sorted(expected - mapped)}, extra={sorted(mapped - expected)}"
+        )
+    return num_layers, tuple(by_number[index] for index in range(first, num_layers))
 
 
 def _local_ids(
@@ -83,13 +94,16 @@ def _local_ids(
     return ids.to(device=tokens.device)
 
 
-def _invalid_tokens(ids: torch.Tensor, layers: tuple[BaseMoELayer, ...]) -> torch.Tensor:
-    from ..models.modules.moe.utils import valid_replay_rows
+def _replay_masks(
+    ids: torch.Tensor, layers: tuple[BaseMoELayer, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return invalid and fully missing token masks across routed layers."""
+    from ..models.modules.moe.router_replay import valid_replay_rows
 
     # Check each group against its own router bounds. Dense slots are unused.
     groups: dict[int, list[int]] = {}
     for layer in layers:
-        groups.setdefault(layer.router.config.num_moe_experts, []).append(layer.replay_layer_index)
+        groups.setdefault(layer.router.config.num_moe_experts, []).append(layer.layer_number)
     valid = torch.ones(ids.size(0), dtype=torch.bool, device=ids.device)
     missing = torch.ones_like(valid)
     for num_experts, indices in groups.items():
@@ -99,7 +113,7 @@ def _invalid_tokens(ids: torch.Tensor, layers: tuple[BaseMoELayer, ...]) -> torc
             rows = rows.int()
         valid &= valid_replay_rows(rows, num_experts).all(dim=1)
         missing &= (rows == -1).all(dim=(1, 2))
-    return ~(valid | missing)
+    return ~(valid | missing), missing
 
 
 def validate_replay_batch(
@@ -115,9 +129,11 @@ def validate_replay_batch(
         return [None] * len(padded)
 
     device = padded[0]["input_ids"].device if padded else next(model.parameters()).device
-    routes: list[ValidatedReplay | None] = []
+    local_ids = []
+    missing_masks = []
     invalid = []
     error = None
+    index = 0
     try:
         num_layers, layers = _decoder_layers(model)
         topk = layers[0].router.config.moe_router_topk
@@ -125,7 +141,6 @@ def validate_replay_batch(
             raise ValueError("All replay layers must have the same topk")
         for index, mb in enumerate(padded):
             if not enabled and mb.get("rollout_expert_ids") is None:
-                routes.append(None)
                 continue
             ids = _local_ids(mb, sp_size, num_layers, topk)
             original = get_packed_mb_orig(mb_list[index]).get("input_ids")
@@ -139,10 +154,13 @@ def validate_replay_batch(
                 raise ValueError("Packed length must preserve the original token prefix")
             prefix = tokens[0, :original.numel()]
             reordered = (prefix != original.reshape(-1).to(prefix.device)).any()
-            invalid.append((index, reordered, _invalid_tokens(ids, layers)))
-            routes.append(ValidatedReplay(layers, ids) if enabled else None)
+            bad, missing = _replay_masks(ids, layers)
+            invalid.append((index, reordered, bad))
+            if enabled:
+                local_ids.append(ids)
+                missing_masks.append(missing)
     except ValueError as exc:
-        error = f"Routing replay microbatch {len(routes)}: {exc}"
+        error = f"Routing replay microbatch {index}: {exc}"
 
     failed = torch.tensor(int(error is not None), dtype=torch.int32, device=device)
     if invalid:
@@ -151,7 +169,10 @@ def validate_replay_batch(
     if enabled and dist.is_initialized() and dist.get_world_size() > 1:
         # FSDP2 spans the training world. DP alone excludes the other SP shards.
         dist.all_reduce(failed, op=dist.ReduceOp.MAX)
-    if failed.item():
+    # Read local counts alongside the global status, never once per router.
+    missing_counts = [mask.sum() for mask in missing_masks]
+    status, *counts = torch.stack([failed, *missing_counts]).tolist()
+    if status:
         if error is not None:
             raise ValueError(error)
         for index, reordered, mask in invalid:
@@ -164,4 +185,17 @@ def validate_replay_batch(
                     "expected distinct in-range IDs or -1 across all routed layers"
                 )
         raise ValueError("Routing replay validation failed on another training rank")
+    if not enabled or not padded:
+        return [None] * len(padded)
+
+    # Compact all missing positions once, then rebase to each microbatch's token layout.
+    if any(counts):
+        positions = torch.cat(missing_masks).nonzero(as_tuple=True)[0]
+    else:
+        positions = torch.empty(0, dtype=torch.long, device=device)
+    routes = []
+    offset = 0
+    for ids, rows in zip(local_ids, positions.split(counts), strict=True):
+        routes.append(ValidatedReplay(layers, ids, rows - offset))
+        offset += ids.size(0)
     return routes

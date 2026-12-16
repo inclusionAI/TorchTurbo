@@ -78,8 +78,8 @@ def _original_block(name, config):
     return block
 
 
-@pytest.mark.parametrize("index,expected", [(2, 2), (4, None)])
-def test_replay_uses_absolute_decoder_columns(monkeypatch, index, expected):
+@pytest.mark.parametrize("index", [2, 4])
+def test_replay_preserves_absolute_layer_numbers(monkeypatch, index):
     def capture(**kwargs):
         return SimpleNamespace(**kwargs)
 
@@ -95,7 +95,6 @@ def test_replay_uses_absolute_decoder_columns(monkeypatch, index, expected):
             MoESubmodules(), EngineConfig(),
         )
         assert layer.layer_number == index
-        assert layer.replay_layer_index == expected
 
 
 @pytest.mark.parametrize("virtual", [False, True], ids=["flex", "moonep"])

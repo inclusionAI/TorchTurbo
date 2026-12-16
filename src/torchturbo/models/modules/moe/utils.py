@@ -14,6 +14,8 @@ import torch
 
 from torchturbo.runtime import get_device_runtime
 
+from .router_replay import RouterReplay
+
 
 def slice_tensor_for_ep_rank(tensor, ep_rank, ep_world_size):
     assert ep_world_size > 0, "must be"
@@ -124,40 +126,6 @@ def maybe_move_tensor_to_cpu(
     return tensor
 
 
-def valid_replay_rows(ids: torch.Tensor, num_experts: int) -> torch.Tensor:
-    """Return a mask of rows containing distinct, in-range expert IDs."""
-    valid = ((ids >= 0) & (ids < num_experts)).all(dim=-1)
-    if ids.size(-1) > 1:
-        ordered = ids.sort(dim=-1).values
-        valid &= (ordered[..., 1:] != ordered[..., :-1]).all(dim=-1)
-    return valid
-
-
-def _replay_indices(
-    dynamic: torch.Tensor,
-    recorded: torch.Tensor,
-    num_experts: int,
-    validated: bool,
-) -> torch.Tensor:
-    if recorded.shape != dynamic.shape:
-        raise ValueError(
-            f"replay_expert_ids must match dynamic top-k shape {tuple(dynamic.shape)}, "
-            f"got {tuple(recorded.shape)}"
-        )
-    if not validated and (
-        recorded.is_floating_point() or recorded.is_complex() or recorded.dtype == torch.bool
-    ):
-        raise ValueError("replay_expert_ids must have an integer dtype")
-    recorded = recorded.to(device=dynamic.device, dtype=dynamic.dtype)
-    if validated:
-        valid = recorded[:, 0] >= 0
-    else:
-        valid = valid_replay_rows(recorded, num_experts)
-        if not (valid | (recorded == -1).all(dim=-1)).all():
-            raise ValueError("Expected distinct in-range expert IDs or an all -1 row")
-    return torch.where(valid.unsqueeze(-1), recorded, dynamic)
-
-
 def topk_softmax_with_capacity(
     logits: torch.Tensor,
     topk: int,
@@ -172,8 +140,7 @@ def topk_softmax_with_capacity(
     input_ids: Optional[torch.Tensor] = None,
     compact_output: bool = False,
     *,
-    replay_expert_ids: torch.Tensor | None = None,
-    replay_validated: bool = False,
+    router_replay: RouterReplay | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select fixed-top-k experts and compute their routing probabilities.
     Args:
@@ -186,9 +153,7 @@ def topk_softmax_with_capacity(
         score_function (str): "softmax", "sigmoid", or "sqrtsoftplus".
         expert_bias (torch.Tensor): The bias added to logits for expert routing.
         compact_output (bool): Return weights and routes in top-k column order.
-        replay_expert_ids: Local rollout expert IDs [tokens, topk]. All -1 rows
-            keep the current selection.
-        replay_validated: The engine already validated all local rows.
+        router_replay: Validated local expert selections and missing row indices.
 
     Returns:
         Routing weights, assignment map, and selected expert IDs in top-k order.
@@ -198,21 +163,6 @@ def topk_softmax_with_capacity(
     assert (
         logits.dim() == 2
     ), f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
-    num_tokens, num_experts = logits.shape
-
-    def compute_topk(scores, topk, num_groups=None, group_topk=None):
-        if group_topk:
-            return group_limited_topk(
-                scores=scores,
-                topk=topk,
-                num_tokens=num_tokens,
-                num_experts=num_experts,
-                num_groups=num_groups,
-                group_topk=group_topk,
-            )
-        else:
-            return torch.topk(scores, k=topk, dim=1)
-
     if score_function == "softmax":
         scores = torch.softmax(logits, dim=-1, dtype=torch.float32) if use_pre_softmax else logits
     elif score_function == "sigmoid":
@@ -222,23 +172,37 @@ def topk_softmax_with_capacity(
     else:
         raise ValueError(f"Invalid score_function: {score_function}")
 
-    # Only unbiased dynamic top-k can reuse its selected values directly.
-    selected = None
-    if use_hash_routing:
-        assert (
-            hash_table is not None and input_ids is not None
-        ), "Hash routing requires hash_table and input_ids."
-        top_indices = hash_table[input_ids]
-    elif expert_bias is not None and (score_function != "softmax" or use_pre_softmax):
-        _, top_indices = compute_topk(scores + expert_bias.float(), topk, num_groups, group_topk)
-    else:
-        selected, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+    def dynamic_topk(rows: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.Tensor]:
+        if use_hash_routing:
+            if input_ids is None:
+                raise ValueError("Hash routing requires input_ids.")
+            if hash_table is None:
+                raise ValueError("Hash routing requires a hash table.")
+            tokens = input_ids if rows is None else input_ids.index_select(0, rows)
+            return None, hash_table[tokens].long()
 
-    if replay_expert_ids is not None:
-        top_indices = _replay_indices(
-            top_indices, replay_expert_ids, num_experts, replay_validated,
-        )
-        selected = None
+        candidates = scores if rows is None else scores.index_select(0, rows)
+        biased = expert_bias is not None and (score_function != "softmax" or use_pre_softmax)
+        if biased:
+            candidates = candidates + expert_bias.float()
+        if group_topk:
+            values, indices = group_limited_topk(
+                scores=candidates,
+                topk=topk,
+                num_tokens=candidates.size(0),
+                num_experts=candidates.size(1),
+                num_groups=num_groups,
+                group_topk=group_topk,
+            )
+        else:
+            values, indices = torch.topk(candidates, k=topk, dim=1)
+        # Bias affects selection only. Gather weights from the original scores.
+        return (None if biased else values), indices
+
+    if router_replay is None:
+        selected, top_indices = dynamic_topk(None)
+    else:
+        selected, top_indices = router_replay.get_replay_topk(scores, topk, dynamic_topk)
 
     # Gather current-model scores only after the final logical IDs are known.
     if selected is None:
