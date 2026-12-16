@@ -1,39 +1,20 @@
-"""HiFloat8 Linear selection and backend recipe."""
+"""Per-tensor training ranges for dense and grouped HiFloat8 projections."""
 
-from __future__ import annotations
+from typing import TypeVar
 
-from typing import TYPE_CHECKING
+from torchao import hifloat8
 
-from torch import nn
+from torchturbo.engine.config import QuantizationConfig
 
-if TYPE_CHECKING:
-    from ...engine.config import QuantizationConfig
+from ..modules import gradient_options
 
-if TYPE_CHECKING:
-    from torchao_npu.features.training.hifloat8 import HiFloat8LinearConfig
-
-from .recipe import make_policy
+_Recipe = TypeVar("_Recipe", hifloat8.HiFloat8LinearConfig, hifloat8.HiFloat8GMMConfig)
 
 
-def select_linears(
-    candidates: list[tuple[str, nn.Module]], config: QuantizationConfig,
-) -> set[str]:
-    """Select supported dense modules without touching their parameters."""
-    if not config.linear:
-        return set()
-    from torchao_npu.features.training.hifloat8 import HiFloat8Linear
-
-    return {
-        fqn for fqn, module in candidates
-        if type(module) in (nn.Linear, HiFloat8Linear)
-        and module.in_features % 64 == 0
-        and module.out_features % 64 == 0
-    }
-
-
-def make_linear_config(config: QuantizationConfig) -> HiFloat8LinearConfig:
-    """Build the backend-owned dense training configuration."""
-    import torchao_npu  # noqa: F401
-    from torchao_npu.features.training.hifloat8 import HiFloat8LinearConfig
-
-    return HiFloat8LinearConfig(**make_policy(config))
+def make_recipe(recipe: type[_Recipe], config: QuantizationConfig) -> _Recipe:
+    return recipe(
+        input_dst_type_max=15.0,
+        weight_dst_type_max=15.0,
+        grad_dst_type_max=224.0,
+        **gradient_options(config, recipe),
+    )

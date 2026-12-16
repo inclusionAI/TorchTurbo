@@ -647,9 +647,6 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
             )
 
         base = self.base_layer
-        E = base.num_local_experts
-        H = base.config.hidden_size
-        F = base.config.moe_ffn_hidden_size
 
         # Handle moe_apply_probs_on_input (same as base GroupedMLP).
         if base.config.moe_apply_probs_on_input:

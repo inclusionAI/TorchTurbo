@@ -272,7 +272,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_enabled",
         config_path="quantization.enabled",
         type=string_to_bool,
-        help="Low precision compute setting: enabled.",
+        help="Enable FP8 training on NPU with FSDP2.",
     ),
     TurboArgSpec(
         name="quantization_backend",
@@ -280,7 +280,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_backend",
         config_path="quantization.backend",
         choices=("torchao_npu",),
-        help="Low precision compute setting: backend.",
+        help="Select the TorchAO training backend.",
     ),
     TurboArgSpec(
         name="quantization_format",
@@ -296,7 +296,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_linear",
         config_path="quantization.linear",
         type=string_to_bool,
-        help="Low precision compute setting: linear.",
+        help="Convert eligible dense Linear layers to FP8.",
     ),
     TurboArgSpec(
         name="quantization_moe",
@@ -304,7 +304,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_moe",
         config_path="quantization.moe",
         type=string_to_bool,
-        help="Low precision compute setting: moe.",
+        help="Convert native grouped expert projections to FP8.",
     ),
     TurboArgSpec(
         name="quantization_dgrad",
@@ -312,7 +312,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_dgrad",
         config_path="quantization.dgrad",
         type=string_to_bool,
-        help="Low precision compute setting: dgrad.",
+        help="Use FP8 to compute input gradients when supported by the backend.",
     ),
     TurboArgSpec(
         name="quantization_wgrad",
@@ -320,7 +320,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_wgrad",
         config_path="quantization.wgrad",
         type=string_to_bool,
-        help="Low precision compute setting: wgrad.",
+        help="Use FP8 to compute weight gradients when supported by the backend.",
     ),
     TurboArgSpec(
         name="quantization_include_fqns",
@@ -328,7 +328,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_include_fqns",
         config_path="quantization.include_fqns",
         action="append",
-        help="Low precision compute setting: include_fqns.",
+        help="Restrict conversion to a canonical module name pattern. Repeat for more patterns.",
     ),
     TurboArgSpec(
         name="quantization_exclude_fqns",
@@ -336,7 +336,7 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_quantization_exclude_fqns",
         config_path="quantization.exclude_fqns",
         action="append",
-        help="Low precision compute setting: exclude_fqns.",
+        help="Exclude a canonical module name pattern. Exclusions take priority over inclusions.",
     ),
 
     TurboArgSpec(

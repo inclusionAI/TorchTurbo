@@ -1,27 +1,21 @@
-"""MXFP8 module conversion."""
-
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+"""Apply a shared MXFP8 block-32 recipe to the selected projections."""
 
 from torch import nn
+from torchao.quantization import quantize_
 
-if TYPE_CHECKING:
-    from ...engine.config import QuantizationConfig
+from torchturbo.engine.config import QuantizationConfig
+from torchturbo.models.modules.moe.experts import GroupedMLP
+
+from .expert import MXFP8GroupedGemm
+from .linear import make_recipe
 
 
-def apply_quantization(
-    model: nn.Module,
-    config: QuantizationConfig,
-    candidates: list[tuple[str, nn.Module]],
-) -> tuple[int, int]:
-    """Convert the selected dense and expert modules."""
-    from . import expert, linear
-
-    linears = linear.select_linears(candidates, config)
-    experts = expert.select_experts(candidates, config)
+def convert(
+    model: nn.Module, config: QuantizationConfig, linears: set[str], experts: dict[str, GroupedMLP],
+) -> None:
+    recipe = make_recipe(config)
     if linears:
-        linear.quantize_linears(model, config, linears)
-    if experts:
-        expert.quantize_experts(model, config, experts)
-    return len(linears), len(experts)
+        quantize_(model, recipe, filter_fn=lambda module, fqn: fqn in linears)
+    for module in experts.values():
+        module.fc1_linear.grouped_gemm = MXFP8GroupedGemm(recipe)
+        module.fc2_linear.grouped_gemm = MXFP8GroupedGemm(recipe)

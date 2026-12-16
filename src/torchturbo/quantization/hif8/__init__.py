@@ -1,36 +1,22 @@
-"""One-pass HiFloat8 dense and expert conversion."""
-
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+"""Convert dense and grouped HiFloat8 modules in one TorchAO pass."""
 
 from torch import nn
+from torchao import hifloat8
+from torchao.quantization import quantize_
 
-if TYPE_CHECKING:
-    from ...engine.config import QuantizationConfig
+from torchturbo.engine.config import QuantizationConfig
+from torchturbo.models.modules.moe.experts import GroupedMLP
+
+from .expert import prepare_experts
+from .linear import make_recipe
 
 
-def apply_quantization(
-    model: nn.Module,
-    config: QuantizationConfig,
-    candidates: list[tuple[str, nn.Module]],
-) -> tuple[int, int]:
-    """Convert dense and expert leaves with a single composite backend recipe."""
-    from . import expert, linear
-
-    linears = linear.select_linears(candidates, config)
-    experts = expert.select_experts(candidates, config)
-    if not linears and not experts:
-        return 0, 0
-
-    import torchao_npu  # noqa: F401
-    from torchao.quantization import quantize_
-    from torchao_npu.features.training.hifloat8 import HiFloat8Config
-
-    recipe = HiFloat8Config(
-        linear_config=linear.make_linear_config(config) if linears else None,
-        grouped_config=expert.make_expert_config(config) if experts else None,
+def convert(
+    model: nn.Module, config: QuantizationConfig, linears: set[str], experts: dict[str, GroupedMLP],
+) -> None:
+    recipe = hifloat8.HiFloat8Config(
+        linear_config=make_recipe(hifloat8.HiFloat8LinearConfig, config) if linears else None,
+        grouped_config=make_recipe(hifloat8.HiFloat8GMMConfig, config) if experts else None,
     )
-    targets = linears | expert.prepare_experts(model, config, experts)
+    targets = linears | prepare_experts(experts)
     quantize_(model, recipe, filter_fn=lambda module, fqn: fqn in targets)
-    return len(linears), len(experts)

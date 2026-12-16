@@ -153,7 +153,6 @@ class QuantizationConfig:
         return list(patterns)
 
 
-
 @dataclass
 class OpsConfig:
     """Op dispatch policy and optional per-op overrides."""

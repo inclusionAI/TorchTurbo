@@ -44,7 +44,7 @@ from torchturbo.parallel import (
     FSDPParallelPlan,
     FSDPPlanSpec,
 )
-from torchturbo.runtime import CommPattern, DeviceRuntime
+from torchturbo.runtime import CommPattern, DeviceRuntime, TurboDevice
 from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
@@ -507,6 +507,8 @@ class FSDP2Backend(BaseBackend):
         if self.config.quantization.enabled:
             from ....quantization.modules import apply_quantization
 
+            if self.device_runtime.turbo_device != TurboDevice.NPU:
+                raise ValueError("TorchAO FP8 training requires the NPU runtime.")
             apply_quantization(
                 model, self.config.quantization, model_fqn_map=self._model_fqn_map,
             )

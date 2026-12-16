@@ -401,23 +401,18 @@ class OpDispatcher:
             impl=impl,
         )
 
-    def quantized_grouped_matmul(
+    def mxfp8_grouped_matmul(
         self,
         x: torch.Tensor,
         weight: torch.Tensor,
-        group_list: torch.Tensor,
+        offsets: torch.Tensor,
         *,
-        format: str = "e4m3",
-        trans_b: bool = False,
-        dgrad: bool = True,
-        wgrad: bool = True,
+        recipe: Any,
         impl: str | None = None,
     ) -> torch.Tensor:
+        """Run a packed MXFP8 projection with cumulative expert offsets."""
         return self._dispatch(
-            "quantized_grouped_matmul",
-            x, weight, group_list,
-            format=format, trans_b=trans_b, dgrad=dgrad, wgrad=wgrad,
-            impl=impl,
+            "mxfp8_grouped_matmul", x, weight, offsets, recipe=recipe, impl=impl,
         )
 
     def matmul_add(
