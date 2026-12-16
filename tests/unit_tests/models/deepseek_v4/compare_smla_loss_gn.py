@@ -7,11 +7,11 @@ JSON. The v3-baseline run uses the v3 code checkout; the smla-v2 run uses the
 dev-smla-v2 checkout (one experiment folder each, per the ZCode.md workflow):
 
     # v3 baseline dir
-    python tests/models/deepseek_v4/compare_smla_loss_gn.py --tag v3 --out v3.json
+    python tests/unit_tests/models/deepseek_v4/compare_smla_loss_gn.py --tag v3 --out v3.json
     # dev-smla-v2 dir
-    python tests/models/deepseek_v4/compare_smla_loss_gn.py --tag smla-v2 --out v2.json
+    python tests/unit_tests/models/deepseek_v4/compare_smla_loss_gn.py --tag smla-v2 --out v2.json
     # anywhere
-    python tests/models/deepseek_v4/compare_smla_loss_gn.py --compare v3.json v2.json
+    python tests/unit_tests/models/deepseek_v4/compare_smla_loss_gn.py --compare v3.json v2.json
 
 Use --train to also apply SGD updates between steps.
 
@@ -30,7 +30,7 @@ from pathlib import Path
 
 import torch
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 for _path in (SRC_ROOT, REPO_ROOT):
     if str(_path) not in sys.path:

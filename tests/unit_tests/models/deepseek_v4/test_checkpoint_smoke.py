@@ -3,7 +3,7 @@
 This test is intentionally opt-in because the small_dsv4 checkpoint is still
 large. Enable it with:
 
-    TT_DSV4_SMOKE_MODEL=/path/to/small_dsv4 pytest tests/models/deepseek_v4/test_checkpoint_smoke.py -q
+    TT_DSV4_SMOKE_MODEL=/path/to/small_dsv4 pytest tests/unit_tests/models/deepseek_v4/test_checkpoint_smoke.py -q
 """
 
 import os
@@ -24,7 +24,7 @@ import pytest
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))

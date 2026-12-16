@@ -6,7 +6,7 @@ This complements test_alignment.py:
 * this file compares the smaller attention/indexing/compression building blocks.
 
 Usage:
-    python tests/models/deepseek_v4/test_ops_precision.py --device cpu
+    python tests/unit_tests/models/deepseek_v4/test_ops_precision.py --device cpu
 """
 
 import argparse
@@ -30,7 +30,7 @@ except ModuleNotFoundError:
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 INFER_REFERENCE_DIR = Path(__file__).resolve().parent / "inference"
 for path in (SRC_ROOT, REPO_ROOT):

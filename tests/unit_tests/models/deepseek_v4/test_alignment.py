@@ -2,16 +2,16 @@
 
 The infer reference is the original DeepSeek V4 inference model, kept under:
 
-    tests/models/deepseek_v4/inference/model.py
+    tests/unit_tests/models/deepseek_v4/inference/model.py
 
 The modeling side uses the v3 implementation under:
 
     src/torchturbo/models/deepseek_v4/modeling_deepseek_v4.py
 
 Usage:
-    python tests/models/deepseek_v4/test_alignment.py --device cpu --seq-len 128
+    python tests/unit_tests/models/deepseek_v4/test_alignment.py --device cpu --seq-len 128
 
-    DEVICE=cpu SEQ_LEN=128 python tests/models/deepseek_v4/test_alignment.py
+    DEVICE=cpu SEQ_LEN=128 python tests/unit_tests/models/deepseek_v4/test_alignment.py
 """
 
 import argparse
@@ -32,8 +32,8 @@ except ModuleNotFoundError:
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
-# __file__ = <repo>/tests/models/deepseek_v4/test_alignment.py
-REPO_ROOT = Path(__file__).resolve().parents[3]
+# __file__ = <repo>/tests/unit_tests/models/deepseek_v4/test_alignment.py
+REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 INFER_REFERENCE_DIR = Path(__file__).resolve().parent / "inference"
 for path in (SRC_ROOT, REPO_ROOT):

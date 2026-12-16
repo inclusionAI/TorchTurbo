@@ -23,3 +23,12 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/torchturbo"]
+
+[tool.ruff.lint]
+# Preserve the legacy Ruff default instead of newer expanded rule sets.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: long-running pytest excluded from pull request CI",
+]

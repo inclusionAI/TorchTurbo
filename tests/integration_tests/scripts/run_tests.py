@@ -23,6 +23,14 @@ from typing import Any
 import yaml
 from gen_init_checkpoint import REPO_ROOT, asset_path, generate_checkpoint
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci.execution.consumer.runtime.model_dataset import (  # noqa: E402
+    allow_download_from_env,
+    resolve_model_dataset_args,
+)
+
 INTEGRATION_ROOT = Path(__file__).resolve().parents[1]
 TEST_CASES_ROOT = INTEGRATION_ROOT / "test_cases"
 
@@ -140,9 +148,21 @@ def cli_args(args: dict[str, Any]) -> list[str]:
     return result
 
 
-def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
+def run_case(
+    spec: TestCaseSpec,
+    golden_path: Path,
+    *,
+    output_dir: Path,
+    skip_install: bool,
+    forbid_update_golden: bool,
+    no_save_checkpoint: bool,
+) -> Path:
     """Run one isolated case; never reuse logs or mutate input assets."""
     case = load_case(spec)
+    if no_save_checkpoint:
+        case["TRAIN_ARGS"]["save_strategy"] = "no"
+    if forbid_update_golden and case["UPDATE_GOLDEN"]:
+        raise ValueError(f"{spec.test_name}: CI must not update golden values")
     framework = case["FRAMEWORK"]
     if framework == "swift":
         model_key = "model"
@@ -153,7 +173,8 @@ def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
     else:
         raise NotImplementedError(f"Training is not implemented for {framework}")
     validate_training(case, model_key)
-    install_dependencies(spec)
+    if not skip_install:
+        install_dependencies(spec)
     if case["COMPARE"] and not case["UPDATE_GOLDEN"] and not golden_path.is_file():
         raise FileNotFoundError(
             f"No {golden_path.name}; set UPDATE_GOLDEN to establish a baseline"
@@ -167,31 +188,27 @@ def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
     )
     # Apply environment before importing torch/tokenizers.
     os.environ.update(env)
+    args, _ = resolve_model_dataset_args(
+        case["TRAIN_ARGS"],
+        framework=framework,
+        root=INTEGRATION_ROOT,
+        allow_download=allow_download_from_env(env),
+    )
+    resolved_case = {**case, "TRAIN_ARGS": args}
     from transformers import AutoTokenizer
 
-    args = dict(case["TRAIN_ARGS"])
     if args.get(model_key):
-        model_path = asset_path(args[model_key])
-        for name in ("config.json", "model.safetensors.index.json"):
-            if not (model_path / name).is_file():
-                raise ValueError(
-                    f"Existing model requires {model_path / name}; source assets are never modified"
-                )
-        tokenizer_path = model_path
+        model_path = Path(args[model_key])
+        tokenizer_path = Path(args["tokenizer"]) if args.get("tokenizer") else model_path
     else:
         model_path = None
-        tokenizer_path = asset_path(args["tokenizer"])
-    # An explicit model owns its tokenizer. Never fall back to assets/tokenizer.
+        tokenizer_path = Path(args["tokenizer"])
     AutoTokenizer.from_pretrained(
         tokenizer_path, local_files_only=True, trust_remote_code=False
     )
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = (
-        INTEGRATION_ROOT
-        / "outputs"
-        / spec.output_name
-        / f"{stamp}-{uuid.uuid4().hex[:8]}"
-    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = output_dir / spec.output_name / f"{stamp}-{uuid.uuid4().hex[:8]}"
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "config.yaml").write_text(yaml.safe_dump(case, sort_keys=False))
     engine_path = run_dir / "tt_config.yaml"
@@ -200,7 +217,7 @@ def run_case(spec: TestCaseSpec, golden_path: Path) -> Path:
     )
     if model_path is None:
         model_path = generate_checkpoint(
-            case, run_dir / "initial_checkpoint", engine_path
+            resolved_case, run_dir / "initial_checkpoint", engine_path
         )
     args.pop("tokenizer", None)
     args.update(
@@ -366,6 +383,27 @@ def main() -> None:
     parser.add_argument("--platform", required=True, help="Platform this run targets")
     parser.add_argument("--ngpu", type=int, required=True, help="Devices available")
     parser.add_argument("--test_name", default="all", help="One case name, or all")
+    parser.add_argument(
+        "--skip-install",
+        action="store_true",
+        help="Use the caller's prepared environment instead of installing dependencies",
+    )
+    parser.add_argument(
+        "--forbid-update-golden",
+        action="store_true",
+        help="Fail before training if the case would rewrite its golden baseline",
+    )
+    parser.add_argument(
+        "--no-save-checkpoint",
+        action="store_true",
+        help="Disable final checkpoint saving for CI runs",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=INTEGRATION_ROOT / "outputs",
+        help="Directory for isolated case run outputs",
+    )
     args = parser.parse_args()
     if args.ngpu < 1:
         raise ValueError("--ngpu must be positive")
@@ -380,7 +418,14 @@ def main() -> None:
             spec.config_path.parent / f"golden_values_{spec.platform}.json"
         )
         print(f"\n===== {spec.test_descr} ({spec.test_name}) =====", flush=True)
-        run_case(spec, golden_path)
+        run_case(
+            spec,
+            golden_path,
+            output_dir=args.output_dir,
+            skip_install=args.skip_install,
+            forbid_update_golden=args.forbid_update_golden,
+            no_save_checkpoint=args.no_save_checkpoint,
+        )
 
 
 if __name__ == "__main__":

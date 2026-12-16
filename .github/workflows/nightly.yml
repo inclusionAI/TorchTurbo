@@ -1,0 +1,43 @@
+name: Nightly
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-nightly
+  cancel-in-progress: false
+
+jobs:
+  test-pipeline:
+    name: Full tests
+    uses: ./.github/workflows/test-pipeline.yml
+    with:
+      ci_type: nightly
+      artifact_prefix: nightly
+
+  nightly-gate:
+    name: nightly-gate
+    needs: test-pipeline
+    if: always()
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Check workflow result
+        env:
+          TEST_RESULT: ${{ needs.test-pipeline.result }}
+        run: |
+          set -euo pipefail
+          if [ "$TEST_RESULT" != success ]; then
+            echo "::error::nightly tests finished with result $TEST_RESULT"
+            exit 1
+          fi
+          echo "Nightly gate passed" >> "$GITHUB_STEP_SUMMARY"

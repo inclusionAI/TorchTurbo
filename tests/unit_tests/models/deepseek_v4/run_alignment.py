@@ -5,10 +5,10 @@ This is a convenience launcher for the pytest-based DeepSeekV4 checks in this
 directory.  The actual assertions stay in the pytest files.
 
 Examples:
-    python tests/models/deepseek_v4/run_alignment.py
-    python tests/models/deepseek_v4/run_alignment.py --mode moe
-    python tests/models/deepseek_v4/run_alignment.py --mode post-hc
-    python tests/models/deepseek_v4/run_alignment.py --mode checkpoint \\
+    python tests/unit_tests/models/deepseek_v4/run_alignment.py
+    python tests/unit_tests/models/deepseek_v4/run_alignment.py --mode moe
+    python tests/unit_tests/models/deepseek_v4/run_alignment.py --mode post-hc
+    python tests/unit_tests/models/deepseek_v4/run_alignment.py --mode checkpoint \\
         --model /a3_inference/itask/workdir/zss02308789/610/small_dsv4
 """
 
@@ -21,17 +21,19 @@ import sys
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 
 TEST_TARGETS = {
-    "all": ["tests/models/deepseek_v4"],
-    "modeling-vs-infer": ["tests/models/deepseek_v4/test_alignment.py"],
-    "ops": ["tests/models/deepseek_v4/test_ops_precision.py"],
-    "turbo-vs-modeling": ["tests/models/deepseek_v4/test_turbo_vs_base_precision.py"],
-    "checkpoint": ["tests/models/deepseek_v4/test_checkpoint_smoke.py"],
-    "moe": ["tests/models/deepseek_v4/test_moe_ops.py"],
-    "post-hc": ["tests/models/deepseek_v4/test_post_attention_hc_ops.py"],
+    "all": ["tests/unit_tests/models/deepseek_v4"],
+    "modeling-vs-infer": ["tests/unit_tests/models/deepseek_v4/test_alignment.py"],
+    "ops": ["tests/unit_tests/models/deepseek_v4/test_ops_precision.py"],
+    "turbo-vs-modeling": [
+        "tests/unit_tests/models/deepseek_v4/test_turbo_vs_base_precision.py"
+    ],
+    "checkpoint": ["tests/unit_tests/models/deepseek_v4/test_checkpoint_smoke.py"],
+    "moe": ["tests/unit_tests/models/deepseek_v4/test_moe_ops.py"],
+    "post-hc": ["tests/unit_tests/models/deepseek_v4/test_post_attention_hc_ops.py"],
 }
 
 

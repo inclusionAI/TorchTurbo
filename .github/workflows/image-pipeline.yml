@@ -1,0 +1,123 @@
+name: Image Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      image_id:
+        required: true
+        type: string
+      checkout_ref:
+        required: true
+        type: string
+    secrets:
+      SWR_USERNAME:
+        required: true
+      SWR_PASSWORD:
+        required: true
+  workflow_dispatch:
+    inputs:
+      dockerfile:
+        description: Repository-relative Dockerfile path
+        required: true
+        type: string
+      force:
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  build:
+    name: Build or reuse ${{ inputs.image_id || inputs.dockerfile }}
+    runs-on: ${{ vars.CI_IMAGE_RUNNER || 'ubuntu-22.04-arm' }}
+    timeout-minutes: 350
+    outputs:
+      image_id: ${{ steps.image.outputs.image_id }}
+      ref: ${{ steps.image.outputs.ref }}
+      digest: ${{ steps.image.outputs.digest }}
+      built: ${{ steps.image.outputs.built }}
+    concurrency:
+      group: ci-image-build-${{ inputs.image_id || inputs.dockerfile }}-${{ inputs.checkout_ref || github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Log in to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.SWR_REGISTRY || 'swr.cn-north-12.myhuaweicloud.com' }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+
+      - name: Build or reuse
+        id: image
+        env:
+          IMAGE_ID: ${{ inputs.image_id }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          args=(
+            python3 -m ci image build
+            --output "$RUNNER_TEMP/image-result.json"
+          )
+          if [ -n "$DOCKERFILE" ]; then
+            args+=(--dockerfile "$DOCKERFILE")
+          else
+            args+=(--image "$IMAGE_ID")
+          fi
+          if [ "$FORCE" = true ]; then
+            args+=(--force)
+          fi
+          "${args[@]}"
+
+      - name: Upload build log
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-image-log-${{ steps.image.outputs.image_id }}-${{ github.run_id }}
+          path: /tmp/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  tests:
+    name: Candidate tests ${{ inputs.image_id || inputs.dockerfile }}
+    needs: build
+    uses: ./.github/workflows/test-pipeline.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      image_filter: ${{ needs.build.outputs.image_id }}
+      image_binding: ${{ needs.build.outputs.image_id }}=${{ needs.build.outputs.ref }}
+      artifact_prefix: image-${{ needs.build.outputs.image_id }}
+
+  promote:
+    name: Promote ${{ inputs.image_id || inputs.dockerfile }}
+    needs: [build, tests]
+    if: |
+      always() &&
+      github.event_name == 'workflow_dispatch' &&
+      needs.build.result == 'success' &&
+      needs.tests.result == 'success'
+    uses: ./.github/workflows/image-promote.yml
+    with:
+      image_id: ${{ needs.build.outputs.image_id }}
+      digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+      SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
