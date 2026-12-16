@@ -39,7 +39,6 @@ class MoERuntimeInputs:
     accumulate_tokens_per_expert: bool = True
     # Shared across decoder layers, indexed by absolute rollout column.
     replay_expert_ids: torch.Tensor | None = None
-    replay_mode: str | None = None
     replay_validated: bool = False
 
 
@@ -94,11 +93,11 @@ class BaseMoELayer(torch.nn.Module, ABC):
     def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
         self._runtime_inputs = inputs
 
-    def _get_replay_inputs(self) -> tuple[torch.Tensor | None, str | None]:
+    def _get_replay_expert_ids(self) -> torch.Tensor | None:
         ids = self._runtime_inputs.replay_expert_ids
         if ids is None or self.replay_layer_index is None:
-            return None, None
-        return ids[:, self.replay_layer_index, :], self._runtime_inputs.replay_mode
+            return None
+        return ids[:, self.replay_layer_index, :]
 
     @abstractmethod
     def forward(
@@ -193,12 +192,10 @@ class MoELayer(BaseMoELayer):
         dispatcher = self.token_dispatcher
         try:
             hidden_states = dispatcher.wrap_layer_input(hidden_states)
-            replay_ids, replay_mode = self._get_replay_inputs()
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
-                replay_expert_ids=replay_ids,
-                replay_mode=replay_mode,
+                replay_expert_ids=self._get_replay_expert_ids(),
                 replay_validated=self._runtime_inputs.replay_validated,
             )
             logits = logits.view(-1, logits.shape[-1])

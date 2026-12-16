@@ -109,7 +109,7 @@ def validate_replay_batch(
     sp_size: int,
 ) -> list[ValidatedReplay | None]:
     """Check all local microbatches and agree on failure across FSDP ranks."""
-    enabled = mode != RoutingReplayMode.DISABLED
+    enabled = RoutingReplayMode(mode) == RoutingReplayMode.REPLACE
     padded = [get_packed_mb_padded(item) for item in mb_list]
     if not enabled and not any(mb.get("rollout_expert_ids") is not None for mb in padded):
         return [None] * len(padded)

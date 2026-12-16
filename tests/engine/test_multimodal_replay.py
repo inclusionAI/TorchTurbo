@@ -40,10 +40,10 @@ class _Layer(BaseMoELayer):
         self.seen = []
 
     def forward(self, hidden_states, input_ids=None):
-        ids, mode = self._get_replay_inputs()
+        ids = self._get_replay_expert_ids()
         self.seen.append((ids, self._runtime_inputs.replay_validated))
         probs, _, _, _ = self.router(
-            hidden_states, replay_expert_ids=ids, replay_mode=mode,
+            hidden_states, replay_expert_ids=ids,
             replay_validated=self._runtime_inputs.replay_validated,
         )
         return probs.reshape_as(hidden_states)
@@ -115,7 +115,7 @@ def _train(engine, items, **kwargs):
     )
 
 
-@pytest.mark.parametrize("mode", ["disabled", "observe", "replace"])
+@pytest.mark.parametrize("mode", ["disabled", "replace"])
 def test_repeated_logprobs_and_training_cleanup(mode):
     engine = _engine(mode)
     item = _packed(engine)
@@ -138,14 +138,12 @@ def test_repeated_logprobs_and_training_cleanup(mode):
         [item], process_fn=None, loss_fn=loss, loss_weight_fn=lambda _: torch.tensor(1.),
     )
     assert layer._runtime_inputs is previous
+    assert layer.seen
     if mode == "disabled":
-        assert all(ids is None for ids, _ in layer.seen)
+        assert all(ids is None and not validated for ids, validated in layer.seen)
     else:
-        assert all(validated for _, validated in layer.seen)
-    if mode == "observe":
-        assert engine.metric_tracker.counts["replay_match_rate"] == 2
-    else:
-        assert not engine.metric_tracker.counts
+        assert all(ids is not None and validated for ids, validated in layer.seen)
+    assert not engine.metric_tracker.counts
 
 
 def test_all_missing_shard_uses_dynamic_routes():
@@ -196,7 +194,7 @@ def test_no_replay_layers():
 
 
 def test_forward_only_and_exception_restore_inputs():
-    engine = _engine("observe")
+    engine = _engine()
     item = _packed(engine)
     layer = engine.model.layers[0]
     previous = layer._runtime_inputs
@@ -212,7 +210,7 @@ def test_forward_only_and_exception_restore_inputs():
             [item], process_fn=fail, loss_fn=None, loss_weight_fn=lambda _: torch.tensor(1.),
         )
     assert layer._runtime_inputs is previous
-    assert layer.router.pop_replay_metrics() == {}
+    assert layer._runtime_inputs.replay_expert_ids is None
 
 
 @pytest.mark.parametrize("error", [
@@ -265,7 +263,7 @@ def _sp_worker(rank, init_file):
             _train(engine, items)
         assert not engine.model.layers[0].seen
 
-        for mode in ("observe", "replace"):
+        for mode in ("disabled", "replace"):
             reference = _engine(mode)
             ref_item = _packed(reference)
             _train(reference, [ref_item])
@@ -287,10 +285,11 @@ def _sp_worker(rank, init_file):
                     assert layer._runtime_inputs.replay_expert_ids is None
                     assert layer.seen
                     for ids, validated in layer.seen:
-                        assert validated
-                        torch.testing.assert_close(ids, expected[:, layer.replay_layer_index])
-                if mode == "observe":
-                    assert engine.metric_tracker.counts["replay_match_rate"] == 2
+                        if mode == "disabled":
+                            assert ids is None and not validated
+                        else:
+                            assert validated
+                            torch.testing.assert_close(ids, expected[:, layer.replay_layer_index])
                 for actual, ref in (
                     (engine.model.embedding.weight, reference.model.embedding.weight),
                     (padded["pixel_values"], ref_item["padded_mb"]["pixel_values"]),

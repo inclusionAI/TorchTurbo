@@ -82,7 +82,7 @@ def test_replay_survives_checkpoint_and_reaches_dispatch(monkeypatch, use_reentr
         expected = 1 - layer.router(x)[2]
     ids = torch.stack((1 - expected, expected), dim=1)
     layer.set_runtime_inputs(MoERuntimeInputs(
-        replay_expert_ids=ids, replay_mode="replace", replay_validated=True,
+        replay_expert_ids=ids, replay_validated=True,
     ))
     output, _ = layer(x)
     restored = MoERuntimeInputs()

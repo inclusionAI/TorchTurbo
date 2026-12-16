@@ -22,7 +22,7 @@ from .backend_registry import get_available_backends, get_backend
 from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
-from .config import EngineConfig, FreezePolicy, RoutingReplayMode
+from .config import EngineConfig, FreezePolicy
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
@@ -1275,15 +1275,12 @@ class TorchTurboEngine:
         self,
         ctx: dict[str, Any],
         replay: ValidatedReplay | None,
-        *,
-        record_metrics: bool,
     ) -> Iterator[None]:
         """Scope validated routes to one forward and all its backward recomputations."""
         if replay is None:
             yield
             return
 
-        mode = self.config.moe.routing_replay_mode
         ctx["rollout_expert_ids"] = replay.ids
         previous = [(layer, layer._runtime_inputs) for layer in replay.layers]
         try:
@@ -1291,18 +1288,12 @@ class TorchTurboEngine:
                 layer.set_runtime_inputs(dataclasses.replace(
                     runtime,
                     replay_expert_ids=replay.ids,
-                    replay_mode=mode.value,
                     replay_validated=True,
                 ))
             yield
-            if record_metrics and mode == RoutingReplayMode.OBSERVE:
-                for layer in replay.layers:
-                    self.metric_tracker.record(layer.router.pop_replay_metrics())
         finally:
             for layer, runtime in previous:
                 layer.set_runtime_inputs(runtime)
-                if mode == RoutingReplayMode.OBSERVE:
-                    layer.router.pop_replay_metrics()
 
     def forward_backward_batch(
         self,
@@ -1339,7 +1330,7 @@ class TorchTurboEngine:
 
         for mb_idx, mb_item in enumerate(mb_list):
             inputs, ctx = prepare_packed_mb_inputs(mb_item)
-            with self._prepare_rl_moe_runtime(ctx, replays[mb_idx], record_metrics=True):
+            with self._prepare_rl_moe_runtime(ctx, replays[mb_idx]):
                 outputs = self._forward_microbatch(inputs)
                 logits = self._get_main_logits(outputs)
 
@@ -1399,7 +1390,7 @@ class TorchTurboEngine:
         all_logprobs = []
         for mb_item, replay in zip(mb_list, replays, strict=True):
             inputs, ctx = prepare_packed_mb_inputs(mb_item)
-            with self._prepare_rl_moe_runtime(ctx, replay, record_metrics=False):
+            with self._prepare_rl_moe_runtime(ctx, replay):
                 outputs = self._forward_microbatch(inputs)
                 logits = self._get_main_logits(outputs)
                 logprobs, _ = self._compute_logrobs_and_entropy(

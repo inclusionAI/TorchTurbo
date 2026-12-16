@@ -15,7 +15,7 @@ def test_routing_replay_config():
     cfg = EngineConfig.from_dict({"moe": {"routing_replay_mode": "replace"}})
     assert cfg.moe.routing_replay_mode is RoutingReplayMode.REPLACE
     with pytest.raises(ValueError):
-        EngineConfig.from_dict({"moe": {"routing_replay_mode": "invalid"}})
+        EngineConfig.from_dict({"moe": {"routing_replay_mode": "observe"}})
 
 
 def test_engine_config_env_injects_gradient_checkpointing(monkeypatch):

@@ -137,9 +137,7 @@ def _replay_indices(
     dynamic: torch.Tensor,
     recorded: torch.Tensor,
     num_experts: int,
-    mode: str,
     validated: bool,
-    stats: dict[str, torch.Tensor] | None,
 ) -> torch.Tensor:
     if recorded.shape != dynamic.shape:
         raise ValueError(
@@ -155,16 +153,8 @@ def _replay_indices(
         valid = recorded[:, 0] >= 0
     else:
         valid = valid_replay_rows(recorded, num_experts)
-        if mode == "replace" and not (valid | (recorded == -1).all(dim=-1)).all():
+        if not (valid | (recorded == -1).all(dim=-1)).all():
             raise ValueError("Expected distinct in-range expert IDs or an all -1 row")
-    if stats is not None:
-        matches = (recorded.unsqueeze(-1) == dynamic.unsqueeze(-2)).any(dim=-1)
-        hits = (matches & valid.unsqueeze(-1)).float().sum()
-        count = valid.float().sum()
-        stats["replay_valid_token_ratio"] = count / max(1, valid.numel())
-        stats["replay_match_rate"] = hits / (count.clamp_min(1) * dynamic.size(1))
-    if mode == "observe":
-        return dynamic
     return torch.where(valid.unsqueeze(-1), recorded, dynamic)
 
 
@@ -183,8 +173,6 @@ def topk_softmax_with_capacity(
     compact_output: bool = False,
     *,
     replay_expert_ids: torch.Tensor | None = None,
-    replay_mode: str | None = None,
-    replay_stats: dict[str, torch.Tensor] | None = None,
     replay_validated: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select fixed-top-k experts and compute their routing probabilities.
@@ -200,8 +188,6 @@ def topk_softmax_with_capacity(
         compact_output (bool): Return weights and routes in top-k column order.
         replay_expert_ids: Local rollout expert IDs [tokens, topk]. All -1 rows
             keep the current selection.
-        replay_mode: Observe dynamic selections or replace them with rollout IDs.
-        replay_stats: Optional destination for overlap and coverage metrics.
         replay_validated: The engine already validated all local rows.
 
     Returns:
@@ -249,14 +235,10 @@ def topk_softmax_with_capacity(
         selected, top_indices = compute_topk(scores, topk, num_groups, group_topk)
 
     if replay_expert_ids is not None:
-        if replay_mode not in ("observe", "replace"):
-            raise ValueError("Expected observe or replace for replay_expert_ids")
         top_indices = _replay_indices(
-            top_indices, replay_expert_ids, num_experts, replay_mode,
-            replay_validated, replay_stats,
+            top_indices, replay_expert_ids, num_experts, replay_validated,
         )
-        if replay_mode == "replace":
-            selected = None
+        selected = None
 
     # Gather current-model scores only after the final logical IDs are known.
     if selected is None:

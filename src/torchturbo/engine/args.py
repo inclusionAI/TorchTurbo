@@ -530,8 +530,8 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         cli_name="--tt_moe_routing_replay_mode",
         config_path="moe.routing_replay_mode",
         type=str,
-        choices=("disabled", "observe", "replace"),
-        help="Packed RL routing replay: disabled (default), observe or replace.",
+        choices=("disabled", "replace"),
+        help="Packed RL routing replay: disabled (default) or replace.",
     ),
     TurboArgSpec(
         name="moe_token_dispatcher",

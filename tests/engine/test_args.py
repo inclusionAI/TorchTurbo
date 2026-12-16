@@ -105,7 +105,7 @@ def test_parse_routing_replay_mode():
     args, _ = parse_torchturbo_args([flag, "replace"])
     assert args.moe_routing_replay_mode == "replace"
     with pytest.raises(SystemExit):
-        parse_torchturbo_args([flag, "invalid"])
+        parse_torchturbo_args([flag, "observe"])
 
 
 def test_parse_torchturbo_args_moe_aux_loss():

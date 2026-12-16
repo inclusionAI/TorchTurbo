@@ -50,7 +50,6 @@ class RoutingReplayMode(str, Enum):
     """How packed RL consumes rollout expert selections."""
 
     DISABLED = "disabled"
-    OBSERVE = "observe"
     REPLACE = "replace"
 
 

@@ -179,9 +179,9 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
 def test_routing_replay_file_and_explicit_disable(tmp_path):
     from torchturbo.engine.config import RoutingReplayMode
 
-    contents = _engine_config("moe:\n  routing_replay_mode: observe\n")
+    contents = _engine_config("moe:\n  routing_replay_mode: replace\n")
     args = ["--tt_config", _write(tmp_path, "moe.yaml", contents)]
-    assert _build_from_argv(args).moe.routing_replay_mode is RoutingReplayMode.OBSERVE
+    assert _build_from_argv(args).moe.routing_replay_mode is RoutingReplayMode.REPLACE
     config = _build_from_argv([*args, "--tt_moe_routing_replay_mode", "disabled"])
     assert config.moe.routing_replay_mode is RoutingReplayMode.DISABLED
 
