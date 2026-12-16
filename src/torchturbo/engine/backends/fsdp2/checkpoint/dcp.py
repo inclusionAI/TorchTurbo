@@ -141,13 +141,25 @@ class DcpCheckpoint:
                 f"{sorted(expected_ranks)}."
             )
 
-    @staticmethod
-    def _map_optim_state(optim_state: dict, names: dict[str, str]) -> dict:
+    @classmethod
+    def _map_optim_state(
+        cls,
+        optim_state: dict,
+        names: dict[str, str],
+        *,
+        group_names: dict[str, str] | None = None,
+        strip_group_ep: bool = False,
+    ) -> dict:
         state = {names.get(fqn, fqn): value for fqn, value in optim_state.get("state", {}).items()}
+        gmap = names if group_names is None else group_names
         groups = []
         for group in optim_state.get("param_groups", []):
             group = dict(group)
-            group["params"] = [names.get(fqn, fqn) for fqn in group.get("params", [])]
+            mapped = []
+            for fqn in group.get("params", []):
+                key = fqn.partition(cls._EP_SUFFIX)[0] if strip_group_ep else fqn
+                mapped.append(gmap.get(key, key))
+            group["params"] = mapped
             groups.append(group)
         return {"state": state, "param_groups": groups}
 
@@ -381,7 +393,15 @@ class DcpCheckpoint:
         optimizers = self._unwrap_optimizer(optimizer)
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
         names = self._checkpoint_fqns(model)
-        stamped = self._map_optim_state(optim_state, names)
+        # Keep per-EP-rank keys in ``state`` so expert shards do not collide,
+        # but store rank-invariant canonical names in ``param_groups`` because
+        # DCP deduplicates bytes metadata across ranks.
+        canonical_group_names = {
+            fqn: self._strip_fqn(disk_fqn) for fqn, disk_fqn in names.items()
+        }
+        stamped = self._map_optim_state(
+            optim_state, names, group_names=canonical_group_names
+        )
         start = time.perf_counter()
         dcp.save({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         logger.info_rank0(
@@ -402,7 +422,15 @@ class DcpCheckpoint:
 
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
         names = self._checkpoint_fqns(model)
-        stamped = self._map_optim_state(optim_state, names)
+        # Keep per-EP-rank keys in ``state`` so expert shards do not collide,
+        # but store rank-invariant canonical names in ``param_groups`` because
+        # DCP deduplicates bytes metadata across ranks.
+        canonical_group_names = {
+            fqn: self._strip_fqn(disk_fqn) for fqn, disk_fqn in names.items()
+        }
+        stamped = self._map_optim_state(
+            optim_state, names, group_names=canonical_group_names
+        )
         # Native state initialization creates entries for unused parameters.
         # Keep only saved parameters, but let DCP validate every retained leaf.
         saved_fqns = {
@@ -433,12 +461,24 @@ class DcpCheckpoint:
         # Unused parameters legitimately have no state. The native setter
         # replaces the optimizer state, removing any initialized placeholders.
         current_names = {
-            names.get(fqn, fqn): fqn for group in optim_state["param_groups"] for fqn in group["params"]
+            names.get(fqn, fqn): fqn
+            for group in optim_state["param_groups"]
+            for fqn in group["params"]
+        }
+        current_group_names = {
+            self._strip_fqn(names.get(fqn, fqn)): fqn
+            for group in optim_state["param_groups"]
+            for fqn in group["params"]
         }
         set_optimizer_state_dict(
             model,
             optimizers,
-            self._map_optim_state(stamped, current_names),
+            self._map_optim_state(
+                stamped,
+                current_names,
+                group_names=current_group_names,
+                strip_group_ep=True,
+            ),
             options=StateDictOptions(full_state_dict=False, strict=False),
         )
         logger.info_rank0(
