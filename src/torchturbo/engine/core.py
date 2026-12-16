@@ -1062,22 +1062,9 @@ class TorchTurboEngine:
         self,
         model: nn.Module,
         inputs: Any,
-        gradient_accumulation_steps: int = 1,
-        *,
-        replay: ValidatedReplay | None = None,
+        gradient_accumulation_steps: int,
     ) -> None:
-        """Prepare MoE runtime inputs for SFT, DPO or packed RL replay."""
-        if replay is not None:
-            # Packed RL preserves each layer's mask, counting policy and the current AUX scale.
-            for layer in replay.layers:
-                runtime = dataclasses.replace(
-                    layer._runtime_inputs,
-                    replay_expert_ids=replay.ids,
-                    replay_validated=True,
-                )
-                layer.set_runtime_inputs(runtime)
-            return
-
+        """Inject MoE runtime inputs and update the training aux-loss scale."""
         from ..models.modules.moe.moe_layer import BaseMoELayer
 
         moe_layers = [
@@ -1297,7 +1284,12 @@ class TorchTurboEngine:
         ctx["rollout_expert_ids"] = replay.ids
         previous = [(layer, layer._runtime_inputs) for layer in replay.layers]
         try:
-            self._prepare_moe_runtime(self.model, ctx["model_inputs"], replay=replay)
+            for layer, runtime in previous:
+                layer.set_runtime_inputs(dataclasses.replace(
+                    runtime,
+                    replay_expert_ids=replay.ids,
+                    replay_validated=True,
+                ))
             yield
         finally:
             for layer, runtime in previous:
