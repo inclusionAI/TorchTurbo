@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import Shard
 
@@ -58,6 +56,9 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
                 v_head_dim=text_config.v_head_dim,
             )
         else:
+            # Keep weight decay from shifting the KDA time scale and gate offset.
+            parameter_overrides[f"{attention_fqn}.A_log"] = ExcludeFromMuon(no_decay=True)
+            parameter_overrides[f"{attention_fqn}.dt_bias"] = ExcludeFromMuon(no_decay=True)
             projections = [
                 "q_proj",
                 "k_proj",
@@ -73,49 +74,3 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
         qk_clip_specs=qk_clip_specs,
         decay_norm_weights=True,
     )
-
-
-def register_expert_bias_update(model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
-    """Register a pre-step hook that updates router bias to balance expert loads.
-
-    After gradient accumulation, use global-batch token counts to favor
-    underused experts and discourage overused experts, then center each
-    router's bias at zero.
-
-    FSDP2 has every router on every rank. Router counts are collected before
-    expert dispatch over disjoint SP-local tokens; WORLD spans DP x SP, so
-    one sum covers the global batch without an additional EP reduction.
-    """
-    from ..modules.moe.router import TopKRouter
-
-    routers = tuple(
-        module for module in model.modules()
-        if isinstance(module, TopKRouter) and module.enable_expert_bias
-    )
-    if not routers:
-        return
-
-    @torch.no_grad()
-    def before_step(optimizer, args, kwargs):
-        counts = []
-        for router in routers:
-            router._maintain_float32_expert_bias()
-            local_counts = router._buffers.get("local_tokens_per_expert")
-            # An unused router contributes zero while keeping all ranks in the
-            # same collective, including ranks with no tokens for that layer.
-            counts.append(
-                torch.zeros_like(router.expert_bias)
-                if local_counts is None else local_counts.float()
-            )
-        global_counts = torch.stack(counts)
-        if dist.is_initialized():
-            dist.all_reduce(global_counts, op=dist.ReduceOp.SUM)
-        offsets = global_counts.mean(dim=-1, keepdim=True) - global_counts
-        for router, offset in zip(routers, offsets, strict=True):
-            router.expert_bias.add_(offset.sign(), alpha=1e-4)
-            router.expert_bias.sub_(router.expert_bias.mean())
-            local_counts = router._buffers.get("local_tokens_per_expert")
-            if local_counts is not None:
-                local_counts.zero_()
-
-    optimizer.register_step_pre_hook(before_step)

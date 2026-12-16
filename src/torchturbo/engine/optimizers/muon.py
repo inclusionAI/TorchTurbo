@@ -316,7 +316,9 @@ class MuonParameterSpec:
 
 @dataclass(frozen=True, slots=True)
 class ExcludeFromMuon:
-    """Keep a parameter out of Muon and leave it to the fallback optimizer."""
+    """Use AdamW, optionally exempting this parameter from weight decay."""
+
+    no_decay: bool = False
 
 
 # A parameter override is either a Muon matrix layout or an explicit exclusion.
@@ -460,33 +462,10 @@ class MuonPlan(OptimizerPlan):
             for name, parameter in model.named_parameters()
             if parameter.requires_grad
         }
-        no_weight_decay_fqns = model_fqn_map.no_weight_decay_parameters | frozenset(
-            fqn for fqn, parameter in named_parameters.items()
-            if parameter.__dict__.get("_no_weight_decay", False)
-        )
-        parameter_specs = self._resolve_parameter_specs(
-            model,
-            recipe,
-            model_fqn_map,
+        parameter_specs, adamw_no_decay_fqns, adamw_decay_fqns = self._resolve_parameters(
+            model, recipe, model_fqn_map
         )
         muon_fqns = tuple(parameter_specs)
-        fallback = tuple(
-            (fqn, parameter)
-            for fqn, parameter in named_parameters.items()
-            if fqn not in parameter_specs
-        )
-        adamw_no_decay_fqns = tuple(
-            fqn
-            for fqn, parameter in fallback
-            if fqn.endswith(".bias") or fqn in no_weight_decay_fqns
-            or (parameter.ndim == 1 and not recipe.decay_norm_weights)
-        )
-        no_decay = set(adamw_no_decay_fqns)
-        adamw_decay_fqns = tuple(
-            fqn
-            for fqn, parameter in fallback
-            if fqn not in no_decay
-        )
         parameter_num_bytes = {
             fqn: named_parameters[fqn].numel() * named_parameters[fqn].element_size()
             for fqn in muon_fqns
@@ -529,9 +508,7 @@ class MuonPlan(OptimizerPlan):
         self.muon_kwargs = MappingProxyType(muon_kwargs)
         self.adamw_kwargs = MappingProxyType(adamw_kwargs)
         self.overlap_comm_compute = bool(config.overlap_comm_compute)
-        self._param_groups = self._prepare_param_groups(
-            model, parameter_lrs or {}, no_weight_decay_fqns
-        )
+        self._param_groups = self._prepare_param_groups(model, parameter_lrs or {})
         self._validate_param_groups(model, self._param_groups)
         self._param_groups_by_optimizer_name = (
             self._group_param_groups_by_optimizer_name(self._param_groups)
@@ -546,12 +523,12 @@ class MuonPlan(OptimizerPlan):
         return self._param_groups_by_optimizer_name
 
     @staticmethod
-    def _resolve_parameter_specs(
+    def _resolve_parameters(
         model: nn.Module,
         recipe: MuonRecipe,
         model_fqn_map: ModelFQNMap,
-    ) -> dict[str, MuonParameterSpec]:
-        """Merge the default rule, module-declared layouts, and model overrides.
+    ) -> tuple[dict[str, MuonParameterSpec], tuple[str, ...], tuple[str, ...]]:
+        """Resolve Muon layouts and AdamW groups with and without decay.
 
         Precedence runs from weakest to strongest: the engine's default
         selection rule, then the layout each module declares for its own fused
@@ -577,6 +554,10 @@ class MuonPlan(OptimizerPlan):
             for pattern in recipe.parameter_overrides
             if not any(match_fqn(pattern, fqn) for fqn in model_fqns)
         ]
+        for pattern in unmatched_patterns:
+            override = recipe.parameter_overrides[pattern]
+            if isinstance(override, ExcludeFromMuon) and override.no_decay:
+                raise ValueError(f"No-decay override matched no parameter: {pattern!r}")
         if unmatched_patterns:
             # TODO: Raise ValueError when unmatched recipe patterns become errors.
             logger.warning_rank0(
@@ -593,6 +574,9 @@ class MuonPlan(OptimizerPlan):
         model_parameter_fqns = frozenset(model_fqn_map.parameters.values())
         prepared_fqns = set()
         parameter_specs: dict[str, MuonParameterSpec] = {}
+        adamw_no_decay: list[str] = []
+        adamw_decay: list[str] = []
+        default_adamw = ExcludeFromMuon()
         full_matrix = MuonParameterSpec(compute_placement=Owned())
         for fqn, parameter in model.named_parameters():
             prepared_fqns.add(fqn)
@@ -604,21 +588,25 @@ class MuonPlan(OptimizerPlan):
             override = recipe_overrides.get(fqn)
             if override is None:
                 override = module_specs.get(fqn)
-            if isinstance(override, ExcludeFromMuon):
-                continue
             if override is None:
-                # The default rule applies only to modeling parameters. Adapter
-                # parameters have no modeling FQN and remain on AdamW unless a
-                # module explicitly declares a Muon layout for them.
+                # Adapter parameters have no modeling FQN and default to AdamW.
+                use_muon = (
+                    fqn in model_parameter_fqns
+                    and parameter.ndim == 2
+                    and id(parameter) not in embedding_param_ids
+                )
+                override = full_matrix if use_muon else default_adamw
+            if isinstance(override, ExcludeFromMuon):
                 if (
-                    fqn not in model_parameter_fqns
-                    or parameter.ndim != 2
-                    or id(parameter) in embedding_param_ids
+                    override.no_decay
+                    or fqn.endswith(".bias")
+                    or (parameter.ndim == 1 and not recipe.decay_norm_weights)
                 ):
-                    continue
-                spec = full_matrix
-            else:
-                spec = override
+                    adamw_no_decay.append(fqn)
+                else:
+                    adamw_decay.append(fqn)
+                continue
+            spec = override
             if parameter.ndim != 2:
                 raise ValueError(
                     f"Muon parameter {fqn!r} must be two-dimensional, got "
@@ -628,8 +616,7 @@ class MuonPlan(OptimizerPlan):
                 spec.compute_view.resolve(torch.Size(parameter.shape))
             parameter_specs[fqn] = spec
 
-        # Module-provided specs are exact prepared FQNs. Recipe keys are
-        # patterns, so unmatched keys do not produce unknown-FQN errors.
+        # Module-provided specs are exact prepared FQNs.
         unknown_fqns = sorted(set(module_specs) - prepared_fqns)
         if unknown_fqns:
             raise ValueError(
@@ -645,13 +632,12 @@ class MuonPlan(OptimizerPlan):
                 "candidate or no trainable two-dimensional weights remain. "
                 "This run falls back to AdamW for all parameters."
             )
-        return parameter_specs
+        return parameter_specs, tuple(adamw_no_decay), tuple(adamw_decay)
 
     def _prepare_param_groups(
         self,
         model: nn.Module,
         parameter_lrs: Mapping[str, float],
-        no_weight_decay_fqns: frozenset[str],
     ) -> tuple[ParamGroup, ...]:
         param_groups = []
         for optimizer_name, fqns, kwargs in (
@@ -659,19 +645,19 @@ class MuonPlan(OptimizerPlan):
             ("AdamW", self.adamw_no_decay_fqns, {**self.adamw_kwargs, "weight_decay": 0.0}),
             ("AdamW", self.adamw_decay_fqns, self.adamw_kwargs),
         ):
-            groups: dict[tuple[float, float], list[str]] = {}
+            groups: dict[float, list[str]] = {}
             for fqn in fqns:
                 lr = parameter_lrs.get(fqn, kwargs["lr"])
-                no_decay = fqn in no_weight_decay_fqns
-                wd = 0.0 if no_decay else kwargs["weight_decay"]
-                groups.setdefault((lr, wd), []).append(fqn)
-            for (lr, wd), names in groups.items():
-                param_groups.append(ParamGroup(
-                    model,
-                    optimizer_name=optimizer_name,
-                    param_names=names,
-                    optimizer_kwargs={**kwargs, "lr": lr, "weight_decay": wd},
-                ))
+                groups.setdefault(lr, []).append(fqn)
+            for lr, names in groups.items():
+                param_groups.append(
+                    ParamGroup(
+                        model,
+                        optimizer_name=optimizer_name,
+                        param_names=names,
+                        optimizer_kwargs={**kwargs, "lr": lr},
+                    )
+                )
         return tuple(param_groups)
 
     @staticmethod

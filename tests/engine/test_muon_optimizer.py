@@ -380,9 +380,10 @@ def test_muon_plan_accepts_resolved_recipe_config_and_classifies_parameters():
 def test_muon_runtime_lrs_cover_matrix_and_fallback_groups(decay_norm_weights):
     model = nn.Module()
     model.visual = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
+    model.linear_proj = nn.Linear(4, 4)
     model.text = nn.Linear(4, 4)
-    model.visual[0].weight._no_weight_decay = True
     rates = {name: 0.01 for name, _ in model.visual.named_parameters(prefix="visual")}
+    rates.update({"linear_proj.weight": 0.03, "linear_proj.bias": 0.03})
     plan = MuonPlan(
         model,
         recipe=MuonRecipe({}, decay_norm_weights=decay_norm_weights),
@@ -397,9 +398,9 @@ def test_muon_runtime_lrs_cover_matrix_and_fallback_groups(decay_norm_weights):
     for name, parameter in model.named_parameters():
         optimizer_name, kwargs = options[name]
         assert optimizer_name == ("Muon" if parameter.ndim == 2 else "AdamW")
-        expected_lr = 0.01 if name.startswith("visual.") else (0.1 if parameter.ndim == 2 else 0.2)
-        assert kwargs["lr"] == expected_lr
-        decay = not name.endswith(".bias") and name != "visual.0.weight"
+        default_lr = 0.1 if parameter.ndim == 2 else 0.2
+        assert kwargs["lr"] == rates.get(name, default_lr)
+        decay = not name.endswith(".bias")
         if parameter.ndim == 1 and not decay_norm_weights:
             decay = False
         assert kwargs["weight_decay"] == (0.02 if decay else 0.0)
@@ -408,7 +409,7 @@ def test_muon_runtime_lrs_cover_matrix_and_fallback_groups(decay_norm_weights):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize("checkpoint_wrapped", [False, True])
 @pytest.mark.parametrize("decay_norm_weights", [False, True])
-def test_muon_preserves_no_decay_after_fsdp(
+def test_muon_resolves_recipe_no_decay_after_fsdp(
     tmp_path, checkpoint_wrapped, decay_norm_weights
 ):
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
@@ -418,18 +419,24 @@ def test_muon_preserves_no_decay_after_fsdp(
     from torchturbo.engine.model_fqn import build_model_fqn_map
 
     model = nn.Module()
-    model.A_log = nn.Parameter(torch.ones(4))
-    model.dt_bias = nn.Parameter(torch.ones(4))
-    model.A_log._no_weight_decay = True
-    model.dt_bias._no_weight_decay = True
-    projection = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
-    projection[0].weight._no_weight_decay = True
-    model.projection = checkpoint_wrapper(projection) if checkpoint_wrapped else projection
+    attention = nn.Module()
+    attention.A_log = nn.Parameter(torch.ones(4))
+    attention.dt_bias = nn.Parameter(torch.ones(4))
+    attention.projection = nn.Linear(4, 4)
+    attention.norm = nn.LayerNorm(4)
+    model.attention = checkpoint_wrapper(attention) if checkpoint_wrapped else attention
     model.text = nn.Linear(4, 4)
     fqn_map = build_model_fqn_map(model)
+    recipe = MuonRecipe(
+        {
+            "attention.A_log": ExcludeFromMuon(no_decay=True),
+            "attention.dt_bias": ExcludeFromMuon(no_decay=True),
+        },
+        decay_norm_weights=decay_norm_weights,
+    )
     rates = {
         name: 0.01 for name, _ in model.named_parameters()
-        if name.startswith("projection.")
+        if name.startswith("attention.")
     }
 
     dist.init_process_group(
@@ -437,10 +444,9 @@ def test_muon_preserves_no_decay_after_fsdp(
     )
     try:
         fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
-        assert not model.A_log.__dict__.get("_no_weight_decay", False)
         plan = MuonPlan(
             model,
-            recipe=MuonRecipe({}, decay_norm_weights=decay_norm_weights),
+            recipe=recipe,
             config=MuonOptimizerConfig(lr=0.1, adamw_lr=0.2, weight_decay=0.1),
             model_fqn_map=fqn_map,
             parameter_lrs=rates,
@@ -450,20 +456,29 @@ def test_muon_preserves_no_decay_after_fsdp(
             for optimizer_name, groups in plan.get_param_groups_by_optimizer_name().items()
             for group in groups for name in group.params_by_fqn
         }
-        for name in ("A_log", "dt_bias"):
-            optimizer_name, kwargs = options[name]
+        for name in ("attention.A_log", "attention.dt_bias"):
+            optimizer_name, kwargs = options[fqn_map.parameters[name]]
             assert optimizer_name == "AdamW"
             assert kwargs["weight_decay"] == 0.0
-        matrix_name = fqn_map.parameters["projection.0.weight"]
+        matrix_name = fqn_map.parameters["attention.projection.weight"]
         assert options[matrix_name][0] == "Muon"
-        assert options[matrix_name][1]["weight_decay"] == 0.0
-        norm_name = fqn_map.parameters["projection.1.weight"]
+        assert options[matrix_name][1]["weight_decay"] == 0.1
+        norm_name = fqn_map.parameters["attention.norm.weight"]
         assert options[norm_name][1]["weight_decay"] == (0.1 if decay_norm_weights else 0.0)
         assert options["text.weight"][1]["weight_decay"] == 0.1
         for name in rates:
             assert options[name][1]["lr"] == 0.01
     finally:
         dist.destroy_process_group()
+
+
+def test_muon_rejects_unknown_no_decay_parameter():
+    with pytest.raises(ValueError, match="No-decay override.*missing"):
+        MuonPlan(
+            nn.Linear(2, 2),
+            recipe=MuonRecipe({"missing": ExcludeFromMuon(no_decay=True)}),
+            config=MuonOptimizerConfig(lr=0.1, weight_decay=0.1),
+        )
 
 
 def test_muon_plan_validates_its_config_and_recipe():

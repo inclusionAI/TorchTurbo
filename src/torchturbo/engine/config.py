@@ -487,8 +487,16 @@ class MoEConfig:
     """Expert token dispatcher type: alltoall or flex."""
     virtual_expert_load_balance: bool = False
     """Replicate hot experts across EP ranks under the flex dispatcher."""
+    expert_bias_update_rate: float = 0.0
+    """Step size for balancing expert loads over a global batch."""
+    expert_bias_zero_mean: bool = False
+    """Center each router's expert bias after each training step."""
 
     def __post_init__(self) -> None:
+        self.expert_bias_update_rate = float(self.expert_bias_update_rate)
+        if not math.isfinite(self.expert_bias_update_rate) or self.expert_bias_update_rate < 0:
+            raise ValueError("moe.expert_bias_update_rate must be finite and non-negative.")
+        self.expert_bias_zero_mean = string_to_bool(self.expert_bias_zero_mean)
         if isinstance(self.virtual_expert_load_balance, str):
             self.virtual_expert_load_balance = string_to_bool(
                 self.virtual_expert_load_balance
@@ -1344,6 +1352,8 @@ def _build_moe_config(fields: Mapping[str, Any]) -> MoEConfig:
         virtual_expert_load_balance=string_to_bool(
             moe_d.get("virtual_expert_load_balance", False)
         ),
+        expert_bias_update_rate=moe_d.get("expert_bias_update_rate", 0.0),
+        expert_bias_zero_mean=moe_d.get("expert_bias_zero_mean", False),
     )
 
 

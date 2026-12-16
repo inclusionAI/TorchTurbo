@@ -203,9 +203,10 @@ class DatasetPlugin(Plugin):
     def dataset_info(self, name: str) -> dict[str, Any]:
         """Describe the dataset's URI, columns, tags and optional loss groups.
 
-        Provided datasets can declare an ordered ``loss_groups`` tuple. All
-        ranks must use the same tuple, and each batch identifies its group
-        with ``dataset_name``. Omitting it keeps ordinary loss reporting.
+        Mixed datasets opt in with an ordered ``loss_groups`` tuple of active
+        sources. All ranks must use the same tuple, and each batch identifies
+        its group with ``dataset_name``. Fewer than two sources keep ordinary
+        loss reporting.
         """
         raise NotImplementedError
 

@@ -131,6 +131,20 @@ def test_parse_moe_dispatcher_flags(flags, expected):
     assert (args.moe_token_dispatcher, args.moe_virtual_expert_load_balance) == expected
 
 
+def test_parse_expert_bias_settings():
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    defaults, _ = parse_torchturbo_args([])
+    assert defaults.moe_expert_bias_update_rate == 0.0
+    assert defaults.moe_expert_bias_zero_mean is False
+    args, remaining = parse_torchturbo_args([
+        "--tt_moe_expert_bias_update_rate", "1e-4", "--tt_moe_expert_bias_zero_mean",
+    ])
+    assert not remaining
+    assert args.moe_expert_bias_update_rate == 1e-4
+    assert args.moe_expert_bias_zero_mean is True
+
+
 def test_parse_torchturbo_args_moe_z_loss():
     from torchturbo.engine.args import parse_torchturbo_args
     from torchturbo.engine.config import build_from_args

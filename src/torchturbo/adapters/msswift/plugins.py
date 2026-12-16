@@ -101,6 +101,11 @@ class DatasetPluginBridge:
         return ``[train, val]``, or ``None`` when no installed plugin provides it."""
         route = self.resolve_dataset(args)
         if route is None:
+            from .engine_registry import get_engine_or_none
+
+            engine = get_engine_or_none()
+            if engine is not None and engine.metric_tracker.loss_groups:
+                engine.metric_tracker.set_loss_groups(())
             return None
         name, plugin = route
         info = plugin.dataset_info(name)
@@ -116,7 +121,7 @@ class DatasetPluginBridge:
             micro_batch_size=args.per_device_train_batch_size,
             max_length=ctx.max_length,
         )
-        engine.loss_metric_tracker.set_groups(tuple(info.get("loss_groups", ())))
+        engine.metric_tracker.set_loss_groups(tuple(info.get("loss_groups", ())))
         train_dataset, val_dataset = plugin.build_dataset(name, ctx)
         get_logger(__name__).info_rank0(
             "Dataset plugin '%s' built '%s' (max_length=%s).",

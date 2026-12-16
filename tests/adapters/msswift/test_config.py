@@ -441,10 +441,11 @@ def test_muon_optimizer_bypasses_swift_optimizer_resolution(monkeypatch):
 
         def prepare_optimizer(self, *args, **kwargs):
             assert args == ()
-            assert kwargs == {}
+            assert kwargs == {"parameter_lrs": {}}
             return optimizer
 
     trainer = object.__new__(TurboTrainerMixin)
+    trainer.args = SimpleNamespace()
     trainer.optimizer = None
     trainer.get_optimizer_cls_and_kwargs = lambda *_args: (_ for _ in ()).throw(
         AssertionError("swift optimizer resolver must not be called")
@@ -668,6 +669,8 @@ def test_train_checks_the_output_dir_before_training(
     monkeypatch.setattr(engine_registry, "get_engine_or_none", lambda: engine)
     trainer = object.__new__(type("Trainer", (TurboTrainerMixin, SwiftTrainer), {}))
     trainer.args = SimpleNamespace(output_dir=str(tmp_path / output))
+    trainer._plugin_dataloader = None
+    trainer._step_callback = SimpleNamespace(profiling_enabled=False)
 
     if rejected:
         with pytest.raises(ValueError, match="must not be the source model directory"):

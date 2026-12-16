@@ -1,0 +1,146 @@
+"""Exercise Swift plugin checkpoints, step events and native HF token counts."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+import torch
+from transformers import Trainer, TrainerControl, TrainerState
+from transformers.trainer_callback import CallbackHandler, DefaultFlowCallback
+
+from torchturbo.adapters.msswift import engine_registry
+from torchturbo.adapters.msswift.callbacks import DatasetCheckpointCallback, TorchTurboStepCallback
+from torchturbo.adapters.msswift.trainer import TurboTrainerMixin
+from torchturbo.engine import args as engine_args
+from torchturbo.engine.plugins import DatasetPlugin
+
+
+class _BaseTrainer(Trainer):
+    """Use the real HF callback handler and batch collection without loading a model."""
+
+    def __init__(self, args, train_dataset, template, accelerator):
+        self.args = args
+        self.accelerator = accelerator
+        self.model = torch.nn.Linear(1, 1)
+        self.train_dataset = train_dataset
+        self.callback_handler = CallbackHandler([DefaultFlowCallback], None, None, None, None)
+        self.model_accepts_loss_kwargs = True
+        self.compute_loss_func = None
+
+    def train(self):
+        handler = self.callback_handler
+        state, control = TrainerState(), TrainerControl()
+        handler.on_train_begin(self.args, state, control)
+        handler.on_substep_end(self.args, state, control)
+        state.global_step = 1
+        handler.on_step_end(self.args, state, control)
+
+
+class _Trainer(TurboTrainerMixin, _BaseTrainer):
+    pass
+
+
+@pytest.fixture
+def setup_trainer(monkeypatch, tmp_path):
+    engine = Mock(model_name_or_path=str(tmp_path / "source"))
+    engine.config.backend_config.cpu_offload.enabled = False
+    engine.resolve_gradient_accumulation_steps.return_value = 2
+    monkeypatch.setattr(engine_registry, "get_engine_or_none", lambda: engine)
+    monkeypatch.setattr(engine_registry, "get_engine", lambda: engine)
+    plugin = Mock(spec=DatasetPlugin)
+    args = SimpleNamespace(
+        world_size=4, n_gpu=0, average_tokens_across_devices=True, save_only_model=False,
+        max_steps=2, gradient_accumulation_steps=1, output_dir=str(tmp_path / "run"),
+        logging_first_step=False, logging_strategy="no", eval_strategy="no", save_strategy="no",
+    )
+    accelerator = Mock(parallelism_config=None)
+    options = dict(args=args, train_dataset=[{}], template=SimpleNamespace(packing=False),
+                   accelerator=accelerator, dataset_plugin=plugin)
+    return options, engine, plugin
+
+
+def test_checkpoint_uses_swift_path_and_skips_model_exports(setup_trainer):
+    options, engine, plugin = setup_trainer
+    trainer = _Trainer(**options)
+    trainer._load_from_checkpoint("/saved/first")
+    plugin.load_state.assert_called_once_with(trainer.train_dataset, "/saved/first")
+    engine.load_from_checkpoint.assert_called_once_with(trainer.model, "/saved/first")
+    state = TrainerState(global_step=2)
+    state.last_model_checkpoint = "/saved/second"
+    for model_only in (False, True):
+        trainer.args.save_only_model = model_only
+        trainer.callback_handler.on_save(trainer.args, state, TrainerControl())
+    plugin.save_state.assert_called_once_with(trainer.train_dataset, "/saved/second", 2)
+
+
+def test_repeated_training_advances_metrics_and_profiler_once_per_step(setup_trainer, monkeypatch):
+    options, engine, plugin = setup_trainer
+    trainer = _Trainer(**options)
+    for profiling, snapshots in [(True, None), (False, 2), (False, None)]:
+        config = SimpleNamespace(profiling=profiling, memory_snapshot_steps=snapshots)
+        monkeypatch.setattr(engine_args, "get_torchturbo_args", lambda: config)
+        trainer.train()
+    callbacks = trainer.callback_handler.callbacks
+    assert sum(isinstance(cb, TorchTurboStepCallback) for cb in callbacks) == 1
+    assert sum(isinstance(cb, DatasetCheckpointCallback) for cb in callbacks) == 1
+    assert engine.reset_metrics.call_count == engine.finish_step.call_count == 3
+    assert engine.start_profiling.call_args_list == [
+        call(trainer.args.output_dir, True, None), call(trainer.args.output_dir, False, 2),
+    ]
+    assert engine.step_profiling.call_count == engine.stop_profiling.call_count == 2
+    assert plugin.close.call_count == 3
+
+
+def test_profiling_failure_still_closes_plugin(setup_trainer, monkeypatch):
+    options, engine, plugin = setup_trainer
+    monkeypatch.setattr(engine_args, "get_torchturbo_args", lambda: engine_args.TorchTurboArgs(profiling=True))
+    engine.stop_profiling.side_effect = RuntimeError("profiler failed")
+    trainer = _Trainer(**options)
+    with pytest.raises(RuntimeError, match="profiler failed"):
+        trainer.train()
+    plugin.close.assert_called_once_with(trainer.train_dataset)
+
+
+def test_stream_uses_hf_count_across_microbatches_and_ranks(setup_trainer):
+    options, _, _ = setup_trainer
+    trainer = _Trainer(**options)
+    device = torch.device("cpu")
+    rows = [{"labels": torch.tensor([[-100, 6]]), "labels_shifted": True},
+            {"labels": torch.tensor([[4, 6]])}]
+    gather = trainer.accelerator.gather
+    gather.return_value = torch.tensor([3, 3, 5, 5])
+    batches, count = trainer.get_batch_samples(iter(rows), 2, device)
+    assert batches == rows and count.item() == 16
+    gather.assert_called_once_with(torch.tensor(3))
+    empty = [{"labels": torch.full((1, 2), -100)}]
+    gather.return_value = torch.tensor([0, 0, 5, 5])
+    assert trainer.get_batch_samples(iter(empty), 2, device)[1].item() == 10
+    gather.return_value = torch.zeros(4, dtype=torch.long)
+    with pytest.raises(ValueError, match="no supervised tokens"):
+        trainer.get_batch_samples(iter(empty), 2, device)
+    assert trainer.get_batch_samples(iter([]), 2, device) == ([], None)
+    # HF evaluation still owns the per-batch count.
+    assert trainer._get_num_items_in_batch(empty, device).item() == 0
+
+
+def test_stream_rejects_incompatible_token_reductions(setup_trainer):
+    options, _, _ = setup_trainer
+    options["args"].average_tokens_across_devices = False
+    with pytest.raises(ValueError, match="average_tokens_across_devices"):
+        _Trainer(**options)
+    options["args"].average_tokens_across_devices = True
+    options["accelerator"].parallelism_config = SimpleNamespace(non_data_parallel_size=2)
+    with pytest.raises(ValueError, match="Accelerate"):
+        _Trainer(**options)
+
+
+def test_ordinary_batches_keep_native_policy(setup_trainer):
+    options, _, plugin = setup_trainer
+    options["args"].average_tokens_across_devices = False
+    plugin.get_dataloader.return_value = None
+    trainer = _Trainer(**options)
+    rows = [{"labels": torch.full((1, 3), -100)}]
+    _, count = trainer.get_batch_samples(iter(rows), 1, torch.device("cpu"))
+    assert count.item() == 0
+    trainer.accelerator.gather.assert_not_called()
+    assert not any(isinstance(cb, DatasetCheckpointCallback) for cb in trainer.callback_handler.callbacks)

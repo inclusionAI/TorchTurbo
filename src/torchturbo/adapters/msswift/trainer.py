@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 
 import torch
@@ -181,10 +181,19 @@ class TurboTrainerMixin:
             )
         )
 
+        from .callbacks import DatasetCheckpointCallback, TorchTurboStepCallback
+
         if self._plugin_dataloader is not None:
+            # FSDP2 accounts for the replicated SP rows in the world token sum.
+            if self.args.world_size > 1 and not self.args.average_tokens_across_devices:
+                raise ValueError("Plugin streams require average_tokens_across_devices=True")
+            parallelism = self.accelerator.parallelism_config
+            if parallelism is not None and parallelism.non_data_parallel_size != 1:
+                raise ValueError("TorchTurbo must handle SP token normalization without Accelerate sharding")
             self.model_accepts_loss_kwargs = True
-            self.add_callback(self._make_dataset_checkpoint_callback())
-        self.add_callback(self._make_torchturbo_step_callback(engine))
+            self.add_callback(DatasetCheckpointCallback(self._dataset_plugin, self.train_dataset))
+        self._step_callback = TorchTurboStepCallback(engine)
+        self.add_callback(self._step_callback)
 
         install_clip_override(self, engine)
         install_accelerator_overrides(self, engine)
@@ -213,111 +222,36 @@ class TurboTrainerMixin:
         return model
 
     def train(self, *args, **kwargs):
-        """Wrap swift's training loop with TorchTurbo profiling when
-        ``--tt_profiling`` is set. Mirrors the llamafactory adapter.
-
-        swift owns the training loop, so the profiler is driven by an HF
-        ``TrainerCallback`` whose
-        ``on_step_end`` calls ``engine.step_profiling()`` once per optimizer
-        step. ``start_profiling`` / ``stop_profiling`` bracket the whole loop;
-        traces land under ``{output_dir}/profiling/``.
-        """
+        """Scope the profiler and plugin workers to this training run."""
         from ...engine.args import get_torchturbo_args
 
         engine = engine_registry.get_engine_or_none()
-        if engine is not None:
-            # Fail before training instead of at the first checkpoint save.
-            validate_output_dir(self.args.output_dir, engine.model_name_or_path)
-        tt_args = get_torchturbo_args()
-        profiling_enabled = (
-            engine is not None and tt_args is not None and tt_args.profiling
-        )
-        memory_snapshot_steps = (
-            tt_args.memory_snapshot_steps
-            if engine is not None and tt_args is not None
-            else None
-        )
-        if profiling_enabled or memory_snapshot_steps is not None:
-            self.add_callback(self._make_torchturbo_profiling_callback())
-            engine.start_profiling(
-                self.args.output_dir,
-                profiling_enabled,
-                memory_snapshot_steps,
-            )
-        try:
-            return super().train(*args, **kwargs)
-        finally:
-            if profiling_enabled or memory_snapshot_steps is not None:
-                engine.stop_profiling()
+        with ExitStack() as cleanup:
             if self._plugin_dataloader is not None:
-                self._dataset_plugin.close(self.train_dataset)
-
-    def _make_dataset_checkpoint_callback(self):
-        """Save the committed stream position alongside each trainer checkpoint."""
-        from transformers import TrainerCallback
-        from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
-
-        plugin = self._dataset_plugin
-        dataset = self.train_dataset
-
-        class DatasetCheckpointCallback(TrainerCallback):
-            def on_save(self, args, state, control, **kwargs):
-                checkpoint_dir = os.path.join(
-                    args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
-                )
-                plugin.save_state(dataset, checkpoint_dir, state.global_step)
-                return control
-
-        return DatasetCheckpointCallback()
-
-    def _make_torchturbo_step_callback(self, engine):
-        """Notify the engine of training start and complete optimizer steps."""
-        from transformers import TrainerCallback
-
-        class TorchTurboStepCallback(TrainerCallback):
-            def on_train_begin(self, args, state, control, **kwargs):
-                engine.reset_metrics()
-                return control
-
-            def on_step_end(self, args, state, control, **kwargs):
-                engine.finish_step()
-                return control
-
-        return TorchTurboStepCallback()
-
-    def _get_num_items_in_batch(self, batch_samples, device):
-        if not batch_samples or not batch_samples[0].get("labels_shifted", False):
-            return super()._get_num_items_in_batch(batch_samples, device)
-        # Shifted-label rows already contain the final supervised target.
-        # SP ranks hold copies of the full row, so the world all-reduce counts
-        # each target sp_size times; the backend divides by world_size to get
-        # the per-DP-rank normalizer.
-        count = sum(batch["labels"].ne(-100).sum() for batch in batch_samples).to(device)
-        torch.distributed.all_reduce(count)
-        if count.item() <= 0:
-            raise ValueError("The global optimizer step has no supervised tokens")
-        return count
-
-    def _make_torchturbo_profiling_callback(self):
-        """HF ``TrainerCallback`` that advances TorchTurbo profiling per step.
-
-        Built in a closure, not at module scope — it is held only by the
-        trainer (never pickled through swift's ``dataset.map``), matching the
-        llamafactory adapter's callback factory.
-        """
-        from transformers import TrainerCallback
-
-        engine = engine_registry.get_engine_or_none()
-
-        class TorchTurboProfilingCallback(TrainerCallback):
-            """Bridge swift/HF step boundaries to TorchTurbo profiling."""
-
-            def on_step_end(self, args, state, control, **kwargs):
+                cleanup.callback(self._dataset_plugin.close, self.train_dataset)
+            if engine is not None:
+                validate_output_dir(self.args.output_dir, engine.model_name_or_path)
+                tt_args = get_torchturbo_args()
+                if tt_args is not None and (tt_args.profiling or tt_args.memory_snapshot_steps is not None):
+                    engine.start_profiling(
+                        self.args.output_dir, tt_args.profiling, tt_args.memory_snapshot_steps
+                    )
+                    cleanup.callback(engine.stop_profiling)
+                    self._step_callback.profiling_enabled = True
+            try:
+                return super().train(*args, **kwargs)
+            finally:
                 if engine is not None:
-                    engine.step_profiling()
-                return control
+                    self._step_callback.profiling_enabled = False
 
-        return TorchTurboProfilingCallback()
+    def get_batch_samples(
+        self, epoch_iterator: Iterator, num_batches: int, device: torch.device
+    ) -> tuple[list, torch.Tensor | int | None]:
+        """Validate the trainer's global count once per accumulation cycle."""
+        batches, count = super().get_batch_samples(epoch_iterator, num_batches, device)
+        if self._plugin_dataloader is not None and batches and (count is None or count <= 0):
+            raise ValueError("The global optimizer step has no supervised tokens")
+        return batches, count
 
     def _wrap_model(self, model, training=True, dataloader=None, **kwargs):
         # The model is already FSDP2-sharded; return it as-is.

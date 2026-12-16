@@ -1414,6 +1414,8 @@ class FSDP2Backend(BaseBackend):
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
+        *,
+        model: nn.Module | None = None,
     ) -> Optimizer:
         """Build and validate the complete optimizer, including plan-defined hooks."""
         if not isinstance(plan, OptimizerPlan):
@@ -1489,10 +1491,20 @@ class FSDP2Backend(BaseBackend):
                 sp_size=self._sp_size,
                 device=self.device,
             )
+        expert_bias = None
+        if model is not None:
+            from .expert_bias import install_expert_bias_update
+
+            moe = self.config.moe
+            expert_bias = install_expert_bias_update(
+                model, optimizer, config=moe,
+                group=self._world_mesh.get_group() if moe.expert_bias_update_rate else None,
+            )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,
             self.device_runtime,
             qk_clip_controller,
+            expert_bias,
         )
         return optimizer
 
@@ -1935,11 +1947,9 @@ class FSDP2Backend(BaseBackend):
             shift = shift_extra if labels_shifted else 1 + shift_extra
             labels_i = shift_targets(labels, shift, ignore_index)
             if sequence_ends is not None:
-                # Every prediction stream must target a token in its own sample.
-                # Shifted labels already encode the +1 next-token step, so the
-                # target offset is one larger than the slice offset above.
-                target_offset = shift + (1 if labels_shifted else 0)
-                crosses_boundary = token_positions + target_offset >= sequence_ends
+                # Pre-shifted labels can supervise EOS at the last logit.
+                # Only mask reads that leave the current sample's label range.
+                crosses_boundary = token_positions + shift >= sequence_ends
                 labels_i.masked_fill_(crosses_boundary, ignore_index)
             # Count before SP slicing because the denominator covers the full
             # sequence. A fully masked stream uses one as a neutral denominator.

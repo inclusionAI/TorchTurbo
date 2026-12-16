@@ -18,6 +18,7 @@ from .muon import FSDPDistributedMuon
 from .state import wrap_cpu_state
 
 if TYPE_CHECKING:
+    from ..expert_bias import ExpertBiasController
     from ..qk_clip import QKClipController
 
 
@@ -104,6 +105,7 @@ class OptimizerMemoryController:
         optimizer: Optimizer,
         runtime: DeviceRuntime,
         qk_clip: QKClipController | None = None,
+        expert_bias: ExpertBiasController | None = None,
     ) -> None:
         self.optimizer = optimizer
         self.children = (
@@ -113,6 +115,7 @@ class OptimizerMemoryController:
         )
         self.runtime = runtime
         self.qk_clip = qk_clip
+        self.expert_bias = expert_bias
         self.is_suspended: bool = False
         # Original devices and layouts of the state tensors parked on CPU.
         self._parked: list[tuple[dict[str, Any], str, _TensorSpec]] = []
@@ -199,6 +202,8 @@ class OptimizerMemoryController:
         # indices are small, so they stay on the device.
         if self.qk_clip is not None:
             self.qk_clip.set_collection(False)
+        if self.expert_bias is not None:
+            self.expert_bias.set_collection(False)
         for optimizer in self._guarded:
             self._guards.append(optimizer.register_step_pre_hook(_reject_suspended))
             # Reject a load before any other hook can rewrite parked state.
@@ -235,6 +240,8 @@ class OptimizerMemoryController:
         self._refresh_aliases()
         if self.qk_clip is not None:
             self.qk_clip.set_collection(True)
+        if self.expert_bias is not None:
+            self.expert_bias.set_collection(True)
         for guard in self._guards:
             guard.remove()
         self._guards = []

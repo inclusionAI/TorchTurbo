@@ -124,6 +124,7 @@ class TopKRouter(Router):
         self.enable_expert_bias = (
             self.config.moe_router_enable_expert_bias and not self.use_hash_routing
         )
+        self.track_expert_counts = self.enable_expert_bias
         if self.enable_expert_bias:
             self.register_buffer(
                 "expert_bias",
@@ -160,6 +161,27 @@ class TopKRouter(Router):
         if hasattr(self, "expert_bias") and self.expert_bias is not None:
             if self.expert_bias.dtype != torch.float32:
                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
+
+    def get_expert_counts(self) -> torch.Tensor:
+        """Return local counts, including a zero contribution for an unused router."""
+        counts = self._buffers.get("local_tokens_per_expert")
+        if counts is None:
+            return torch.zeros_like(self.expert_bias, dtype=torch.float32)
+        return counts.float()
+
+    @torch.no_grad()
+    def update_expert_bias(
+        self, counts: torch.Tensor | None, rate: float, zero_mean: bool
+    ) -> None:
+        """Favor underused experts and optionally center the bias within this layer."""
+        self._maintain_float32_expert_bias()
+        if counts is not None:
+            self.expert_bias.add_((counts.mean() - counts).sign(), alpha=rate)
+        if zero_mean:
+            self.expert_bias.sub_(self.expert_bias.mean())
+        local_counts = self._buffers.get("local_tokens_per_expert")
+        if local_counts is not None:
+            local_counts.zero_()
 
     def _token_aux_loss(
         self,
@@ -338,10 +360,11 @@ class TopKRouter(Router):
                 probs, aux_scores, aux_routing_map,
             )
 
-        # Count each training forward once. Evaluation and the reentrant first
-        # pass run without grad; non-reentrant recomputation disables counting.
+        # Reentrant checkpointing counts the grad-enabled replay. Non-reentrant
+        # checkpointing disables counting on replay.
         if (
-            self.enable_expert_bias
+            self.training
+            and self.track_expert_counts
             and accumulate_tokens_per_expert
             and torch.is_grad_enabled()
         ):

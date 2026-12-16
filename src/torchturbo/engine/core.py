@@ -22,7 +22,7 @@ from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
 from .config import EngineConfig, FreezePolicy, ParameterGroup
-from .metrics import LossMetricTracker, MetricTracker
+from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
 from .utils import has_meta_tensor, match_fqn, strip_peft_prefix
@@ -185,7 +185,6 @@ class TorchTurboEngine:
         from .plugins import PluginManager
 
         self.plugin_manager = PluginManager(list(self.config.plugin_paths))
-        self.metric_tracker = MetricTracker()
         self._mfu_estimator: Any = None
 
         # Select distributed backend before configuring process-wide state.
@@ -199,7 +198,7 @@ class TorchTurboEngine:
 
         # Resolve the process-wide device runtime before backend construction.
         self.device_runtime = get_device_runtime()
-        self.loss_metric_tracker = LossMetricTracker(self.device_runtime.device)
+        self.metric_tracker = MetricTracker(self.device_runtime.device)
         if self.config.use_deterministic_algorithms:
             self.device_runtime.use_deterministic_algorithms()
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
@@ -687,11 +686,7 @@ class TorchTurboEngine:
                 optimizer_kwargs=kwargs,
             )
 
-        self.optimizer = self.backend.prepare_optimizer(plan)
-        from ..models.base import TurboModel
-
-        if isinstance(self.model, TurboModel):
-            self.model.on_optimizer_prepared(self.optimizer)
+        self.optimizer = self.backend.prepare_optimizer(plan, model=self.model)
         logger.info_rank0(
             "Created optimizer %s from %r",
             type(self.optimizer).__name__,
@@ -1088,7 +1083,6 @@ class TorchTurboEngine:
             module for module in model.modules() if isinstance(module, BaseMoELayer)
         ]
         if not moe_layers:
-            inputs.pop("moe_padding_mask", None)
             return
 
         from ..models.modules.moe.moe_utils import MoEAuxLossAutoScaler
@@ -1119,9 +1113,13 @@ class TorchTurboEngine:
         batches carrying ``attention_mask`` are rejected.
         """
         dataset_name = inputs.pop("dataset_name", None)
-        collect_loss_stats = model.training and dataset_name is not None
+        collect_loss_stats = (
+            model.training
+            and dataset_name is not None
+            and bool(self.metric_tracker.loss_groups)
+        )
         if collect_loss_stats:
-            if dataset_name not in self.loss_metric_tracker.groups:
+            if dataset_name not in self.metric_tracker.loss_groups:
                 raise ValueError(f"Dataset source {dataset_name!r} is not a registered loss group")
             kwargs["collect_loss_stats"] = True
         inputs = model.on_prepare_inputs(inputs)
@@ -1139,7 +1137,7 @@ class TorchTurboEngine:
             **kwargs,
         )
         if collect_loss_stats:
-            self.loss_metric_tracker.record(
+            self.metric_tracker.record_loss(
                 dataset_name, result[1].loss_stats,
                 sp_rank=self.get_sp_info()["sp_rank"],
             )
@@ -1153,11 +1151,10 @@ class TorchTurboEngine:
     def reset_metrics(self) -> None:
         """Discard pending metrics before starting or restarting training."""
         self.metric_tracker.clear()
-        self.loss_metric_tracker.clear()
 
     def finish_step(self) -> None:
         """Publish step metrics after the complete accumulation cycle."""
-        self.metric_tracker.record(self.loss_metric_tracker.finish_step())
+        self.metric_tracker.finish_step()
 
     def collect_metrics(self, model: nn.Module) -> None:
         """Collect metrics currently pending on ``model``."""

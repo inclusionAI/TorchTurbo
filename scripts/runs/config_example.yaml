@@ -119,6 +119,10 @@ engine_config:
   moe:
     aux_loss_coeff: 0.0
     z_loss_coeff: 0.0
+    # Global-batch load feedback for routers with expert bias. Zero skips counting and reduction.
+    expert_bias_update_rate: 0.0
+    # Subtract each router's mean bias, including when the update rate is zero.
+    expert_bias_zero_mean: false
     # alltoall (default) or flex.
     token_dispatcher: alltoall
     # Replicate hot experts across EP ranks when token_dispatcher is flex.

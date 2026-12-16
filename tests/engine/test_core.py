@@ -177,10 +177,7 @@ class DummyBackend(BaseBackend):
     def create_checkpoint_manager(self):
         return self._checkpoint
 
-    def prepare_optimizer(
-        self,
-        plan,
-    ):
+    def prepare_optimizer(self, plan, *, model):
         name = plan.optimizer_name
         groups = [
             group.get_optimizer_param_group()
@@ -546,74 +543,13 @@ class TestEngineSetup:
 
         assert type(optimizer) is torch.optim.AdamW
 
-    @pytest.mark.parametrize("managed", [False, True])
-    @pytest.mark.parametrize("fallback", [False, True])
-    def test_optimizer_lifecycle_receives_only_final_optimizer(self, managed, fallback):
-        prepared = []
-        completed_steps = []
-
-        class Model(PackedLossModel):
-            def __init__(self):
-                super().__init__()
-                if fallback:
-                    self.extra = nn.Parameter(torch.ones(1))
-
-            def get_optimizer_recipe(self, optimizer_name):
-                assert optimizer_name == "muon"
-                return MuonRecipe({})
-
-            def on_optimizer_prepared(self, optimizer):
-                prepared.append(optimizer)
-                optimizer.register_step_post_hook(
-                    lambda *_: completed_steps.append(True)
-                )
-
-        model = Model()
-
-        class Backend:
-            def get_model_fqn_map(self):
-                return build_model_fqn_map(model)
-
-            def prepare_optimizer(self, plan):
-                children = {
-                    name: torch.optim.SGD(
-                        [group.get_optimizer_param_group() for group in groups], lr=0.1
-                    )
-                    for name, groups in plan.get_param_groups_by_optimizer_name().items()
-                }
-                container = OptimizersContainer(plan, children)
-                return container if len(container) > 1 else container.optimizers[0]
-
-        engine = object.__new__(TorchTurboEngine)
-        engine.model = model
-        engine.backend = Backend()
-        engine.config = EngineConfig(
-            gbs=208,
-            optimizer=OptimizerConfig(
-                name="muon" if managed else None,
-                muon=MuonOptimizerConfig(lr=0.1, weight_decay=0.0),
-            ),
-        )
-        assert prepared == []
-        kwargs = {} if managed else {"lr": 0.1, "weight_decay": 0.0}
-
-        optimizer = engine.prepare_optimizer(**kwargs)
-
-        assert prepared == [optimizer]
-        assert isinstance(optimizer, OptimizersContainer) == (managed and fallback)
-        if isinstance(optimizer, OptimizersContainer):
-            assert all(not child._optimizer_step_post_hooks for child in optimizer)
-        for parameter in model.parameters():
-            parameter.grad = torch.ones_like(parameter)
-        optimizer.step()
-        assert completed_steps == [True]
-
     def test_framework_optimizer_is_passed_to_backend_as_class_plan(self):
         prepared = []
         model = TinyModel()
 
         class Backend:
-            def prepare_optimizer(self, plan):
+            def prepare_optimizer(self, plan, *, model):
+                assert model is engine.model
                 assert isinstance(plan, OptimizerClassPlan)
                 assert plan.optimizer_cls is torch.optim.AdamW
                 assert plan.optimizer_kwargs["lr"] == 0.01
@@ -656,7 +592,8 @@ class TestEngineSetup:
                 map_requests.append(model)
                 return build_model_fqn_map(model)
 
-            def prepare_optimizer(self, plan):
+            def prepare_optimizer(self, plan, *, model):
+                assert model is engine.model
                 assert isinstance(plan, MuonPlan)
                 assert dict(plan.parameter_specs) == {
                     "linear.weight": MuonParameterSpec(compute_placement=Owned())
@@ -715,7 +652,8 @@ class TestEngineSetup:
             def get_model_fqn_map(self):
                 return build_model_fqn_map(model)
 
-            def prepare_optimizer(self, plan):
+            def prepare_optimizer(self, plan, *, model):
+                assert model is engine.model
                 optimizers_by_name = {
                     name: torch.optim.Optimizer(
                         [group.get_optimizer_param_group() for group in groups],
@@ -777,9 +715,34 @@ class TestEngineSetup:
         ):
             engine.prepare_optimizer()
 
+    @pytest.mark.parametrize("groups", [(), ("nlp_sft",)])
+    def test_dataset_name_alone_keeps_ordinary_loss_reporting(self, dummy_engine, groups):
+        engine = dummy_engine
+        engine.metric_tracker.set_loss_groups(groups)
+
+        def compute_loss(model, inputs, return_outputs=False, **kwargs):
+            assert "dataset_name" not in inputs
+            assert "collect_loss_stats" not in kwargs
+            assert return_outputs
+            return torch.tensor(6.5), SimpleNamespace(
+                main_loss=torch.tensor(2.0), mtp_loss=[torch.tensor(3.0)]
+            )
+
+        engine.backend.compute_loss = compute_loss
+        engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="nlp_sft"),
+            return_outputs=True,
+        )
+        engine.finish_step()
+        logs = {"loss": 6.5}
+        engine.report_metrics(logs, lambda value: value.reshape(1))
+        assert logs == {
+            "loss": 6.5, "mtp_loss/main": 2.0, "mtp_loss/0": 3.0, "mtp_loss/avg": 3.0,
+        }
+
     def test_grouped_loss_metadata_stays_out_of_model_inputs(self, dummy_engine):
         engine = dummy_engine
-        engine.loss_metric_tracker.set_groups(("new_sft_data", "nlp_sft"))
+        engine.metric_tracker.set_loss_groups(("new_sft_data", "nlp_sft"))
 
         def compute_loss(model, inputs, return_outputs=False, **kwargs):
             assert "dataset_name" not in inputs
@@ -807,8 +770,8 @@ class TestEngineSetup:
         engine.report_metrics(logs, lambda value: value.reshape(1))
         assert logs["loss"] == 6.5
         assert logs["mtp_loss/main"] == 5.0
-        assert logs["loss_megatron/new_sft_data"] == 5.0
-        assert logs["loss/nlp_sft"] == 5.0
+        assert logs["loss_token_mean/new_sft_data"] == 5.0
+        assert logs["loss_pack_mean/nlp_sft"] == 5.0
         assert "loss_total" not in logs
 
     def test_compute_loss_defers_eval_metrics_until_explicit_collect(

@@ -88,6 +88,9 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
             assert spec.compute_placement == Owned()
 
     attention = "model.layers.0.attention"
+    assert f"{attention}.A_log" in plan.adamw_no_decay_fqns
+    assert f"{attention}.dt_bias" in plan.adamw_no_decay_fqns
+    assert "model.layers.0.input_layernorm.weight" in plan.adamw_decay_fqns
     for projection in ("q_proj", "k_proj", "v_proj"):
         _assert_per_head(plan, model, f"{attention}.{projection}.weight", (8, 16))
     for gate in ("f", "g"):
@@ -99,7 +102,7 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
         if not no_kda_lora:
             spec = plan.parameter_specs[f"{attention}.{gate}_a_proj.weight"]
             assert spec.compute_placement == Owned()
-    assert f"{attention}.b_proj.weight" in adamw_fqns
+    assert f"{attention}.b_proj.weight" in plan.adamw_decay_fqns
     assert plan.parameter_specs[
         f"{attention}.o_proj.weight"
     ].compute_placement == Owned()
