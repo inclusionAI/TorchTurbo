@@ -274,12 +274,26 @@ class TopKRouter(Router):
         self._metrics = None
         return metrics
 
+    def pop_replay_metrics(self) -> dict[str, torch.Tensor]:
+        """Drain replay observations without consuming auxiliary loss metrics."""
+        if not self._metrics:
+            return {}
+        return {
+            name: self._metrics.pop(name)
+            for name in ("replay_match_rate", "replay_valid_token_ratio")
+            if name in self._metrics
+        }
+
     def routing(
         self,
         logits: torch.Tensor,
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        *,
+        replay_expert_ids: torch.Tensor | None = None,
+        replay_mode: str | None = None,
+        replay_validated: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Top-k routing function
 
@@ -303,7 +317,12 @@ class TopKRouter(Router):
         logits = self.apply_z_loss(logits, padding_mask=padding_mask)
 
         if self.routing_type == "none":
-            # A naive top-k routing without load balancing
+            replay_stats = None
+            if replay_expert_ids is not None:
+                if replay_mode == "observe" or not replay_validated:
+                    replay_stats = {}
+                else:
+                    self.pop_replay_metrics()
             probs, routing_map, expert_indices = topk_softmax_with_capacity(
                 logits,
                 self.topk,
@@ -317,7 +336,13 @@ class TopKRouter(Router):
                 hash_table=getattr(self, "tid2eid", None),
                 input_ids=input_ids,
                 compact_output=self.config.moe_virtual_expert_load_balance,
+                replay_expert_ids=replay_expert_ids,
+                replay_mode=replay_mode,
+                replay_stats=replay_stats,
+                replay_validated=replay_validated,
             )
+            if replay_stats:
+                self._metrics = {**(self._metrics or {}), **replay_stats}
         else:
             raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")
 
@@ -366,6 +391,10 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        *,
+        replay_expert_ids: torch.Tensor | None = None,
+        replay_mode: str | None = None,
+        replay_validated: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Forward pass of the router.
@@ -378,7 +407,10 @@ class TopKRouter(Router):
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(
-            logits, input_ids, padding_mask, accumulate_tokens_per_expert
+            logits, input_ids, padding_mask, accumulate_tokens_per_expert,
+            replay_expert_ids=replay_expert_ids,
+            replay_mode=replay_mode,
+            replay_validated=replay_validated,
         )
 
         return probs, routing_map, expert_indices, logits

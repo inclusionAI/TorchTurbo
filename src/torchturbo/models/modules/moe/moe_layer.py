@@ -37,6 +37,10 @@ class MoERuntimeInputs:
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True
+    # Shared across decoder layers, indexed by absolute rollout column.
+    replay_expert_ids: torch.Tensor | None = None
+    replay_mode: str | None = None
+    replay_validated: bool = False
 
 
 class BaseMoELayer(torch.nn.Module, ABC):
@@ -47,6 +51,8 @@ class BaseMoELayer(torch.nn.Module, ABC):
         config: MoEConfig,
         ep_group: dist.ProcessGroup,
         layer_number: Optional[int] = None,
+        *,
+        replay_layer_index: int | None = None,
     ) -> None:
         super().__init__()
 
@@ -82,10 +88,17 @@ class BaseMoELayer(torch.nn.Module, ABC):
         self.shared_expert_gate = None
         self.token_dispatcher: Optional[MoETokenDispatcher] = None
         self.layer_number = layer_number
+        self.replay_layer_index = replay_layer_index
         self._runtime_inputs = MoERuntimeInputs()
 
     def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
         self._runtime_inputs = inputs
+
+    def _get_replay_inputs(self) -> tuple[torch.Tensor | None, str | None]:
+        ids = self._runtime_inputs.replay_expert_ids
+        if ids is None or self.replay_layer_index is None:
+            return None, None
+        return ids[:, self.replay_layer_index, :], self._runtime_inputs.replay_mode
 
     @abstractmethod
     def forward(
@@ -108,11 +121,14 @@ class MoELayer(BaseMoELayer):
         use_te: bool = False,
         layer_number: Optional[int] = None,
         sp_group: dist.ProcessGroup | None = None,
+        *,
+        replay_layer_index: int | None = None,
     ) -> None:
         self.use_te = use_te
         self.submodules = submodules
         super(MoELayer, self).__init__(
-            config=config, ep_group=ep_group, layer_number=layer_number
+            config=config, ep_group=ep_group, layer_number=layer_number,
+            replay_layer_index=replay_layer_index,
         )
 
         # Initialize router
@@ -177,9 +193,13 @@ class MoELayer(BaseMoELayer):
         dispatcher = self.token_dispatcher
         try:
             hidden_states = dispatcher.wrap_layer_input(hidden_states)
+            replay_ids, replay_mode = self._get_replay_inputs()
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
+                replay_expert_ids=replay_ids,
+                replay_mode=replay_mode,
+                replay_validated=self._runtime_inputs.replay_validated,
             )
             logits = logits.view(-1, logits.shape[-1])
             # Reuse stage variables so completed layouts are not kept alive here.

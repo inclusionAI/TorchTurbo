@@ -124,6 +124,50 @@ def maybe_move_tensor_to_cpu(
     return tensor
 
 
+def valid_replay_rows(ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Return a mask of rows containing distinct, in-range expert IDs."""
+    valid = ((ids >= 0) & (ids < num_experts)).all(dim=-1)
+    if ids.size(-1) > 1:
+        ordered = ids.sort(dim=-1).values
+        valid &= (ordered[..., 1:] != ordered[..., :-1]).all(dim=-1)
+    return valid
+
+
+def _replay_indices(
+    dynamic: torch.Tensor,
+    recorded: torch.Tensor,
+    num_experts: int,
+    mode: str,
+    validated: bool,
+    stats: dict[str, torch.Tensor] | None,
+) -> torch.Tensor:
+    if recorded.shape != dynamic.shape:
+        raise ValueError(
+            f"replay_expert_ids must match dynamic top-k shape {tuple(dynamic.shape)}, "
+            f"got {tuple(recorded.shape)}"
+        )
+    if not validated and (
+        recorded.is_floating_point() or recorded.is_complex() or recorded.dtype == torch.bool
+    ):
+        raise ValueError("replay_expert_ids must have an integer dtype")
+    recorded = recorded.to(device=dynamic.device, dtype=dynamic.dtype)
+    if validated:
+        valid = recorded[:, 0] >= 0
+    else:
+        valid = valid_replay_rows(recorded, num_experts)
+        if mode == "replace" and not (valid | (recorded == -1).all(dim=-1)).all():
+            raise ValueError("Expected distinct in-range expert IDs or an all -1 row")
+    if stats is not None:
+        matches = (recorded.unsqueeze(-1) == dynamic.unsqueeze(-2)).any(dim=-1)
+        hits = (matches & valid.unsqueeze(-1)).float().sum()
+        count = valid.float().sum()
+        stats["replay_valid_token_ratio"] = count / max(1, valid.numel())
+        stats["replay_match_rate"] = hits / (count.clamp_min(1) * dynamic.size(1))
+    if mode == "observe":
+        return dynamic
+    return torch.where(valid.unsqueeze(-1), recorded, dynamic)
+
+
 def topk_softmax_with_capacity(
     logits: torch.Tensor,
     topk: int,
@@ -137,6 +181,11 @@ def topk_softmax_with_capacity(
     hash_table: Optional[torch.Tensor] = None,
     input_ids: Optional[torch.Tensor] = None,
     compact_output: bool = False,
+    *,
+    replay_expert_ids: torch.Tensor | None = None,
+    replay_mode: str | None = None,
+    replay_stats: dict[str, torch.Tensor] | None = None,
+    replay_validated: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select fixed-top-k experts and compute their routing probabilities.
     Args:
@@ -149,6 +198,11 @@ def topk_softmax_with_capacity(
         score_function (str): "softmax", "sigmoid", or "sqrtsoftplus".
         expert_bias (torch.Tensor): The bias added to logits for expert routing.
         compact_output (bool): Return weights and routes in top-k column order.
+        replay_expert_ids: Local rollout expert IDs [tokens, topk]. All -1 rows
+            keep the current selection.
+        replay_mode: Observe dynamic selections or replace them with rollout IDs.
+        replay_stats: Optional destination for overlap and coverage metrics.
+        replay_validated: The engine already validated all local rows.
 
     Returns:
         Routing weights, assignment map, and selected expert IDs in top-k order.
@@ -174,50 +228,46 @@ def topk_softmax_with_capacity(
             return torch.topk(scores, k=topk, dim=1)
 
     if score_function == "softmax":
-        if use_hash_routing:
-            assert (
-                hash_table is not None and input_ids is not None
-            ), "Hash routing requires hash_table and input_ids."
-            top_indices = hash_table[input_ids]
-        if use_pre_softmax:
-            scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-            if use_hash_routing:
-                probs = torch.gather(scores, dim=1, index=top_indices)
-            elif expert_bias is not None:
-                # Some model adapters use bias only for softmax expert selection.
-                _, top_indices = compute_topk(scores + expert_bias.float(), topk, num_groups, group_topk)
-                probs = torch.gather(scores, dim=1, index=top_indices)
-            else:
-                probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
-        else:
-            if use_hash_routing:
-                top_scores = torch.gather(logits, dim=1, index=top_indices)
-            else:
-                top_scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
-            probs = torch.softmax(top_scores, dim=-1, dtype=torch.float32)
-    elif score_function in ("sigmoid", "sqrtsoftplus"):
-        if score_function == "sigmoid":
-            scores = torch.sigmoid(logits.float())
-        else:
-            scores = torch.nn.functional.softplus(logits.float()).sqrt()
-
-        if use_hash_routing:
-            assert (
-                hash_table is not None and input_ids is not None
-            ), "Hash routing requires hash_table and input_ids."
-            top_indices = hash_table[input_ids]
-            scores = torch.gather(scores, dim=1, index=top_indices)
-        elif expert_bias is not None:
-            scores_for_routing = scores + expert_bias.float()
-            _, top_indices = compute_topk(
-                scores_for_routing, topk, num_groups, group_topk
-            )
-            scores = torch.gather(scores, dim=1, index=top_indices)
-        else:
-            scores, top_indices = compute_topk(scores, topk, num_groups, group_topk)
-        probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
+        scores = torch.softmax(logits, dim=-1, dtype=torch.float32) if use_pre_softmax else logits
+    elif score_function == "sigmoid":
+        scores = torch.sigmoid(logits.float())
+    elif score_function == "sqrtsoftplus":
+        scores = torch.nn.functional.softplus(logits.float()).sqrt()
     else:
         raise ValueError(f"Invalid score_function: {score_function}")
+
+    # Only unbiased dynamic top-k can reuse its selected values directly.
+    selected = None
+    if use_hash_routing:
+        assert (
+            hash_table is not None and input_ids is not None
+        ), "Hash routing requires hash_table and input_ids."
+        top_indices = hash_table[input_ids]
+    elif expert_bias is not None and (score_function != "softmax" or use_pre_softmax):
+        _, top_indices = compute_topk(scores + expert_bias.float(), topk, num_groups, group_topk)
+    else:
+        selected, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+
+    if replay_expert_ids is not None:
+        if replay_mode not in ("observe", "replace"):
+            raise ValueError("Expected observe or replace for replay_expert_ids")
+        top_indices = _replay_indices(
+            top_indices, replay_expert_ids, num_experts, replay_mode,
+            replay_validated, replay_stats,
+        )
+        if replay_mode == "replace":
+            selected = None
+
+    # Gather current-model scores only after the final logical IDs are known.
+    if selected is None:
+        selected = scores.gather(1, top_indices)
+    del scores
+    if score_function == "softmax":
+        probs = selected if use_pre_softmax else torch.softmax(selected, dim=-1, dtype=torch.float32)
+    elif topk > 1:
+        probs = selected / (selected.sum(dim=-1, keepdim=True) + 1e-20)
+    else:
+        probs = selected
 
     if scaling_factor:
         probs = probs * scaling_factor

@@ -54,6 +54,46 @@ def _layer(*, on_input, use_lora=False, dtype=torch.float32):
     return layer
 
 
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_replay_survives_checkpoint_and_reaches_dispatch(monkeypatch, use_reentrant):
+    layer = _layer(on_input=True)
+    layer.replay_layer_index = 1
+    dispatcher = layer.token_dispatcher
+    dispatch = dispatcher.dispatch_preprocess
+    seen = []
+
+    def capture(hidden, routes, probs, *, expert_indices):
+        assert torch.equal(routes.nonzero()[:, 1], expert_indices.flatten())
+        seen.append(expert_indices.clone())
+        return dispatch(hidden, routes, probs, expert_indices=expert_indices)
+
+    monkeypatch.setattr(dispatcher, "dispatch_preprocess", capture)
+    backend = SimpleNamespace(
+        config=EngineConfig.from_dict({
+            "activation_checkpointing": {"enabled": True, "use_reentrant": use_reentrant},
+        }),
+        prefetch_manager=SimpleNamespace(suspend_expert_forward_prefetch=lambda model: nullcontext()),
+    )
+    FSDP2Backend._apply_activation_checkpointing(
+        backend, layer, SimpleNamespace(modules={"": FSDPPlanSpec(activation_checkpoint=True)}),
+    )
+    x = torch.randn(1, 4, 4, requires_grad=True)
+    with torch.no_grad():
+        expected = 1 - layer.router(x)[2]
+    ids = torch.stack((1 - expected, expected), dim=1)
+    layer.set_runtime_inputs(MoERuntimeInputs(
+        replay_expert_ids=ids, replay_mode="replace", replay_validated=True,
+    ))
+    output, _ = layer(x)
+    restored = MoERuntimeInputs()
+    layer.set_runtime_inputs(restored)
+    output.sum().backward()
+    assert len(seen) == 2
+    assert all(torch.equal(indices, expected) for indices in seen)
+    assert layer._runtime_inputs is restored
+    assert layer.router.weight.grad is not None
+
+
 def test_completed_dispatch_stages_release_their_activation_buffers(monkeypatch):
     # Give each collective a distinct receive buffer, as in multi-rank EP.
     # Keep the real router, dispatcher stages, native operators, and experts.
