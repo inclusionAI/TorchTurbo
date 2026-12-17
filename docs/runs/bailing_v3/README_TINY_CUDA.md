@@ -22,7 +22,7 @@ bash scripts/runs/bailing_v3/install_swift_deps.sh
 
 ## Key Differences vs. `Ling-3.0-flash` NPU Guide
 
-| Item | `Ling-3.0-flash` NPU (`README_NPU.md` / `sft.yaml`) | `Ling-3.0-tiny` CUDA (`sft_tiny_cuda.yaml`) |
+| Item | `Ling-3.0-flash` NPU (`README_NPU.md` / `sft.yaml`) | `Ling-3.0-tiny` CUDA (`sft_tiny_gpu.yaml`) |
 | --- | --- | --- |
 | Device & Collectives | Ascend 910C NPU (`HCCL`, `set_env.sh`, 16 NPUs) | NVIDIA CUDA GPU (`NCCL`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, 2× H100 80GB) |
 | Model Architecture | Bailing-MoE-V3 Flash (with MTP layers) | 24 layers (18 KDA + 6 MLA, `layer_group_size=4`), 1 dense + 23 MoE layers (128 routed experts, top-8, 1 shared expert), `hidden_size=1536`, `vocab_size=157184` |
@@ -80,10 +80,8 @@ GRAD_ACCUM=1 \
 MAX_STEPS=100 \
 SAVE_STEPS=100 \
 SEED=42 DATA_SEED=42 \
-bash scripts/runs/bailing_v3/swift_sft_tiny_cuda.sh
+bash scripts/runs/bailing_v3/swift_sft_tiny_gpu.sh
 ```
-
-To collect per-rank synchronized step times, phase-separated CUDA peak memory (`init`, `steady`, `checkpoint`), and backbone/MoE parameter update L2 deltas, set `RUN_SWIFT=scripts/runs/bailing_v3/run_swift_bench.py` and `TORCHTURBO_BENCH_JSON=/path/to/bench.json`.
 
 ## 4. Save and Resume Verification (`100 -> 110`)
 
@@ -100,7 +98,7 @@ MAX_STEPS=110 \
 SAVE_STEPS=110 \
 SEED=42 DATA_SEED=42 \
 RESUME_FROM_CHECKPOINT=/path/to/runs/ling_tiny_cuda_100/v0-<timestamp>/checkpoint-100 \
-bash scripts/runs/bailing_v3/swift_sft_tiny_cuda.sh
+bash scripts/runs/bailing_v3/swift_sft_tiny_gpu.sh
 ```
 
 ## 5. Unit Tests & Verification Report

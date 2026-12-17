@@ -114,10 +114,10 @@ To isolate every modified TorchTurbo module without 23-layer hard-routing cascad
 
 ### 5.3 MTP Toggle Behavior
 
-`inclusionAI/Ling-3.0-tiny` ships with `num_nextn_predict_layers: 0`, `mtp_loss_scaling_factor: 0`, and zero MTP tensors across all 32 safetensors shards. Both `mtp.enabled=false` (recommended in `sft_tiny_cuda.yaml`) and `mtp.enabled=true` parse cleanly without instantiating MTP layers or adding MTP loss.
+`inclusionAI/Ling-3.0-tiny` ships with `num_nextn_predict_layers: 0`, `mtp_loss_scaling_factor: 0`, and zero MTP tensors across all 32 safetensors shards. Both `mtp.enabled=false` (recommended in `sft_tiny_gpu.yaml`) and `mtp.enabled=true` parse cleanly without instantiating MTP layers or adding MTP loss.
 
 ## 6. AI Usage Summary
 
-- **AI-assisted exploration & drafting**: Cross-referenced `bailing_hybrid`, `ms-swift`, and PyTorch `DcpCheckpoint` internals, and assisted with drafting the CUDA launch script, benchmark wrapper (`run_swift_bench.py`), documentation, and unit tests.
+- **AI-assisted exploration & drafting**: Cross-referenced `bailing_hybrid`, `ms-swift`, and PyTorch `DcpCheckpoint` internals, and assisted with drafting the GPU launch script, documentation, and unit tests.
 - **Manual verification & hardware validation**: All fixes and training runs were verified directly on a 2× NVIDIA H100 80GB node (`pytest` suites plus full 100-step training and `100 -> 110` checkpoint resume). For the `checkpoint-100` `KeyError: 'betas'` failure, inspecting on-disk `optimizer_distcp` metadata isolated the cross-rank `param_groups` deduplication root cause. For numerical parity on real `Ling-3.0-tiny` weights and `science.jsonl` (`ling_v3`), we audited buffer re-initialization, BF16 `expert_bias` truncation, and 23-layer MoE routing sensitivity, validating both end-to-end loss (`0.1274%` rel err) and per-module gradients (`< 1.0%`).
 - **Rejected AI suggestions**: Rejected falling back to `--attn_impl sdpa --packing false` when `flash-attn` was initially unavailable, since `ms-swift` packing and `MFUEstimator` depend on `cu_seq_lens_q` and FlashAttention-2; installed the ABI-matched FlashAttention-2 wheel instead to preserve upstream packed FA2 semantics.

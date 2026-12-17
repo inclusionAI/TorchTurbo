@@ -5,7 +5,7 @@
 #   MODEL=/path/to/Ling-3.0-tiny \
 #   DATASET=/path/to/AM-Thinking-v1-Distilled/science.jsonl \
 #   OUTPUT_DIR=/path/to/output \
-#   bash scripts/runs/bailing_v3/swift_sft_tiny_cuda.sh
+#   bash scripts/runs/bailing_v3/swift_sft_tiny_gpu.sh
 
 set -o pipefail
 set -eux
@@ -15,7 +15,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-/tmp/torchturbo-sft/$(basename "$MODEL")}
 SEQ_LEN=${SEQ_LEN:-2048}
 FINETUNING_TYPE=${FINETUNING_TYPE:-full}
 DATASET=${DATASET:-/datasets/AM-Thinking-v1-Distilled/science.jsonl}
-TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/sft_tiny_cuda.yaml"}
+TT_CONFIG=${TT_CONFIG:-"$(dirname "$0")/sft_tiny_gpu.yaml"}
 
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 GRAD_ACCUM=${GRAD_ACCUM:-1}

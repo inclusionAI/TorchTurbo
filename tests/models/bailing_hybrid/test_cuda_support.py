@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_tiny_cuda_yaml_loads_and_matches_tiny_constraints():
-    cfg_path = REPO_ROOT / "scripts" / "runs" / "bailing_v3" / "sft_tiny_cuda.yaml"
+    cfg_path = REPO_ROOT / "scripts" / "runs" / "bailing_v3" / "sft_tiny_gpu.yaml"
     assert cfg_path.exists(), f"Missing {cfg_path}"
     cfg = EngineConfig.from_dict(yaml.safe_load(cfg_path.read_text())["engine_config"])
     assert cfg.mixed_precision.value == "bf16"
