@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -11,6 +12,7 @@ import torch
 from torch import nn
 from transformers import AutoModelForCausalLM
 
+from ...engine.checkpoint.distributed import collective_check, rank_zero_call
 from ...engine.config import EngineConfig
 from ...engine.metrics.flops import BaseModelFlops
 from ...logging import get_logger
@@ -20,7 +22,7 @@ from ...runtime import TurboDevice, get_device_runtime
 from ..base import TurboModel
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
-from .configuration_deepseek_v41 import DeepseekV41Config
+from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from .packed_metadata import PackedAttentionMetadata
 from .parallel_plan import get_parallel_plan
@@ -32,6 +34,32 @@ if TYPE_CHECKING:
 
 _npu_fusion_plan: ContextVar[NpuFusionPlan | None] = ContextVar("deepseek_v41_npu_fusion_plan", default=None)
 logger = get_logger(__name__)
+
+
+def supervised_queries(labels: torch.Tensor, segments: torch.Tensor) -> torch.Tensor:
+    """Apply next-token supervision without crossing packed sample boundaries."""
+    current, following = segments[:, :-1], segments[:, 1:]
+    supervised = (current == following) & (following > 0) & (labels[:, 1:] != -100)
+    return torch.nn.functional.pad(supervised, (0, 1), value=False)
+
+
+def validate_indexer_kl_startup(
+    config: "DeepseekV41TextConfig", enabled: Collection[str],
+) -> None:
+    """Keep all ranks on the same side of the start-of-training dependency checks."""
+    reference_coefficient = rank_zero_call(lambda: config.indexer_kl_loss_coeff)
+
+    def validate():
+        config.validate_indexer_kl_coefficient()
+        if config.indexer_kl_loss_coeff != reference_coefficient:
+            raise ValueError("DeepSeek V4.1 requires the same indexer_kl_loss_coeff on all ranks.")
+        if reference_coefficient:
+            from .npu import check_indexer_kl_config, load_indexer_kl_kernels
+
+            check_indexer_kl_config(config, enabled)
+            load_indexer_kl_kernels()
+
+    collective_check(validate)
 
 
 class DeepseekV41WeightConverter(BaseWeightConverter):
@@ -89,6 +117,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             fusion_plan = resolve_fused_ops(text, engine_config)
             logger.info_rank0("DeepSeek V4.1 NPU fusions: %s", list(fusion_plan.enabled))
         fused_ops = fusion_plan.enabled if fusion_plan is not None else ()
+        validate_indexer_kl_startup(text, fused_ops)
         if engine_config.parallel_plan is not None:
             if engine_config.parallel_plan.sp_size != 1 and "sparse_attention" not in fused_ops:
                 raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
@@ -149,10 +178,15 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         from ..modules.attention.ulysses import SequencePadding
 
         spec = super().get_sequence_parallel_input_slicing_spec()
+        sliced_inputs = (*spec.sliced_inputs, ("inputs_embeds", 1))
+        padded_inputs = (*spec.padded_inputs, ("attention_mask", SequencePadding.ZERO))
+        if self.config.text_config.indexer_kl_loss_coeff:
+            sliced_inputs = (*sliced_inputs, ("sft_kl_supervised", -1))
+            padded_inputs = (*padded_inputs, ("sft_kl_supervised", SequencePadding.ZERO))
         return replace(
             spec,
-            sliced_inputs=(*spec.sliced_inputs, ("inputs_embeds", 1)),
-            padded_inputs=(*spec.padded_inputs, ("attention_mask", SequencePadding.ZERO)),
+            sliced_inputs=sliced_inputs,
+            padded_inputs=padded_inputs,
         )
 
     def on_prepare_inputs(
@@ -198,5 +232,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         labels = prepared.get("labels")
         if labels is not None and labels.shape != input_ids.shape:
             raise ValueError("Packed labels must align with input_ids.")
+        if self.config.text_config.indexer_kl_loss_coeff:
+            if labels is None:
+                raise ValueError("Indexer KL requires packed SFT labels.")
+            prepared["sft_kl_supervised"] = supervised_queries(labels, segments)
         prepared["attention_mask"] = segments
         return prepared
