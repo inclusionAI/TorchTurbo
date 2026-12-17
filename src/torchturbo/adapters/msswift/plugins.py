@@ -1,5 +1,5 @@
-"""Swift adapter's plugin host: installs ``--tt_plugin`` plugins and dispatches each to a
-kind-specific bridge (``DatasetPluginBridge``)."""
+"""Swift adapter's plugin host: a consumer that dispatches each ``DatasetPlugin``
+to the kind-specific :class:`DatasetPluginBridge`."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from ...engine.plugins import (
     DatasetPlugin,
     DatasetPrepareContext,
     PluginConsumer,
-    PluginManager,
 )
 from ...logging import get_logger
 
@@ -26,10 +25,6 @@ class SwiftPluginHost(PluginConsumer):
 
     def consume(self, plugin) -> None:
         self.dataset_bridge.add(plugin)
-
-    def install_plugins(self, manager: PluginManager) -> None:
-        manager.try_consume(self)
-
 
 class DatasetPluginBridge:
     """Routes each ``DatasetPlugin`` name per ``provides_dataset``: provided (pack-grouped)

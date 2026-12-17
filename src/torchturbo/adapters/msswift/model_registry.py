@@ -19,20 +19,57 @@ from __future__ import annotations
 import importlib
 
 from ...logging import get_logger
-from ...models.base import TurboVLMModel
-from ...models.registry import get_all_models
+from ...models.registry import get_all_model_specs, get_model_spec  # re-exported for tests
 
 logger = get_logger(__name__)
 
 
+def register_plugin_models_to_swift(plugin_entries: list[str] | None) -> None:
+    """Consume ``--tt_plugin`` model plugins before swift parses its arguments.
+
+    swift resolves ``--model_type`` against its ``MODEL_MAPPING`` while parsing
+    arguments (``SwiftPipeline.__init__`` → ``ModelArguments.__post_init__``),
+    which runs before ``TorchTurboEngine`` exists and therefore before the
+    engine consumes model plugins in ``core.py``.  A launcher that supports
+    plugin-contributed models must install those entries first.  The engine's
+    later consume/re-register pass is a no-op: descriptors are identical and
+    the integration callback is idempotent.
+    """
+    if not plugin_entries:
+        return
+
+    from ...engine.plugins import PluginManager
+    from ...models.registry import ModelPluginConsumer
+
+    PluginManager.get_or_create(list(plugin_entries)).consume(
+        ModelPluginConsumer(), strict=True
+    )
+    register_turbo_models_to_swift()
+
+
 def register_turbo_models_to_swift() -> None:
+    """Install one ``turbo_<name>`` entry per registered model spec.
+
+    This runs both when the adapter activates (builtin models, before plugins
+    are consumed) and again from ``TurboEnginePipelineMixin.__init__`` (after
+    the engine has consumed model plugins). The second pass must only add the
+    plugin-contributed entries, so already-installed ``turbo_<name>`` metadata
+    is left untouched.
+    """
     from swift.model import Model, ModelGroup, ModelMeta, register_model
     from swift.model.model_meta import MODEL_MAPPING
 
     from .loader import get_turbo_model_loader
 
-    for name, model_cls in get_all_models().items():
+    for name, spec in get_all_model_specs().items():
         model_type = f"turbo_{name}"
+        if model_type in MODEL_MAPPING:
+            # The entry was installed by the adapter's activation. Re-run the
+            # integration callback anyway: a failed import/registration at
+            # activation time must get another chance before swift resolves
+            # templates (the callback is expected to be idempotent).
+            _register_model_integration(spec, protocol="msswift")
+            continue
         # Inherit the *native* swift ModelMeta for this model where possible, so
         # turbo's ``turbo_<name>`` registration keeps swift's own per-model
         # conventions (template, requires, tags, is_multimodal, ...) AND — most
@@ -47,36 +84,71 @@ def register_turbo_models_to_swift() -> None:
         # the native loader class to ``TurboModelLoader``, which delegates
         # ``get_processor`` (and the rest) to it and only overrides ``get_model``
         # with the turbo engine. See ``loader.py``.
-        native_meta = MODEL_MAPPING.get(name)
+        native_meta = MODEL_MAPPING.get(spec.model_type)
         native_loader_cls = getattr(native_meta, "loader", None) if native_meta else None
+        metadata = dict(spec.metadata)
+        native_template = getattr(native_meta, "template", None)
+        template = metadata.get("swift_template", native_template)
+        requires = list(getattr(native_meta, "requires", []) if native_meta else [])
+        requires.extend(metadata.get("swift_requires", []))
+        tags = list(getattr(native_meta, "tags", []) if native_meta else [])
+        tags.extend(metadata.get("swift_tags", []))
+        task_type = metadata.get("swift_task_type", None)
+        if task_type is None:
+            task_type = getattr(native_meta, "task_type", "causal_lm") if native_meta else "causal_lm"
 
         loader_cls = get_turbo_model_loader(native_loader_cls)
         meta = ModelMeta(
             model_type=model_type,
-            model_groups=[ModelGroup([Model()], template=getattr(native_meta, "template", None))
-                          if native_meta else ModelGroup([Model()])],
+            model_groups=[ModelGroup([Model()], template=template)]
+            if template is not None else ModelGroup([Model()]),
             loader=loader_cls,
-            template=getattr(native_meta, "template", None),
+            template=template,
             architectures=[],
-            is_multimodal=isinstance(model_cls, type) and issubclass(model_cls, TurboVLMModel),
-            requires=getattr(native_meta, "requires", []) if native_meta else [],
-            tags=list(getattr(native_meta, "tags", [])) if native_meta else [],
-            task_type=getattr(native_meta, "task_type", "causal_lm") if native_meta else "causal_lm",
+            is_multimodal=spec.modality == "vlm",
+            requires=requires,
+            tags=tags,
+            task_type=task_type,
         )
         register_model(meta, exist_ok=True)
 
-        # Optional per-model swift template (a ``swift_template.py`` next to the
-        # model).  Models without one just rely on the user-supplied --template.
-        try:
-            mod = importlib.import_module(f"torchturbo.models.{name}.swift_template")
-            if hasattr(mod, "register"):
-                mod.register()
-        except ImportError:
-            pass
-        except Exception:
-            logger.debug_rank0("swift_template registration failed for %r", name, exc_info=True)
+        # Optional per-model integration module declared by the model spec.
+        # No path is imported unless metadata is present.
+        _register_model_integration(spec, protocol="msswift")
 
-    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(get_all_models()))
+    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(get_all_model_specs()))
+
+
+def _register_model_integration(spec, *, protocol: str) -> None:
+    """Run optional model-owned framework registration without loading model code."""
+    module_path = spec.integrations.get(protocol)
+    if module_path is None:
+        return
+
+    try:
+        mod = importlib.import_module(module_path)
+    except ImportError:
+        return
+    except Exception:
+        logger.debug_rank0("swift integration failed for %r", spec.name, exc_info=True)
+        return
+
+    try:
+        if hasattr(mod, "get_patches"):
+            # msswift's registry wiring does not have a BaseAdapter-local patch host
+            # here today. Keep the callback available while ignoring an object that
+            # cannot be applied until the adapter exposes a patch seam.
+            patches = mod.get_patches()
+            logger.debug_rank0(
+                "swift integration %r supplied %d patch(es)", spec.name,
+                len(list(patches)),
+            )
+        if hasattr(mod, "register"):
+            mod.register()
+    except Exception:
+        logger.debug_rank0(
+            "swift integration callback failed for %r", spec.name, exc_info=True
+        )
 
 
 def register_turbo_trainers_to_swift() -> None:

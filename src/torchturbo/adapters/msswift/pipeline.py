@@ -38,6 +38,16 @@ class TurboEnginePipelineMixin:
 
         self._build_turbo_engine()
 
+        # Model plugins are consumed inside TorchTurboEngine.__init__ (core.py).
+        # Only after that is the model registry complete, so turbo -> swift
+        # MODEL_MAPPING registration must happen here, before swift starts
+        # resolving model_info/model_meta in _prepare_model_tokenizer. The
+        # adapter already installed builtin models during activation; this
+        # idempotent refresh adds the plugin-contributed entries.
+        from .model_registry import register_turbo_models_to_swift
+
+        register_turbo_models_to_swift()
+
         # swift's normal prepare sequence (SP forced off on the args).
         self._prepare_model_tokenizer()
         self._prepare_template()
@@ -58,10 +68,12 @@ class TurboEnginePipelineMixin:
 
         from .plugins import SwiftPluginHost
 
+        # Dataset plugins share the engine's one PluginManager/config binding.
+        self._plugin_host = SwiftPluginHost()
+        engine.plugin_manager.consume(self._plugin_host, strict=False)
+
         # Plugin host for --tt_plugin plugins; reused by _prepare_dataset and
         # handed to the trainer via _get_trainer_kwargs.
-        self._plugin_host = SwiftPluginHost()
-        self._plugin_host.install_plugins(engine.plugin_manager)
         if getattr(self.args, "tuner_type", "full") == "lora":
             engine.peft_config = build_lora_config_from_swift_args(self.args)
         engine_registry.set_engine(engine, stage=type(self).turbo_stage)

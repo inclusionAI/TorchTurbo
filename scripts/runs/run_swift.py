@@ -37,9 +37,21 @@ if __name__ == '__main__':
 
     main = stage_wiring(stage)[1]
 
-    # Activate msswift (registers models/trainers, swaps pipeline globals) before main() resolves its pipeline global.
+    # Activate msswift (registers builtin turbo models/trainers and swaps stage
+    # pipeline globals). The Turbo pipeline re-runs model registration after the
+    # engine has consumed model plugins in core.py, so plugin models are added
+    # before swift resolves MODEL_MAPPING.
     import torchturbo
+    from torchturbo.adapters.msswift.model_registry import (
+        register_plugin_models_to_swift,
+    )
 
     torchturbo.activate("msswift")
+
+    # swift resolves ``--model_type`` while parsing its own arguments, i.e.
+    # before the engine exists and before ``core.py`` consumes ``--tt_plugin``
+    # model plugins. Install plugin models into MODEL_MAPPING first; the
+    # engine's later pass reuses the same descriptors.
+    register_plugin_models_to_swift(tt_args.plugins)
 
     main()

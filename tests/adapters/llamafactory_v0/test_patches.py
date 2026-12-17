@@ -787,7 +787,11 @@ def test_adapter_discovers_and_registers_model_lf_patches(monkeypatch):
     from torchturbo.models import registry
     from torchturbo.registry.adapter import BaseAdapter
 
-    monkeypatch.setattr(registry, "get_all_models", lambda: {"qwen3_5_moe": object})
+    monkeypatch.setattr(
+        registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5_moe": registry.get_model_spec("qwen3_5_moe")},
+    )
 
     adapter = object.__new__(LlamaFactoryV0Adapter)
     BaseAdapter.__init__(adapter)

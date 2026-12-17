@@ -1,5 +1,8 @@
-"""Plugin system: ``--tt_plugin`` files register ``Plugin`` subclasses; ``PluginManager``
-loads them and hands each to the ``PluginConsumer`` that recognizes it.
+"""Plugin contracts and the process-wide :class:`PluginManager`.
+
+``--tt_plugin`` files register ``Plugin`` subclasses.  ``PluginManager`` imports
+each plugin once and dispatches the instances to caller-created ``PluginConsumer``
+objects.  It does not import any model, operator, dataset, or checkpoint code.
 """
 
 from __future__ import annotations
@@ -8,9 +11,11 @@ import importlib.util
 import os
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 if TYPE_CHECKING:
+    from ..models.registry import TurboModelSpec
     from ..ops.plugins import OpBinding
 
 from ..logging import get_logger
@@ -38,37 +43,174 @@ class PluginConsumer:
         raise NotImplementedError
 
 
+@dataclass(frozen=True, slots=True)
+class _PluginBinding:
+    """One canonical ``plugin.py:config`` binding."""
+
+    path: str
+    config: str | None = None
+
+    def display(self) -> str:
+        return self.path if self.config is None else f"{self.path}:{self.config}"
+
+
 class PluginManager:
-    """Loads ``--tt_plugin`` files and hands each loaded plugin to a :class:`PluginConsumer`."""
+    """Load plugin files once and dispatch them to calling-side consumers.
 
-    def __init__(self, paths: list[str] | None = None) -> None:
-        self.plugins: list[Plugin] = []
-        self.load(paths or [])
+    The manager knows nothing about models, operators, datasets, or checkpoints.
+    Consumers are constructed by the module that owns a plugin contract and call
+    :meth:`consume`; no consumer is imported here.
+    """
 
-    def load(self, paths: list[str]) -> None:
-        """Import each plugin file and instantiate its registered plugin classes (deduped by class)."""
-        for entry in paths:
-            plugin_path, sep, config = entry.partition(":")
-            plugin_path = os.path.abspath(os.path.expanduser(plugin_path))
-            if not os.path.isfile(plugin_path):
-                raise FileNotFoundError(f"--tt_plugin does not point to a file: {plugin_path}")
-            bound = os.path.abspath(os.path.expanduser(config)) if sep and config.strip() else None
-            module = self._import_plugin(plugin_path)
+    _instance: "PluginManager | None" = None
 
-            for cls in vars(module).values():
-                if not (isinstance(cls, type) and issubclass(cls, Plugin) and getattr(cls, "plugin_name", None)):
-                    continue
-                if any(type(x) is cls for x in self.plugins):
-                    continue
-                self.plugins.append(cls(config=bound))
-                logger.info_rank0(
-                    "Initialized plugin '%s' (%s)",
-                    cls.plugin_name, cls.__name__,
+    def __init__(self, entries: list[str] | None = None) -> None:
+        self._bindings: list[_PluginBinding] = []
+        self._plugins: list[Plugin] = []
+        self._consumed_once: bool = False
+        self.load(entries or [])
+
+    @staticmethod
+    def _normalize_entries(entries: list[str]) -> list[_PluginBinding]:
+        """Canonicalize plugin bindings and drop exact duplicates."""
+        normalized: list[_PluginBinding] = []
+        seen: set[tuple[str, str | None]] = set()
+
+        for entry in entries:
+            raw_plugin_path, sep, raw_config = entry.partition(":")
+            plugin_path = os.path.abspath(os.path.expanduser(raw_plugin_path))
+            config = (
+                os.path.abspath(os.path.expanduser(raw_config))
+                if sep and raw_config.strip()
+                else None
+            )
+            binding = _PluginBinding(plugin_path, config)
+            key = (binding.path, binding.config)
+            if key in seen:
+                logger.warning_rank0(
+                    "Ignoring duplicate --tt_plugin binding: %s:%s",
+                    binding.path,
+                    binding.config,
                 )
+                continue
+            normalized.append(binding)
+            seen.add(key)
+        return normalized
 
-    def try_consume(self, consumer: PluginConsumer, *, strict: bool = False) -> None:
-        """Consume matching plugins; strict mode propagates errors, otherwise logs and skips."""
-        for plugin in self.plugins:
+    @property
+    def entries(self) -> list[str]:
+        """Return canonical ``path:config`` bindings."""
+        return [binding.display() for binding in self._bindings]
+
+    @property
+    def plugins(self) -> list[Plugin]:
+        """Return loaded plugin instances as a read-only snapshot."""
+        return list(self._plugins)
+
+    @classmethod
+    def get_or_create(cls, entries: list[str] | None = None) -> "PluginManager":
+        """Return the process manager, creating it on first use.
+
+        Passing a non-``None`` binding rebinds the existing manager. ``None``
+        returns the existing manager without changing its binding.
+        """
+        if cls._instance is None:
+            cls._instance = cls(entries)
+        elif entries is not None:
+            cls._instance.load(entries)
+        return cls._instance
+
+    @classmethod
+    def clear(cls) -> None:
+        """Drop the process-wide manager.
+
+        Consumers are owned by their callers, so consumers are responsible for
+        undoing any state they created.  The manager only forgets the loaded
+        plugin set.
+        """
+        cls._instance = None
+
+    def load(self, entries: list[str]) -> None:
+        """Replace the binding set before any consumer observed the plugins."""
+        requested = self._normalize_entries(entries or [])
+        if requested == self._bindings:
+            return
+
+        if self._consumed_once:
+            raise ValueError(
+                "PluginManager is already configured for this process. Requested "
+                f"plugin bindings differ: current={self.entries!r}, "
+                f"requested={[binding.display() for binding in requested]!r}."
+            )
+        missing = [
+            binding.path
+            for binding in requested
+            if not os.path.isfile(binding.path)
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"--tt_plugin does not point to a file: {missing[0]}"
+            )
+        if self._bindings:
+            self._plugins.clear()
+
+        self._bindings = requested
+        for binding in requested:
+            self._load_binding(binding)
+
+    def _load_binding(self, binding: _PluginBinding) -> None:
+        module = self._import_plugin(binding.path)
+        for cls in vars(module).values():
+            if not (
+                isinstance(cls, type)
+                and issubclass(cls, Plugin)
+                and getattr(cls, "plugin_name", None)
+            ):
+                continue
+            if any(type(plugin) is cls for plugin in self._plugins):
+                continue
+            self._plugins.append(cls(config=binding.config))
+            logger.info_rank0(
+                "Initialized plugin '%s' (%s)",
+                cls.plugin_name,
+                cls.__name__,
+            )
+
+    @staticmethod
+    def _import_plugin(path: str):
+        """Import each plugin file once and disambiguate duplicate basenames."""
+        plugin_dir = os.path.dirname(path)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+        basename = os.path.splitext(os.path.basename(path))[0]
+        module_name = f"torchturbo_plugin.{basename}"
+        if (
+            module_name in sys.modules
+            and getattr(sys.modules[module_name], "__file__", None) != path
+        ):
+            # Multiple model directories commonly provide a ``plugin.py``.
+            module_name = (
+                f"torchturbo_plugin.{sha256(path.encode()).hexdigest()[:8]}.{basename}"
+            )
+        if module_name in sys.modules:
+            return sys.modules[module_name]
+
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load plugin module from {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def consume(self, consumer: PluginConsumer, *, strict: bool = False) -> None:
+        """Dispatch matching plugins to ``consumer``.
+
+        The manager does not keep a reference to the consumer; lifecycle stays
+        with the caller that created it.
+        """
+        self._consumed_once = True
+        for plugin in self._plugins:
             if not consumer.matches(plugin):
                 continue
             try:
@@ -83,23 +225,6 @@ class PluginManager:
                     type(plugin).__name__,
                     exc_info=True,
                 )
-
-    @staticmethod
-    def _import_plugin(path: str):
-        """Import (once) the plugin .py at ``path`` and return its module object."""
-        plugin_dir = os.path.dirname(path)
-        if plugin_dir not in sys.path:
-            sys.path.insert(0, plugin_dir)
-        module_name = f"torchturbo_plugin.{os.path.splitext(os.path.basename(path))[0]}"
-        if module_name in sys.modules:
-            return sys.modules[module_name]
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Could not load plugin module from {path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        return module
 
 
 def register_plugin(name: str) -> Callable:
@@ -136,6 +261,14 @@ class OpPlugin(Plugin):
 
     def get_bindings(self) -> list[OpBinding]:
         """Return bindings without importing or initializing device kernels."""
+        raise NotImplementedError
+
+
+class ModelPlugin(Plugin):
+    """Contribute model metadata without eagerly importing model implementations."""
+
+    def get_model_specs(self) -> list[TurboModelSpec]:
+        """Return deferred model descriptors used by framework adapters and the engine."""
         raise NotImplementedError
 
 
@@ -188,6 +321,7 @@ __all__ = [
     "CheckpointExportPlugin",
     "DatasetPlugin",
     "DatasetPrepareContext",
+    "ModelPlugin",
     "OpPlugin",
     "register_plugin",
 ]

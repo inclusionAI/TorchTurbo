@@ -92,9 +92,6 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         if self._active:
             return
 
-        # Auto register LF templates/plugins for all torchturbo models
-        self._register_lf_templates()
-
         # Register patches — inner patches applied by RunExpPatch
         self.add_patch(PackedInputCollatorPatch())
         self.add_patch(LoadModelPatch(adapter=self))
@@ -132,15 +129,17 @@ class LlamaFactoryV0Adapter(BaseAdapter):
     def _register_lf_templates(self) -> None:
         """Auto-register LF templates/plugins and patches for all models.
 
-        Scans model directories for ``lf_template.py`` modules with a
-        ``register()`` function.  Each model that wants LF integration
-        provides its own ``lf_template.py`` — no hardcoding here.
+        Every model, builtin or plugin, exposes integration modules through the
+        unified ``TurboModelSpec.integrations`` mapping.
+        Either callback can supply ``register()`` and ``get_patches()``.
         """
         import importlib
-        from ...models.registry import get_all_models
+        from ...models.registry import get_all_model_specs
 
-        for model_name in get_all_models():
-            module_path = f"torchturbo.models.{model_name}.lf_template"
+        for model_name, spec in get_all_model_specs().items():
+            module_path = spec.integrations.get("llamafactory_v0")
+            if module_path is None:
+                continue
             try:
                 mod = importlib.import_module(module_path)
                 if hasattr(mod, "get_patches"):
