@@ -1,7 +1,7 @@
 """Optional Ascend training kernels scoped to DeepSeek V4.1."""
 
 from collections.abc import Collection
-from types import MethodType
+from types import MethodType, ModuleType
 
 import torch
 
@@ -10,9 +10,11 @@ from ...ops import get_ops, ops
 from ...runtime import get_device_runtime
 from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
+    DeepseekV41DecoderLayer,
     DeepseekV41Expert,
     DeepseekV41GroupedMLP,
     DeepseekV41RMSNorm,
+    HcPost,
 )
 
 
@@ -22,8 +24,31 @@ DISPATCH_FUSIONS = {
 }
 
 
+def _mhc_ops(*names: str) -> ModuleType:
+    import cann_ops_transformer
+
+    for name in names:
+        # Vendor wheels register entry points on this module at import time.
+        if not callable(getattr(cann_ops_transformer, name, None)):
+            raise RuntimeError(f"DeepSeek V4.1 requires the CANN {name} operator.")
+    return cann_ops_transformer
+
+
 def check_fused_ops(config: DeepseekV41TextConfig, enabled: Collection[str]) -> None:
-    """Check the requested normalization and activation kernels."""
+    """Check the requested kernels and the arch22 backward shape contract."""
+    if "mhc_pre" in enabled or "mhc_post" in enabled:
+        if config.hc_mult != 4 or config.hidden_size % 128:
+            raise ValueError("Fused mHC requires hc_mult=4 and hidden_size divisible by 128.")
+    if "mhc_pre" in enabled:
+        if config.hc_sinkhorn_iters != 20:
+            raise ValueError("Fused mHC pre-mixing requires hc_sinkhorn_iters=20.")
+        _mhc_ops("mhc_pre_sinkhorn_premix", "mhc_pre_sinkhorn_premix_backward")
+    if "mhc_post" in enabled:
+        import cann_ops_transformer  # noqa: F401 -- Registers the torch.ops namespace.
+
+        namespace = torch.ops.cann_ops_transformer
+        if not all(callable(getattr(namespace, name, None)) for name in ("mhc_post", "mhc_post_backward")):
+            raise RuntimeError("DeepSeek V4.1 requires the CANN mhc_post forward and backward operators.")
     if "rms_norm" in enabled or "gated_activation" in enabled:
         import torch_npu
 
@@ -38,7 +63,7 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> tu
     if engine.mixed_precision is not MixedPrecisionPolicy.BF16:
         return ()
 
-    candidates = ("rms_norm", "gated_activation")
+    candidates = ("rms_norm", "mhc_pre", "mhc_post", "gated_activation")
     selected = []
     for name in candidates:
         try:
@@ -59,6 +84,72 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> tu
         torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MIN)
         return tuple(name for name, available in zip(candidates, local.tolist(), strict=True) if available)
     return tuple(selected)
+
+
+def _check_mhc_input(x: torch.Tensor) -> None:
+    if x.ndim != 4 or x.size(-2) != 4 or x.size(-1) % 128:
+        raise ValueError("Fused mHC requires a BSND tensor with N=4 and D divisible by 128.")
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("Fused mHC residual streams must use BF16 or FP16.")
+
+
+class _MhcPre(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, phi, alpha, bias, premix, hc_eps, norm_eps):
+        kernels = _mhc_ops("mhc_pre_sinkhorn_premix")
+        hin, post, residual, pre, before_norm, inv_rms, sums, norm = kernels.mhc_pre_sinkhorn_premix(
+            x, phi, alpha, bias, premix, 4, 20, hc_eps, norm_eps, True,
+        )
+        ctx.save_for_backward(x, phi, alpha, bias, pre, before_norm, inv_rms, sums, norm, premix)
+        ctx.hc_eps = hc_eps
+        return hin, post, residual, pre
+
+    @staticmethod
+    def backward(ctx, grad_hin, grad_post, grad_residual, grad_pre):
+        kernels = _mhc_ops("mhc_pre_sinkhorn_premix_backward")
+        *saved, premix = ctx.saved_tensors
+        grads = kernels.mhc_pre_sinkhorn_premix_backward(
+            grad_hin.contiguous(), grad_post.contiguous(), grad_residual.contiguous(),
+            *saved, premix, grad_pre.contiguous(), ctx.hc_eps,
+        )
+        return (*grads, None, None)
+
+
+class _MhcPost(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, residual, comb, x, post):
+        ctx.save_for_backward(residual, comb, x, post)
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return torch.ops.cann_ops_transformer.mhc_post_backward(grad_output.contiguous(), *ctx.saved_tensors)
+
+
+def _fused_mhc_pre(self, x, fn, scale, base, premix):
+    _check_mhc_input(x)
+    b, s, n, d = x.shape
+    if fn.shape != ((2 + n) * n, n * d) or scale.shape != (3,) or base.shape != ((2 + n) * n,):
+        raise ValueError("Fused mHC received incompatible projection, scale or bias shapes.")
+    if premix.shape != (b, s, n) or premix.dtype != torch.float32:
+        raise ValueError("Fused mHC requires an FP32 delayed mix with shape [B,S,N].")
+    hin, post, residual, pre = _MhcPre.apply(
+        x.contiguous(), fn.float().contiguous(), scale.float().contiguous(),
+        base.float().contiguous(), premix.contiguous(), self.hc.hc_split_sinkhorn.hc_eps, self.hc.norm_eps,
+    )
+    return hin, post, residual.reshape(b, s, n, n), pre
+
+
+def _fused_mhc_post(self, x, residual, post, comb):
+    _check_mhc_input(residual)
+    b, s, n, d = residual.shape
+    if x.shape != (b, s, d) or x.dtype != residual.dtype:
+        raise ValueError("Fused mHC post requires matching [B,S,D] sublayer streams.")
+    if post.shape != (b, s, n) or comb.shape != (b, s, n, n):
+        raise ValueError("Fused mHC post received incompatible mixing coefficient shapes.")
+    if post.dtype != torch.float32 or comb.dtype != torch.float32:
+        raise ValueError("Fused mHC post requires FP32 mixing coefficients.")
+    return _MhcPost.apply(residual.contiguous(), comb.contiguous(), x.contiguous(), post.contiguous())
 
 
 def _fused_rms_norm(self, x):
@@ -91,6 +182,10 @@ def install_fused_ops(model: torch.nn.Module, enabled: Collection[str]) -> None:
     for module in model.modules():
         if "rms_norm" in enabled and isinstance(module, DeepseekV41RMSNorm):
             module.forward = MethodType(_fused_rms_norm, module)
+        if "mhc_pre" in enabled and isinstance(module, DeepseekV41DecoderLayer):
+            module._hc_pre = MethodType(_fused_mhc_pre, module)
+        if "mhc_post" in enabled and isinstance(module, HcPost):
+            module.forward = MethodType(_fused_mhc_post, module)
         if "gated_activation" in enabled:
             if isinstance(module, DeepseekV41Expert):
                 module._activate = MethodType(_fused_shared_activation, module)
