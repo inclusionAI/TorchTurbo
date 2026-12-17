@@ -34,6 +34,7 @@ def _backend(*, enabled=True, mtp=False, scaling=0.2):
         loss_chunk=LossChunkConfig(enabled=enabled),
         mtp=SimpleNamespace(
             enabled=mtp,
+            detach_heads=False,
             loss_scaling_factor=scaling,
             log_loss=False,
         ),

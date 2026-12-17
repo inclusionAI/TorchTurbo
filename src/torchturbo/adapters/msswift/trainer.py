@@ -23,27 +23,6 @@ from . import engine_registry
 logger = get_logger(__name__)
 
 
-def install_clip_override(trainer, engine) -> None:
-    """Route ``accelerator.clip_grad_norm_`` through the FSDP2 backend.
-
-    HF's default clip can't reduce a DTensor grad norm (``.item()`` would
-    raise), so bind an instance-level override that defers to the backend.
-    No-op when the backend has no ``clip_grad_norm_``.
-    """
-    backend = getattr(engine, "backend", None)
-    if backend is None or not hasattr(backend, "clip_grad_norm_"):
-        return
-
-    def _clip(parameters, max_norm, *args, **kwargs):
-        norm = backend.clip_grad_norm_(parameters, max_norm, *args, **kwargs)
-        try:
-            return float(norm)
-        except (TypeError, ValueError):
-            return norm
-
-    trainer.accelerator.clip_grad_norm_ = _clip
-
-
 def install_accelerator_overrides(trainer, engine) -> None:
     """Stop accelerate from re-wrapping the FSDP2 model / hijacking backward.
 
@@ -54,9 +33,8 @@ def install_accelerator_overrides(trainer, engine) -> None:
     FSDP2 DTensor params — which crashes on
     ``found no DeviceMesh from dtensor args for c10d.broadcast_``.
 
-    Mirrors the llamafactory adapter's ``AcceleratorPatch``, but instance-scoped
-    to this trainer's accelerator (consistent with
-    :func:`install_clip_override`):
+    Mirrors the llamafactory adapter's ``AcceleratorPatch``, but instance-scoped to this
+    trainer's accelerator:
 
     * ``prepare_model`` -> passthrough: skip DDP/FSDP wrapping (the engine
       already sharded the model) but still track it in ``accelerator._models``
@@ -67,8 +45,7 @@ def install_accelerator_overrides(trainer, engine) -> None:
       optimizer-state placement to the TorchTurbo backend.
     * ``backward`` -> plain ``loss.backward()`` — FSDP2's own backward hooks do
       the gradient reduction, instead of accelerate's dispatch on DTensor grads.
-
-    ``clip_grad_norm_`` is handled separately by :func:`install_clip_override`.
+    * ``clip_grad_norm_`` -> route directly through ``engine.clip_grad_norm_``.
     """
 
     def _passthrough_prepare_model(model, device_placement=None, evaluation_mode=False):
@@ -94,6 +71,7 @@ def install_accelerator_overrides(trainer, engine) -> None:
     trainer.accelerator.prepare_model = _passthrough_prepare_model
     trainer.accelerator.prepare_optimizer = _prepare_optimizer
     trainer.accelerator.backward = _plain_backward
+    trainer.accelerator.clip_grad_norm_ = engine.clip_grad_norm_
 
 
 class TurboTrainerMixin:
@@ -158,7 +136,6 @@ class TurboTrainerMixin:
             )
         )
 
-        install_clip_override(self, engine)
         install_accelerator_overrides(self, engine)
 
         offload = engine.config.backend_config.cpu_offload

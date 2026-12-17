@@ -1,6 +1,7 @@
 """Numerical and lifecycle contracts for Bailing V3 VL integration."""
 
 import copy
+import importlib
 import json
 import logging
 from contextlib import nullcontext
@@ -659,6 +660,73 @@ def test_mtp_outputs_and_shift_boundaries():
     assert shifted[0].tolist() == [[3, 0, 5, 0]]
 
 
+def _make_bailing_model(monkeypatch, architecture, mtp):
+    if architecture == "vl":
+        return make_model(mtp=mtp)
+
+    from torchturbo.models.bailing_hybrid.model import TurboBailingMoeV3ForCausalLM
+    from torchturbo.models.bailing_hybrid.modeling_bailing_moe_v3 import BailingMoeV3RMSNorm
+
+    # The text adapter installs its RMSNorm implementation on the class.
+    monkeypatch.setattr(BailingMoeV3RMSNorm, "forward", BailingMoeV3RMSNorm.forward)
+    text_config = make_config(mtp=mtp).text_config.to_dict()
+    config = TurboBailingMoeV3ForCausalLM.config_class.from_dict(text_config)
+    config._attn_implementation = "eager"
+    return TurboBailingMoeV3ForCausalLM(config)
+
+
+@pytest.mark.parametrize(
+    "architecture,use_reentrant", [("hybrid", None), ("hybrid", True), ("vl", None), ("vl", False)]
+)
+@pytest.mark.parametrize("loss_path", ["direct", "regular", "chunked"])
+def test_bailing_mtp_isolates_tail_gradients(
+    monkeypatch, single_rank_group, architecture, use_reentrant, loss_path
+):
+    from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
+    from torchturbo.ops import get_or_create_ops
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    runtime = CpuRuntime()
+    get_or_create_ops(device_runtime=runtime)
+    model = _make_bailing_model(monkeypatch, architecture, mtp=2).train()
+    if architecture == "hybrid" and loss_path != "chunked":
+        model.lm_head.weight = model.model.word_embeddings.weight
+    ids = torch.tensor([[2, 3, 4, 5, 6, 7]])
+    native = model(input_ids=ids, labels=ids)
+    shared = (
+        model.model.word_embeddings.weight, model.model.layers[0].attention.q_proj.weight,
+        model.model.norm.weight, model.lm_head.weight,
+    )
+    shared = tuple(dict.fromkeys(shared))  # Tied embeddings share one optimizer parameter.
+    draft = tuple(layer.eh_proj.weight for layer in model.model.layers[-2:])
+    main_loss = model.loss_function(logits=native.logits, labels=ids, vocab_size=64)
+    main_grads = torch.autograd.grad(main_loss, shared, retain_graph=True)
+    draft_grads = torch.autograd.grad(0.1 * sum(native.mtp_loss), draft)
+
+    config = EngineConfig.from_dict({
+        "mtp": {"enabled": True, "detach_heads": True, "loss_scaling_factor": 0.1},
+        "loss_chunk": {"enabled": loss_path == "chunked"},
+        "activation_checkpointing": {
+            "enabled": use_reentrant is not None,
+            "use_reentrant": use_reentrant is True,
+        },
+    })
+    backend = FSDP2Backend(config, runtime)
+    backend._replace_modules = lambda model, plan: model
+    backend._shard_model = lambda model, plan: model
+    backend.prefetch_manager.setup = lambda model: None
+    backend.prepare_model(model, model.get_default_parallel_plan())
+    if loss_path == "direct":
+        loss = model(input_ids=ids, labels=ids).loss
+    else:
+        loss = backend.compute_loss(model, {"input_ids": ids, "labels": ids})
+    torch.testing.assert_close(loss, native.loss)
+    loss.backward()
+    for param, grad in zip(shared + draft, main_grads + draft_grads, strict=True):
+        torch.testing.assert_close(param.grad, grad)
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_packed_mtp_matches_independent_samples(hybrid):
     model = make_model(hybrid=hybrid, mtp=1)
@@ -698,25 +766,38 @@ def test_packed_mtp_matches_independent_samples(hybrid):
     )
 
 
-def test_mtp_disabled_by_engine_and_parameter_groups():
+def test_mtp_disabled_by_engine():
     config = make_config(mtp=1)
     with TurboBailingMoeV3VLForConditionalGeneration.init_context(
         config, EngineConfig()
     ):
         assert config.text_config.num_nextn_predict_layers == 0
-    model = make_model()
-    groups = model.get_parameter_groups()
-    names = []
-    for group in [
-        ParameterGroup.VISION_TOWER,
-        ParameterGroup.MULTI_MODAL_PROJECTOR,
-        ParameterGroup.LANGUAGE_MODEL,
-    ]:
-        group_names = [name for name, _ in groups[group]]
-        assert group_names
-        names.extend(group_names)
-    assert len(names) == len(set(names))
-    assert set(names) == set(dict(model.named_parameters()))
+
+
+@pytest.mark.parametrize("architecture", ["hybrid", "vl"])
+@pytest.mark.parametrize("mtp", [0, 2])
+def test_bailing_parameter_groups_partition_tail_layers(monkeypatch, architecture, mtp):
+    model = _make_bailing_model(monkeypatch, architecture, mtp)
+    groups = {group: set(entries) for group, entries in model.get_parameter_groups().items()}
+    all_named = groups.pop(ParameterGroup.ALL)
+    assert all_named == set(model.named_parameters())
+    if mtp:
+        tail = model.model.layers[model.model.config.num_hidden_layers :]
+        draft = groups.pop(ParameterGroup.MTP)
+        assert {param for _, param in draft} == set(tail.parameters())
+        assert draft <= groups[ParameterGroup.LANGUAGE_MODEL]
+    else:
+        assert ParameterGroup.MTP not in groups
+
+    expected_groups = {ParameterGroup.LANGUAGE_MODEL}
+    if architecture == "vl":
+        expected_groups.update((ParameterGroup.VISION_TOWER, ParameterGroup.MULTI_MODAL_PROJECTOR))
+    assert set(groups) == expected_groups
+    grouped = set()
+    for parameters in groups.values():
+        assert parameters and grouped.isdisjoint(parameters)
+        grouped.update(parameters)
+    assert grouped == all_named
 
 
 def test_meta_rotary_materialization_and_safetensors_roundtrip(tmp_path):

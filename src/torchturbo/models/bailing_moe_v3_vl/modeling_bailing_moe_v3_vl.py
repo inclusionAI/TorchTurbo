@@ -1969,6 +1969,7 @@ class BailingMoeV3PreTrainedModel(PreTrainedModel):
         "dt_bias",
     ]
     config_class = BailingMoeV3VLConfig
+    _mtp_detach_heads: bool = False
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["BailingMoeV3DecoderLayer", "Qwen3VLMoeVisionBlock"]
@@ -2247,12 +2248,13 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
             if output_router_logits and outputs[-1] is not None:
                 all_router_logits += (outputs[-1],)
         main_hidden_states = self.norm(hidden_states)
-        hidden_states = main_hidden_states
+        hidden_states = main_hidden_states.detach() if self._mtp_detach_heads else main_hidden_states
         if output_hidden_states:
             all_hidden_states += (main_hidden_states,)
         mtp_hidden_states = []
         for index, layer in enumerate(self.layers[self.config.num_hidden_layers :]):
             shifted_embeds = self.word_embeddings(mtp_shifted_input_ids[index])
+            shifted_embeds = shifted_embeds.detach() if self._mtp_detach_heads else shifted_embeds
             if self.gradient_checkpointing and self.training:
                 outputs = self._gradient_checkpointing_func(
                     layer.__call__, shifted_embeds, hidden_states, **layer_kwargs
@@ -2838,8 +2840,10 @@ class BailingMoeV3VLForConditionalGeneration(
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         mtp_hidden_states = outputs.mtp_hidden_states
+        sliced_states = (state[:, slice_indices, :] for state in mtp_hidden_states)
         mtp_logits = tuple(
-            self.lm_head(hidden[:, slice_indices, :]) for hidden in mtp_hidden_states
+            self.lm_head(hidden, detach_weight=True) if self._mtp_detach_heads else self.lm_head(hidden)
+            for hidden in sliced_states
         )
         loss = None
         mtp_losses = None
