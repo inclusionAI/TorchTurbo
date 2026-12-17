@@ -1086,11 +1086,22 @@ class DeepseekV4HCSplitSinkhorn(nn.Module):
         return pre, post, comb
 
 
-class DeepseekV4Head(nn.Module):
-    """Output head: performs HC aggregation, normalization, and output projection.
+def hc_head(
+    x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor,
+    norm_eps: float, hc_eps: float,
+) -> torch.Tensor:
+    """Aggregate the hyper-connection streams into a single hidden state."""
+    shape, dtype = x.size(), x.dtype
+    x = x.flatten(2).float()
+    rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+    mixes = F.linear(x, hc_fn) * rsqrt
+    pre = torch.sigmoid(mixes * hc_scale + hc_base) + hc_eps
+    y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=2)
+    return y.to(dtype)
 
-    Similar to ParallelHead in model.py, but simplified for single-GPU inference.
-    """
+
+class DeepseekV4Head(nn.Module):
+    """Shared vocabulary projection for backbone HC states and normalized draft states."""
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
@@ -1098,46 +1109,23 @@ class DeepseekV4Head(nn.Module):
         self.dim = config.hidden_size
         self.norm_eps = config.rms_norm_eps
         self.hc_eps = config.hc_eps
-        # Output projection weight (not a Linear layer, just weight for F.linear)
         self.weight = nn.Parameter(torch.empty(self.vocab_size, self.dim, dtype=torch.float32))
 
-    def forward(
+    def projection_input(
         self,
         x: torch.Tensor,
-        hc_fn: torch.Tensor,
-        hc_scale: torch.Tensor,
-        hc_base: torch.Tensor,
-        norm: nn.Module,
-    ):
-        """Forward pass: HC aggregation -> norm -> output projection.
+        hc_fn: torch.Tensor | None = None,
+        hc_scale: torch.Tensor | None = None,
+        hc_base: torch.Tensor | None = None,
+        norm: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """Return FP32 projection inputs, applying the backbone HC and norm when supplied."""
+        if norm is not None:
+            x = norm(hc_head(x, hc_fn, hc_scale, hc_base, self.norm_eps, self.hc_eps))
+        return x.float()
 
-        Args:
-            x: Input tensor of shape (batch, seq_len, hc_mult, dim)
-            hc_fn: HC head projection matrix (hc_mult, hc_mult * dim)
-            hc_scale: HC head scale (1,)
-            hc_base: HC head base (hc_mult,)
-            norm: RMSNorm module
-
-        Returns:
-            Logits tensor of shape (batch, seq_len, vocab_size)
-        """
-        # HC aggregation
-        x = self._hc_head(x, hc_fn, hc_scale, hc_base)
-        # Normalization
-        x = norm(x)
-        # Output projection
-        logits = F.linear(x.float(), self.weight)
-        return logits
-
-    def _hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        """Aggregate hc copies -> 1."""
-        shape, dtype = x.size(), x.dtype
-        x = x.flatten(2).float()
-        rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(x, hc_fn) * rsqrt
-        pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=2)
-        return y.to(dtype)
+    def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        return F.linear(self.projection_input(x, *args, **kwargs), self.weight)
 
     def init_weights(self, init_std: float):
         nn.init.trunc_normal_(self.weight, mean=0.0, std=init_std)

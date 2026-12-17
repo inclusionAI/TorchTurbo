@@ -3,6 +3,7 @@
 import importlib
 import json
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -11,6 +12,8 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from tests.engine.backends.fsdp2.test_activation_checkpointing import cpu_mesh  # noqa: F401 - pytest fixture
+from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend, FSDPModule
 from torchturbo.models.deepseek_v4 import model as turbo_model
 from torchturbo.models.deepseek_v4 import modeling_deepseek_v4 as dsv4
 from torchturbo.models.deepseek_v4 import mtp as dspark_mtp
@@ -22,6 +25,7 @@ from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
+from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
 
 from .test_packed_inputs import (
@@ -136,34 +140,31 @@ def test_dspark_context_keeps_first_token_and_respects_packed_boundaries():
 
 @pytest.mark.parametrize("num_stages", [1, 2])
 @pytest.mark.parametrize("block_size", [2, 4])
-def test_dspark_packed_logits_match_independent_samples(block_size, num_stages):
+def test_dspark_packed_logits_match_independent_samples(block_size, num_stages, monkeypatch):
     model = _make_mtp_model(block_size=block_size, num_stages=num_stages)
 
     assert len(model.mtp) == num_stages
 
     samples = [torch.tensor([[1, 2, 3, 4]]), torch.tensor([[5, 6, 7, 8]])]
     input_ids = torch.cat(samples, dim=1)
-    captured = []
-    hook = model.mtp[-1].register_forward_hook(
-        lambda _module, _args, output: captured.append(output[0])
-    )
+    objective = Mock(wraps=model._forward_mtp._dspark_objective)
+    monkeypatch.setattr(model._forward_mtp, "_dspark_objective", objective)
     outputs = model(
         input_ids=input_ids,
         position_ids=torch.arange(4).repeat(2).unsqueeze(0),
         cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
     )
     outputs.dspark_loss_fn(input_ids)
-    packed_logits = captured.pop().view(1, -1, block_size, model.config.vocab_size)
+    packed_logits = objective.call_args.args[1].view(1, -1, block_size, model.config.vocab_size)
     for sample_index, sample in enumerate(samples):
         outputs = model(input_ids=sample)
         outputs.dspark_loss_fn(sample)
-        logits = captured.pop().view(1, -1, block_size, model.config.vocab_size)
+        logits = objective.call_args.args[1].view(1, -1, block_size, model.config.vocab_size)
         for anchor in range(3):
             num_predictions = min(block_size, 3 - anchor)
             actual = packed_logits[:, sample_index * 3 + anchor, :num_predictions]
             expected = logits[:, anchor, :num_predictions]
             torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
-    hook.remove()
 
 
 def test_dspark_num_layers_is_inferred_from_checkpoint_index(tmp_path):
@@ -503,3 +504,50 @@ def test_sp_dspark_loss_and_gradients_match_single_rank(tmp_path, block_size, wi
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.usefixtures("cpu_mesh")
+@pytest.mark.parametrize("block_size", [0, 4], ids=["mtp", "dspark"])
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["nonreentrant", "reentrant"])
+@pytest.mark.parametrize("checkpoint_head", [False, True], ids=["plain-head", "checkpoint-head"])
+@pytest.mark.parametrize("draft_only", [False, True], ids=["joint", "draft-only"])
+def test_sharded_draft_gradients_match_eager(
+    block_size, use_reentrant, checkpoint_head, draft_only,
+):
+    reference = _make_mtp_model(block_size)
+    sharded = _make_mtp_model(block_size)
+    backend = FSDP2Backend(EngineConfig.from_dict({
+        "mixed_precision": "fp32",
+        "mtp": {"enabled": True},
+        "activation_checkpointing": {"enabled": True, "use_reentrant": use_reentrant},
+    }), CpuRuntime())
+    plan = FSDPParallelPlan(plan={
+        "mtp.*": FSDPPlanSpec(standalone_world_shard=True, activation_checkpoint=True),
+        "head": FSDPPlanSpec(standalone_world_shard=True, activation_checkpoint=checkpoint_head),
+    })
+    sharded = backend.finalize_model_load(backend.prepare_model(sharded, plan))
+    assert isinstance(sharded.head, FSDPModule)
+
+    ids = torch.arange(1, 9).unsqueeze(0)
+
+    def run_backward(model):
+        torch.manual_seed(12)
+        outputs = model(input_ids=ids)
+        loss = (
+            outputs.dspark_loss_fn(ids) if block_size
+            else sum(logits.square().mean() for logits in outputs.mtp_logits)
+        )
+        if not draft_only:
+            loss = loss + outputs.logits.square().mean()
+        head_calls = []
+        with model.head.register_forward_pre_hook(lambda *_: head_calls.append(1)):
+            loss.backward()
+        if not checkpoint_head:
+            assert not head_calls, "Draft recomputation called the shared head"
+        return loss.detach()
+
+    expected = run_backward(reference)
+    torch.testing.assert_close(run_backward(sharded), expected)
+    for name, param in sharded.named_parameters():
+        grad = param.grad.full_tensor() if param.grad is not None else None
+        torch.testing.assert_close(grad, reference.get_parameter(name).grad, msg=name)

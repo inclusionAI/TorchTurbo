@@ -23,6 +23,7 @@ from .modeling_deepseek_v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4RMSNorm,
+    hc_head,
 )
 from .packing_utils import apply_rotary_emb
 
@@ -64,7 +65,6 @@ class DeepseekV4MTPDecoderLayer(DeepseekV4DecoderLayer):
         self,
         backbone_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor,
-        shared_head: nn.Module,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         input_ids: Optional[torch.LongTensor] = None,
@@ -82,17 +82,7 @@ class DeepseekV4MTPDecoderLayer(DeepseekV4DecoderLayer):
             input_ids=input_ids,
             cu_seq_lens=cu_seq_lens,
         )[0]
-        # NPU F.linear saves its compute-dtype HC weights. Materialize that
-        # dtype before the shared head so checkpoint forward and recompute see
-        # identical saved-tensor metadata.
-        hc_dtype = hidden_states.dtype
-        return hidden_states, shared_head(
-            hidden_states,
-            self.hc_head_fn.to(hc_dtype),
-            self.hc_head_scale.to(hc_dtype),
-            self.hc_head_base.to(hc_dtype),
-            self.norm,
-        )
+        return hidden_states, _draft_head_input(self, hidden_states)
 
 
 class DeepseekV4DSparkAttention(DeepseekV4Attention):
@@ -311,7 +301,6 @@ class DeepseekV4DSparkDecoderLayer(DeepseekV4DecoderLayer):
         context_position_ids: torch.LongTensor,
         input_ids: Optional[torch.LongTensor] = None,
         previous_token_ids: Optional[torch.LongTensor] = None,
-        shared_head: Optional[nn.Module] = None,
     ):
         if self.stage_idx == 0:
             context_hidden_states = self.main_norm(
@@ -349,35 +338,27 @@ class DeepseekV4DSparkDecoderLayer(DeepseekV4DecoderLayer):
         hidden_states = self.hc_post(hidden_states, residual, post, comb)
 
         if self.stage_idx == self.dspark_num_layers - 1:
-            hc_dtype = hidden_states.dtype
-            hc_head_fn = self.hc_head_fn.to(hc_dtype)
-            hc_head_scale = self.hc_head_scale.to(hc_dtype)
-            hc_head_base = self.hc_head_base.to(hc_dtype)
-            aggregated_hidden = shared_head._hc_head(
-                hidden_states,
-                hc_head_fn,
-                hc_head_scale,
-                hc_head_base,
-            )
-            confidence_hidden = self.norm(aggregated_hidden)
-            logits = shared_head(
-                hidden_states,
-                hc_head_fn,
-                hc_head_scale,
-                hc_head_base,
-                self.norm,
-            )
+            head_input = _draft_head_input(self, hidden_states)
             markov_bias, markov_embed = self.markov_head(previous_token_ids)
-            # Linear does not save its output for backward, so adding in place
-            # avoids another full-vocabulary fp32 buffer.
-            logits.add_(markov_bias)
-            return (
-                logits,
-                self.confidence_head(confidence_hidden, markov_embed),
-            )
+            confidence_logits = self.confidence_head(head_input, markov_embed)
+            return head_input, markov_bias, confidence_logits
         if self.stage_idx == 0:
             return hidden_states, context_hidden_states
         return hidden_states
+
+
+def _draft_head_input(
+    layer: DeepseekV4MTPDecoderLayer | DeepseekV4DSparkDecoderLayer,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    # Cast the stage-owned HC weights before F.linear so NPU checkpoint replay
+    # saves the same tensor dtypes as the original forward.
+    dtype = hidden_states.dtype
+    aggregated = hc_head(
+        hidden_states, layer.hc_head_fn.to(dtype), layer.hc_head_scale.to(dtype),
+        layer.hc_head_base.to(dtype), layer.config.rms_norm_eps, layer.config.hc_eps,
+    )
+    return layer.norm(aggregated)
 
 
 @dataclass
@@ -690,16 +671,15 @@ class DeepseekV4MTPForwarder:
                 if isinstance(module, BaseMoELayer):
                     module.set_runtime_inputs(runtime_inputs)
             embedding_hidden_states = model.embed(mtp_input_ids)
-            hidden_states, mtp_logits_i = mtp_layer(
+            hidden_states, head_input = mtp_layer(
                 hidden_states,
                 embedding_hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 input_ids=mtp_input_ids,
-                shared_head=model.head,
                 cu_seq_lens=cu_seq_lens,
             )
-            mtp_logits.append(mtp_logits_i)
+            mtp_logits.append(model.head(head_input))
         return mtp_logits
 
     def _dspark_loss(
@@ -807,14 +787,8 @@ class DeepseekV4MTPForwarder:
 
         context_hidden_states = None
         last_stage_idx = len(model.mtp) - 1
+        previous_token_ids = previous_token_ids.view(batch_size, -1)
         for stage_idx, dspark_layer in enumerate(model.mtp):
-            layer_kwargs = {}
-            if stage_idx == last_stage_idx:
-                layer_kwargs["previous_token_ids"] = previous_token_ids.view(
-                    batch_size, -1
-                )
-                layer_kwargs["shared_head"] = model._modules["head"]
-
             # Pass both context paths positionally for reentrant checkpointing.
             layer_outputs = dspark_layer(
                 hidden_states,
@@ -826,10 +800,15 @@ class DeepseekV4MTPForwarder:
                 query_position_ids=query_position_ids.view(batch_size, -1),
                 context_position_ids=context_position_ids,
                 input_ids=draft_input_ids,
-                **layer_kwargs,
+                previous_token_ids=previous_token_ids if stage_idx == last_stage_idx else None,
             )
             if stage_idx == last_stage_idx:
-                dspark_logits, confidence_logits = layer_outputs
+                head_input, markov_bias, confidence_logits = layer_outputs
+                # DSpark needs vocabulary logits even when the main CE bypasses the head.
+                dspark_logits = model._modules["head"](head_input)
+                dspark_logits.add_(markov_bias)
+                # Release the vocabulary-sized bias before evaluating the draft loss.
+                del markov_bias, layer_outputs
             elif stage_idx == 0:
                 hidden_states, context_hidden_states = layer_outputs
             else:

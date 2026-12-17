@@ -12,6 +12,7 @@ from torchturbo.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4ForCausalLM,
     DeepseekV4Head,
     DeepseekV4RMSNorm,
+    hc_head,
 )
 
 
@@ -82,11 +83,13 @@ def test_chunk_loss_prepares_post_hc_norm_lm_head_input():
     assert raw_head_inputs[0].shape == (1, 4, 2, 4)
     assert hidden_state.shape == (1, 4, 4)
     assert hidden_state.is_contiguous()
-    expected_hidden = real_lm_head._hc_head(
+    expected_hidden = hc_head(
         raw_head_inputs[0],
         model.hc_head_fn,
         model.hc_head_scale,
         model.hc_head_base,
+        model.config.rms_norm_eps,
+        model.config.hc_eps,
     )
     expected_hidden = model.norm(expected_hidden).float()
     torch.testing.assert_close(hidden_state, expected_hidden)
