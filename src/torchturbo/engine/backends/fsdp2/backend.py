@@ -133,6 +133,8 @@ class FSDP2Backend(BaseBackend):
         self.fsdp_config: FSDPConfig = config.backend_config
         # Manages the optimizer returned by prepare_optimizer().
         self._optimizer_memory: OptimizerMemoryController | None = None
+        self._prepared_model: nn.Module | None = None
+        self._hybrid_optimizer: Any = None
 
         offload = self.fsdp_config.cpu_offload
         if offload.enabled and (
@@ -477,6 +479,7 @@ class FSDP2Backend(BaseBackend):
 
         # Freeze model-authored patterns into exact targets before later
         # transformations can add wrappers or replace parameter objects.
+        self._prepared_model = model
         self._model_fqn_map = build_model_fqn_map(model)
         self._resolved_parallel_plan = self._compile_parallel_plan(
             plan, self._model_fqn_map
@@ -1413,9 +1416,12 @@ class FSDP2Backend(BaseBackend):
                     split_param_groups=self._split_optimizer_groups_by_topology,
                 )
             else:
-                if offload.enabled and offload.mode is CPUOffloadMode.OPTIMIZER:
+                if offload.enabled and offload.mode in (
+                    CPUOffloadMode.OPTIMIZER,
+                    CPUOffloadMode.SELECTIVE_HYBRID,
+                ):
                     raise ValueError(
-                        "swap-optimizer mode currently only supports AdamW; "
+                        f"{offload.mode.value} offload mode currently only supports AdamW; "
                         f"got {plan.optimizer_cls.__module__}.{plan.optimizer_cls.__name__}"
                     )
                 optimizer = plan.optimizer_cls(
@@ -1424,6 +1430,10 @@ class FSDP2Backend(BaseBackend):
                     ),
                     **plan.optimizer_kwargs,
                 )
+            if hasattr(optimizer, "drain_ready_grads"):
+                self._hybrid_optimizer = optimizer
+                if getattr(optimizer, "offload_grads", False) and self._prepared_model is not None:
+                    self._register_hybrid_grad_offload_hooks(self._prepared_model, optimizer)
             optimizers_by_name = {plan.optimizer_name: optimizer}
 
         elif isinstance(plan, MuonPlan):
@@ -1654,20 +1664,65 @@ class FSDP2Backend(BaseBackend):
                 moe_params, params, ignored_params, max_norm, norm_type
             )
 
+        offload_edp_norm = None
+        offload_dp_norm = None
+        if self._hybrid_optimizer is not None:
+            offload_edp_norm, offload_dp_norm = (
+                self._hybrid_optimizer.get_offloaded_grad_norms(
+                    edp_mesh=edp,
+                    grad_scale=self.gradient_scaling_factor,
+                    norm_type=norm_type,
+                )
+            )
+            if offload_edp_norm is not None and edp is not None and edp.size() > 1:
+                if norm_type == float("inf"):
+                    dist.all_reduce(offload_edp_norm, op=dist.ReduceOp.MAX, group=edp.get_group())
+                else:
+                    p_val = offload_edp_norm.pow(norm_type)
+                    dist.all_reduce(p_val, op=dist.ReduceOp.SUM, group=edp.get_group())
+                    offload_edp_norm = p_val.pow(1.0 / norm_type)
+            if offload_dp_norm is not None and self._mesh is not None and "dp" in self._mesh.mesh_dim_names:
+                dp_mesh = self._mesh["dp"]
+                if dp_mesh.size() > 1:
+                    if norm_type == float("inf"):
+                        dist.all_reduce(offload_dp_norm, op=dist.ReduceOp.MAX, group=dp_mesh.get_group())
+                    else:
+                        p_val = offload_dp_norm.pow(norm_type)
+                        dist.all_reduce(p_val, op=dist.ReduceOp.SUM, group=dp_mesh.get_group())
+                        offload_dp_norm = p_val.pow(1.0 / norm_type)
+
         edp_total_norm_list = []
-        if moe_params:
-            self._scale_moe_gradient(moe_params)
-            edp_total_norm = get_total_norm(moe_grads, norm_type=norm_type)
-            edp_total_norm = edp_total_norm.full_tensor().unsqueeze(0)
+        if moe_params or offload_edp_norm is not None:
+            if moe_params:
+                self._scale_moe_gradient(moe_params)
+                edp_total_norm = get_total_norm(moe_grads, norm_type=norm_type)
+                edp_total_norm = edp_total_norm.full_tensor()
+                if offload_edp_norm is not None:
+                    edp_total_norm = torch.linalg.vector_norm(
+                        torch.stack([edp_total_norm, offload_edp_norm.to(edp_total_norm.device)]),
+                        norm_type,
+                    )
+                edp_total_norm = edp_total_norm.unsqueeze(0)
+            else:
+                edp_total_norm = offload_edp_norm.unsqueeze(0)
             edp_total_norm = all_gather_tensor(
                 edp_total_norm, self.get_ep_info()["ep_group"]
             )
             edp_total_norm_list.append(edp_total_norm)
 
         all_norms = edp_total_norm_list
-        if grads:
-            dp_total_norm = get_total_norm(grads, norm_type=norm_type)
-            dp_total_norm = dp_total_norm.full_tensor().unsqueeze(0)
+        if grads or offload_dp_norm is not None:
+            if grads:
+                dp_total_norm = get_total_norm(grads, norm_type=norm_type)
+                dp_total_norm = dp_total_norm.full_tensor()
+                if offload_dp_norm is not None:
+                    dp_total_norm = torch.linalg.vector_norm(
+                        torch.stack([dp_total_norm, offload_dp_norm.to(dp_total_norm.device)]),
+                        norm_type,
+                    )
+                dp_total_norm = dp_total_norm.unsqueeze(0)
+            else:
+                dp_total_norm = offload_dp_norm.unsqueeze(0)
             all_norms.append(dp_total_norm)
         # Compute norm for non-DTensor ignored grads separately.
         if ignored_grads:
@@ -1699,6 +1754,15 @@ class FSDP2Backend(BaseBackend):
             clip_grads_with_norm_(params, max_norm, total_norm)
         if ignored_params:
             clip_grads_with_norm_(ignored_params, max_norm, total_norm)
+        if self._hybrid_optimizer is not None:
+            clip_coef = torch.clamp(
+                max_norm / (total_norm.to(dtype=torch.float32) + 1e-6), max=1.0
+            )
+            self._hybrid_optimizer.set_offloaded_grad_scaling(
+                edp_mesh=edp,
+                moe_grad_scale=self.gradient_scaling_factor,
+                clip_coef=float(clip_coef.item()),
+            )
 
         return total_norm
 
@@ -2104,6 +2168,49 @@ class FSDP2Backend(BaseBackend):
         loss = loss / ga  # align with HF Trainer's grad-accum normalization
         outputs.loss = loss
         return (loss, outputs) if return_outputs else loss
+
+    def _register_hybrid_grad_offload_hooks(
+        self, model: nn.Module, optimizer: Any
+    ) -> None:
+        """Attach backward drain hooks and forward sync hooks for SelectiveHybridAdamW."""
+        from torch.distributed.fsdp import FSDPModule
+
+        def _drain_hook(_module, _grad_output):
+            optimizer.drain_ready_grads()
+
+        def _wait_hook(_module, _inputs):
+            optimizer.wait_pending_cpu_step()
+
+        offloaded_set = optimizer.get_offloaded_param_set()
+        fsdp_units = [
+            m for m in model.modules() if isinstance(m, FSDPModule) and m is not model
+        ]
+        # Account for FSDP2 forward prefetch lookahead so H2D writeback completes
+        # BEFORE an earlier layer prefetches an offloaded layer's weights.
+        prefetch_margin = max(2, int(getattr(self.fsdp_config, "forward_prefetch_depth", 1)) + 1)
+        offloaded_indices = [
+            i for i, m in enumerate(fsdp_units)
+            if any(p in offloaded_set for p in m.parameters())
+        ]
+        sync_indices: set[int] = set(offloaded_indices)
+        if offloaded_indices:
+            first_idx = min(offloaded_indices)
+            for k in range(max(0, first_idx - prefetch_margin), first_idx):
+                sync_indices.add(k)
+
+        bwd_hooked = 0
+        fwd_hooked = 0
+        for idx, module in enumerate(fsdp_units):
+            module.register_full_backward_pre_hook(_drain_hook)
+            bwd_hooked += 1
+            if idx in sync_indices:
+                module.register_forward_pre_hook(_wait_hook, prepend=True)
+                fwd_hooked += 1
+        logger.info_rank0(
+            "SelectiveHybridAdamW: registered %d FSDP backward drain hooks and %d forward sync hooks",
+            bwd_hooked,
+            fwd_hooked,
+        )
 
     def _scale_moe_gradient(self, params):
         if len(params) < 1:
