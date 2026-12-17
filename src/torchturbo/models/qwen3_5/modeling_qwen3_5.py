@@ -52,8 +52,10 @@ else:
 
 if is_flash_linear_attention_available():
     from fla.modules import FusedRMSNormGated
-    from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+    from torchturbo.utils.fla_utils import import_fla_causal_conv1d
+
+    fla_causal_conv1d = import_fla_causal_conv1d()
 else:
     chunk_gated_delta_rule, fused_recurrent_gated_delta_rule = None, None
     FusedRMSNormGated = None

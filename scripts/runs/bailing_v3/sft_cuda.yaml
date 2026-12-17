@@ -1,0 +1,25 @@
+engine_config:
+  parallel_plan:
+    sp_size: 1
+    ep_size: 1
+  backend_config:
+    reshard_after_forward: true
+    cpu_offload:
+      enabled: true
+      mode: optimizer
+      optimizer_memory_fraction: 0.8
+  moe:
+    aux_loss_coeff: 0.0
+    z_loss_coeff: 0.0000029
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
+  loss_chunk:
+    enabled: true
+    chunk_size: 1024
+  mfu:
+    enabled: true
+    card: a100
+  mtp:
+    enabled: false
+    loss_scaling_factor: 0.0
