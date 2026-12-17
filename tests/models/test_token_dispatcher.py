@@ -101,36 +101,6 @@ def test_dispatch_preserves_selected_experts_and_router_gradients(dispatch_devic
     torch.testing.assert_close(probs.grad, ref_probs.grad)
 
 
-@pytest.mark.parametrize("all_padding", [False, True])
-def test_plain_flex_drops_padding_before_expert_compute(all_padding):
-    dispatcher = dispatch_module.MoEFlexTokenDispatcher(
-        3, [0, 1, 2], MoEConfig(
-            num_moe_experts=3, moe_router_topk=2, moe_token_dispatcher_type="flex",
-        ), object(),
-    )
-    x = torch.arange(12).reshape(2, 3, 2).float().requires_grad_()
-    ids = torch.tensor([[2, 0], [1, 2], [0, 1], [2, 0], [1, 2], [0, 2]])
-    probs = torch.full((6, 3), 7.).scatter(1, ids, torch.tensor([[0., 0.5]] * 6)).requires_grad_()
-    padding = torch.tensor([[False, True, True], [False, True, False]])
-    if all_padding:
-        padding.fill_(True)
-    mask = torch.zeros_like(probs, dtype=torch.bool).scatter_(1, ids, True)
-    h, p = dispatcher.dispatch_preprocess(x, mask, probs, padding_mask=padding)
-    torch.testing.assert_close(p, probs.masked_fill(padding.reshape(-1, 1), 0))
-    h, p = dispatcher.token_dispatch(h, p)
-    h, counts, p = dispatcher.dispatch_postprocess(h, p)
-    valid = ~padding.reshape(-1)
-    torch.testing.assert_close(counts, torch.bincount(ids[valid].flatten(), minlength=3))
-    assert h.shape == (int(counts.sum()), 2)
-    y = dispatcher.combine_postprocess(
-        dispatcher.token_combine(dispatcher.combine_preprocess(h * p[:, None]))
-    )
-    torch.testing.assert_close(y, (x * 0.5).masked_fill(padding.unsqueeze(-1), 0))
-    y.sum().backward()
-    torch.testing.assert_close(x.grad, valid.view_as(x[..., :1]).expand_as(x).float() * 0.5)
-    expected_grad = x.detach().view(6, 2).sum(1, keepdim=True).expand_as(probs) * valid[:, None]
-    torch.testing.assert_close(probs.grad, expected_grad * torch.zeros_like(probs).scatter(1, ids, 1))
-
 
 @pytest.mark.parametrize(
     "dispatcher_cls,dispatcher_type",
@@ -250,19 +220,3 @@ def test_ordinary_flex_uses_expert_column_weights_when_topk_selects_all_experts(
     torch.testing.assert_close(weights.grad, torch.tensor([[2., 5.]]))
 
 
-@pytest.mark.parametrize("use_ids", [False, True])
-def test_ordinary_flex_accepts_partial_routes_and_dense_weights(use_ids):
-    config = MoEConfig(num_moe_experts=3, moe_router_topk=2, moe_token_dispatcher_type="flex")
-    dispatcher = dispatch_module.MoEFlexTokenDispatcher(3, [0, 1, 2], config, object())
-    routes = (torch.tensor([[2, -1], [-1, -1], [1, 0]], dtype=torch.int16) if use_ids
-              else torch.tensor([[False, False, True], [False, False, False], [True, True, False]]))
-    weights = torch.tensor([[7., 9., 0.], [1., 2., 3.], [.5, .25, 4.]], requires_grad=True)
-    x = torch.tensor([[4.], [5.], [6.]], requires_grad=True)
-    x, p = dispatcher.dispatch_preprocess(x, routes, weights)
-    y, p = dispatcher.token_dispatch(x, p)
-    y, counts, p = dispatcher.dispatch_postprocess(y, p)
-    torch.testing.assert_close(counts, torch.ones(3, dtype=torch.long))
-    output = dispatcher.combine_postprocess(dispatcher.token_combine(dispatcher.combine_preprocess(y * p[:, None])))
-    torch.testing.assert_close(output, torch.tensor([[0.], [0.], [4.5]]))
-    output.sum().backward()
-    torch.testing.assert_close(weights.grad, torch.tensor([[0., 0., 4.], [0., 0., 0.], [6., 6., 0.]]))

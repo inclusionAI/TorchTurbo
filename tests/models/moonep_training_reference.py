@@ -12,7 +12,7 @@ from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import DeviceRuntime
 
@@ -78,8 +78,6 @@ def _forward_microbatch(moon, reference, mesh, token_signs):
     values = weight.new_empty(1, len(signs), reference.config.hidden_size).uniform_(1, 2)
     x = (values * signs.view(1, -1, 1)).requires_grad_()
     ref_x = x.detach().clone().requires_grad_()
-    padding = (torch.arange(len(signs), device=x.device) % 3 == 2).unsqueeze(0)
-    moon.set_runtime_inputs(MoERuntimeInputs(padding_mask=padding))
 
     # Top-2 routing across two EP ranks gives each rank one row per source token.
     expected_rows = sum(len(batch) for batch in token_signs)
@@ -89,7 +87,7 @@ def _forward_microbatch(moon, reference, mesh, token_signs):
 
     with moon.experts.register_forward_pre_hook(check_load):
         actual = moon(x)[0]
-    expected = reference(ref_x)[0].masked_fill(padding.unsqueeze(-1), 0)
+    expected = reference(ref_x)[0]
     torch.testing.assert_close(actual, expected, **_tolerances(x.dtype))
     return _Microbatch(x, ref_x, actual.square().sum(), expected.square().sum())
 

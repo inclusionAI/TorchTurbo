@@ -117,13 +117,18 @@ def test_grouped_matmul_with_separate_weight_banks(npu_dispatch, trans_b, counts
     torch.testing.assert_close(torch.cat([bank.grad for bank in banks]).cpu(), expected_dw.bfloat16())
 
 
-def test_grouped_matmul_over_npu_weight_list_limit(npu_dispatch):
-    x = torch.ones(131, 32, dtype=torch.bfloat16, device="npu")
+@pytest.mark.parametrize("counts_device", ["cpu", "npu"])
+def test_grouped_matmul_over_npu_weight_list_limit(npu_dispatch, counts_device):
+    x = torch.ones(131, 32, dtype=torch.bfloat16, device="npu").requires_grad_()
     eye = torch.eye(32).bfloat16().npu()
     banks = (eye.repeat(128, 1, 1), (2 * eye).repeat(3, 1, 1))
-    actual = npu_dispatch.grouped_matmul(x, banks, torch.ones(131, dtype=torch.int64))
+    counts = torch.ones(131, dtype=torch.int64, device=counts_device)
+    actual = npu_dispatch.grouped_matmul(x, banks, counts)
     torch.testing.assert_close(actual[:128], x[:128])
     torch.testing.assert_close(actual[128:], 2 * x[128:])
+    actual.sum().backward()
+    torch.testing.assert_close(x.grad[:128], torch.ones(128, 32, dtype=torch.bfloat16, device="npu"))
+    torch.testing.assert_close(x.grad[128:], 2 * torch.ones(3, 32, dtype=torch.bfloat16, device="npu"))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
