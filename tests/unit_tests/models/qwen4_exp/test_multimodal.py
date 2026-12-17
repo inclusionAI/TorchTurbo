@@ -39,8 +39,9 @@ def _cpu_flash(query, key, value, attention_mask, query_length, is_causal, **kwa
 
 
 @pytest.mark.parametrize("modality,frames", [("image", 1), ("video", 2)])
+@pytest.mark.parametrize("enable_mtp", [False, True], ids=["main", "mtp"])
 def test_packed_media_preserves_vision_metadata_and_gradients(
-    monkeypatch, modality, frames
+    monkeypatch, modality, frames, enable_mtp
 ):
     import transformers.modeling_utils as hf_modeling
 
@@ -60,6 +61,7 @@ def test_packed_media_preserves_vision_metadata_and_gradients(
         "transformers.integrations.flash_attention._flash_attention_forward", _cpu_flash
     )
     config = _small_config()
+    config.text_config.mtp_num_hidden_layers = int(enable_mtp)
     config.text_config.layer_types = ["full_attention"] * 4
     config.image_token_id, config.video_token_id = 20, 22
     config.vision_start_token_id, config.vision_end_token_id = 19, 21
@@ -92,7 +94,7 @@ def test_packed_media_preserves_vision_metadata_and_gradients(
             f"{modality}_cu_seqlens": get_vision_cu_seqlens(grid),
             f"{modality}_max_seqlen": 4,
         }
-        return model(
+        outputs = model(
             input_ids=ids,
             position_ids=text_positions.view(1, 1, -1).expand(3, -1, -1),
             use_cache=False,
@@ -101,7 +103,8 @@ def test_packed_media_preserves_vision_metadata_and_gradients(
             max_length_q=max(lengths),
             max_length_k=max(lengths),
             **media_kwargs,
-        ).logits
+        )
+        return outputs.mtp_logits[0] if enable_mtp else outputs.logits
 
     actual = run(
         packed_model,

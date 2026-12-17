@@ -28,9 +28,14 @@ class _CheckpointProbe(nn.Module):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_default_plan_recomputes_only_decoder_blocks(enabled):
-    model = TurboQwen4ExpForConditionalGeneration(_small_config()).train()
+@pytest.mark.parametrize("mtp_layers", [0, 1])
+def test_default_plan_recomputes_only_decoder_blocks(enabled, mtp_layers):
+    config = _small_config()
+    config.text_config.mtp_num_hidden_layers = mtp_layers
+    model = TurboQwen4ExpForConditionalGeneration(config).train()
     decoder_blocks = list(model.model.language_model.layers)
+    if mtp_layers:
+        decoder_blocks.extend(model.mtp.layers)
     vision_blocks = list(model.model.visual.blocks)
     blocks = decoder_blocks + vision_blocks
     for block in blocks:
@@ -43,6 +48,8 @@ def test_default_plan_recomputes_only_decoder_blocks(enabled):
     plan = FSDP2Backend._compile_parallel_plan(
         model.get_default_parallel_plan(), build_model_fqn_map(model)
     )
+    if mtp_layers:
+        assert plan.modules["mtp.layers.0.mlp.experts"].placement.mesh_dim == "edp"
     targets = {
         model.get_submodule(fqn)
         for fqn, spec in plan.modules.items()

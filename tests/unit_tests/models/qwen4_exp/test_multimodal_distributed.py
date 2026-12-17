@@ -28,7 +28,7 @@ from .test_multimodal import _cpu_flash
 from .test_ple_distributed import _init_process_group
 
 
-def _check_full_model_sp(rank, init_file, modality, reentrant):
+def _check_full_model_sp(rank, init_file, modality, reentrant, enable_mtp):
     import transformers.modeling_utils as hf_modeling
 
     get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
@@ -54,13 +54,14 @@ def _check_full_model_sp(rank, init_file, modality, reentrant):
                 "transformers.integrations.flash_attention._flash_attention_forward",
                 _cpu_flash,
             )
-            _compare_full_model_sp(rank, modality, reentrant, monkeypatch)
+            _compare_full_model_sp(rank, modality, reentrant, enable_mtp, monkeypatch)
     finally:
         dist.destroy_process_group()
 
 
-def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
+def _compare_full_model_sp(rank, modality, reentrant, enable_mtp, monkeypatch):
     config = _small_config()
+    config.text_config.mtp_num_hidden_layers = int(enable_mtp)
     config.text_config.layer_types = ["full_attention"] * 4
     config.image_token_id, config.video_token_id = 20, 22
     config.vision_start_token_id, config.vision_end_token_id = 19, 21
@@ -94,15 +95,14 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
     spec = model.get_sequence_parallel_input_slicing_spec()
     patch_forward_for_sp_input_slicing(spec, group, 2, rank)
     model.on_parallelized({"sp": {"sp_group": group, "sp_size": 2, "sp_rank": rank}})
-    model.model.language_model.gradient_checkpointing_enable(
+    model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs={"use_reentrant": reentrant}
     )
-    assert all(
-        layer.gradient_checkpointing for layer in model.model.language_model.layers
-    )
-    decoder_calls = [0] * 4
+    decoder_layers = list(model._iter_decoder_layers())
+    assert all(layer.gradient_checkpointing for layer in decoder_layers)
+    decoder_calls = [0] * len(decoder_layers)
     handles = []
-    for index, layer in enumerate(model.model.language_model.layers):
+    for index, layer in enumerate(decoder_layers):
 
         def count_decoder(module, args, index=index):
             decoder_calls[index] += 1
@@ -174,7 +174,8 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
     reference_batch = dict(padded)
     reference_batch[media_name] = ref_pixels
     reference_batch[f"{modality}_bilinear_weights"] = ref_weights
-    expected = reference(**reference_batch).logits
+    reference_outputs = reference(**reference_batch)
+    expected = reference_outputs.mtp_logits[0] if enable_mtp else reference_outputs.logits
     assert len(reference_lookups) == 1
     assert lookups == []
     probe = torch.randn_like(expected)
@@ -182,7 +183,8 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
     expected.backward(probe)
     assert len(reference_lookups) == 1
     assert lookups == []
-    actual = model(**padded).logits
+    outputs = model(**padded)
+    actual = outputs.mtp_logits[0] if enable_mtp else outputs.logits
     context = (
         f"rank={rank}, modality={modality}, checkpoint={reentrant}"
     )
@@ -190,7 +192,7 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
         actual, expected[:, local_slice], atol=2e-6, rtol=2e-5, msg=context
     )
     assert len(lookups) == 1
-    assert decoder_calls == [1] * 4
+    assert decoder_calls == [1] * len(decoder_layers)
     actual.backward(probe[:, local_slice])
     assert len(lookups) == 1
     assert all(calls >= 2 for calls in decoder_calls)
@@ -224,6 +226,8 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
             msg=f"{context}, {name}",
         )
     assert torch.count_nonzero(model.model.visual.patch_embed.proj.weight.grad) > 0
+    if enable_mtp:
+        assert torch.count_nonzero(model.mtp.fc_hidden.weight.grad) > 0
     assert (
         torch.count_nonzero(
             model.model.language_model.layers[1].ple.value_proj.weight.grad
@@ -249,12 +253,13 @@ def _compare_full_model_sp(rank, modality, reentrant, monkeypatch):
 )
 @pytest.mark.parametrize("modality", ["image", "video"])
 @pytest.mark.parametrize("reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+@pytest.mark.parametrize("enable_mtp", [False, True], ids=["main", "mtp"])
 def test_full_model_sp_media_fusion_with_decoder_checkpointing(
-    tmp_path, modality, reentrant
+    tmp_path, modality, reentrant, enable_mtp
 ):
     mp.spawn(
         _check_full_model_sp,
-        args=(str(tmp_path / "full-model-init"), modality, reentrant),
+        args=(str(tmp_path / "full-model-init"), modality, reentrant, enable_mtp),
         nprocs=2,
         join=True,
     )
