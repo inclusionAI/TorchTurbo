@@ -13,13 +13,13 @@
 | Training Setup | Full-parameter BF16 SFT (`tuner_type=full`, 4,420.51M params/rank sharded across 2 ranks, 100% trainable), `max_length=2048`, `packing=true`, `per_device_train_batch_size=1`, `gradient_accumulation_steps=1`, effective global batch = `2 packed sequences (4,096 tokens/step)` |
 | Parallelism & Engine | FSDP2 `full_shard`, `sp_size=1`, `ep_size=2`, `reshard_after_forward=true`, `activation_checkpointing={enabled:true, use_reentrant:false}`, `loss_chunk={enabled:true, chunk_size:1024}`, `moe.z_loss_coeff=2.9e-6`, `mtp={enabled:false, loss_scaling_factor:0.0}`, `mfu={enabled:true, card:h100}` (`989 TFLOP/s`), `seed=42`, `data_seed=42` |
 
-## 2. CUDA Compatibility Fixes Implemented
+## 2. CUDA Setup & Compatibility Fixes
 
-1. **`fla>=0.6` Module Path Compatibility** (`src/torchturbo/ops/providers/native/causal_conv1d.py`, `src/torchturbo/models/bailing_hybrid/attention.py`):
-   - `flash-linear-attention==0.6.1` moved `causal_conv1d` from `fla.modules.convolution` to `fla.modules.causal_conv1d` and `rms_norm_gated` from `fla.modules.fused_norm_gate` to `fla.modules.norm.fused_norm_gate`. Added backward-compatible fallback imports supporting both `fla<0.6` and `fla>=0.6`.
+1. **Open-Source CUDA Dockerfile & Shared `fla` Alignment** (`docker/cuda/Dockerfile_x86_64`, `scripts/runs/deps/gpu.sh`, `scripts/runs/bailing_v3/install_swift_deps.sh`):
+   - Added an open-source `x86_64` CUDA Dockerfile mirroring `docker/npu/Dockerfile_aarch64` (`torch==2.10.0` cu128, `flash-linear-attention@954438d1`, `transformers==5.23.0`, `einops`) and aligned `install_swift_deps.sh` to the same `fla` commit so CUDA and NPU share identical provider code without version divergence.
 2. **FSDP2 EP Optimizer Resume Bug Fix (`KeyError: 'betas'`)** (`src/torchturbo/engine/backends/fsdp2/checkpoint/dcp.py`):
-   - **Root Cause**: When `ep_size > 1`, `DCPCheckpointer.save_optimizer` stamped per-rank `::ep{rank}` suffixes onto both `state` tensor keys and `param_groups[*]["params"]`. Because DCP stores `param_groups` as a single deduplicated bytes object across ranks, only one rank's suffix (e.g. `::ep1`) was persisted. On resume, rank 0 failed to match `::ep1` against its local `::ep0` map, causing PyTorch's `_split_optim_state_dict` to emit an unpopulated param group missing `betas`/`lr`/`eps`, crashing `AdamW.step()` with `KeyError: 'betas'`.
-   - **Fix**: Keep `::ep{rank}` suffixes on sharded `state` keys while storing rank-invariant canonical names in `param_groups[*]["params"]`, and strip any legacy `::ep*` suffix during `load_optimizer` reverse-mapping. Verified with unit test and live 2× H100 `checkpoint-100 -> 110` resume.
+   - **Root Cause**: When `ep_size > 1`, `DcpCheckpoint.save_optimizer` stamped per-rank `::ep{rank}` suffixes onto both `state` tensor keys and `param_groups[*]["params"]`. Because DCP stores `param_groups` as a single deduplicated bytes object across ranks, only one rank's suffix (e.g. `::ep1`) was persisted. On resume, rank 0 failed to match `::ep1` against its local `::ep0` map, causing PyTorch's `_split_optim_state_dict` to emit an unpopulated param group missing `betas`/`lr`/`eps`, crashing `AdamW.step()` with `KeyError: 'betas'`.
+   - **Fix**: Keep `::ep{rank}` suffixes only on sharded `state` keys and pass global `param_groups` through untouched in `_map_optim_state`, while building `current_names` before `dcp.load` and mapping `current_fqns` in `validate_targets`. Verified with unit tests and live 2× H100 `checkpoint-100 -> 110` resume.
 3. **CUDA Memory Snapshot Parent Directory Creation** (`src/torchturbo/runtime/cuda.py`):
    - Ensure `os.makedirs(os.path.dirname(self._snapshot_path), exist_ok=True)` before `torch.cuda.memory._dump_snapshot` so `--tt_memory_snapshot_steps` does not fail with `FileNotFoundError`.
 4. **CUDA-Safe Unit Test** (`tests/models/bailing_hybrid/test_model.py`):
@@ -103,7 +103,7 @@ Using the fixed `ling_v3`-tokenized batch (`science.jsonl` row 0: `seq_len=762`,
 
 ### 5.2 Per-Module Direct Gradient Parity (All 4 Modified Modules, Real `Ling-3.0-tiny` BF16 Weights)
 
-To isolate every modified TorchTurbo module without 23-layer hard-routing cascade amplification (`verify_tiny_cuda_modules_and_mtp.py`):
+To isolate every modified TorchTurbo module without 23-layer hard-routing cascade amplification:
 
 | Modified Module | Forward / Loss Rel Err | Input `dx` Rel L2 | Weight `dw` Rel L2 | Status (`<= 5%`) |
 | --- | ---: | ---: | ---: | --- |
@@ -116,14 +116,8 @@ To isolate every modified TorchTurbo module without 23-layer hard-routing cascad
 
 `inclusionAI/Ling-3.0-tiny` ships with `num_nextn_predict_layers: 0`, `mtp_loss_scaling_factor: 0`, and zero MTP tensors across all 32 safetensors shards. Both `mtp.enabled=false` (recommended in `sft_tiny_cuda.yaml`) and `mtp.enabled=true` parse cleanly without instantiating MTP layers or adding MTP loss.
 
-## 6. AI 使用策略报告 (AI Usage Strategy Report)
+## 6. AI Usage Summary
 
-- **AI 辅助范围**：
-  - 代码阅读与差异定位：快速交叉比对 `bailing_hybrid` 实现、`ms-swift 4.4.2` 入口、`fla 0.6.1` 模块路径变化及 PyTorch 2.14 `DCPCheckpointer` 源码。
-  - 脚本与文档起草：辅助生成 CUDA 启动脚本 (`swift_sft_tiny_cuda.sh`)、同步指标采集封装 (`run_swift_bench.py`)、数值对齐验证脚本 (`verify_tiny_cuda_parity.py` / `verify_tiny_cuda_modules_and_mtp.py`) 与回归测试。
-- **人工核验与真机实证方法**：
-  - 所有兼容性修复均在真实 2× NVIDIA H100 80GB 主机上通过 `pytest`（55 项单测全过）与端到端训练闭环验证。
-  - 针对 `checkpoint-100` 恢复时出现的 `KeyError: 'betas'`，直接解析磁盘 `optimizer_distcp` 元数据定位到 DCP 跨 rank 去重导致 `param_groups` 保留 `::ep1` 的根因，修复后实测 100→110 恢复全通过并补充单测。
-  - 数值对齐严格采用真实 `Ling-3.0-tiny` 权重与 `science.jsonl` + `ling_v3` 样本，先排查并修正了 `transformers 5.9` `from_pretrained` 重初始化 buffer、`expert_bias` BF16 截断、以及 23 层 MoE 硬路由 BF16 扰动问题，最终同时给出端到端 Loss（`0.1274%`）与四大改造模块直接梯度（全部 `< 1.0%`）双层证据。
-- **被否决的 AI 建议及原因**：
-  - 曾考虑在无 `flash-attn` 情况下回退到 `--attn_impl sdpa --packing false`；经核验 `ms-swift` packing 与 `MFUEstimator` 均依赖 `cu_seq_lens_q` 与 FlashAttention-2，故果断否决回退方案，改为安装匹配 `cu130 + torch2.14` 的官方预编译 `flash-attn==2.8.3` wheel，保持与上游一致的 packed FA2 训练语义。
+- **AI-assisted exploration & drafting**: Cross-referenced `bailing_hybrid`, `ms-swift`, and PyTorch `DcpCheckpoint` internals, and assisted with drafting the CUDA launch script, benchmark wrapper (`run_swift_bench.py`), documentation, and unit tests.
+- **Manual verification & hardware validation**: All fixes and training runs were verified directly on a 2× NVIDIA H100 80GB node (`pytest` suites plus full 100-step training and `100 -> 110` checkpoint resume). For the `checkpoint-100` `KeyError: 'betas'` failure, inspecting on-disk `optimizer_distcp` metadata isolated the cross-rank `param_groups` deduplication root cause. For numerical parity on real `Ling-3.0-tiny` weights and `science.jsonl` (`ling_v3`), we audited buffer re-initialization, BF16 `expert_bias` truncation, and 23-layer MoE routing sensitivity, validating both end-to-end loss (`0.1274%` rel err) and per-module gradients (`< 1.0%`).
+- **Rejected AI suggestions**: Rejected falling back to `--attn_impl sdpa --packing false` when `flash-attn` was initially unavailable, since `ms-swift` packing and `MFUEstimator` depend on `cu_seq_lens_q` and FlashAttention-2; installed the ABI-matched FlashAttention-2 wheel instead to preserve upstream packed FA2 semantics.

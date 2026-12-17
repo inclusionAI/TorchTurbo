@@ -66,7 +66,7 @@ if [ -n "${RESUME_FROM_CHECKPOINT}" ]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
-echo "$CUR_TIME" >> "$LOG_FILE"
+echo "$CUR_TIME" > "$LOG_FILE"
 echo "$OUTPUT_DIR" >> "$LOG_FILE"
 
 "${PYTHON}" -m torch.distributed.run $DISTRIBUTED_ARGS "${RUN_SWIFT}" \
@@ -109,4 +109,4 @@ echo "$OUTPUT_DIR" >> "$LOG_FILE"
     --ddp_timeout 1800000 \
     "${RESUME_ARGS[@]}" \
     ${EXTRA_ARGS} \
-    2>&1 | tee "$LOG_FILE"
+    2>&1 | tee -a "$LOG_FILE"

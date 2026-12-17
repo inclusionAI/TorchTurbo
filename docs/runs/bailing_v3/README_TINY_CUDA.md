@@ -55,15 +55,16 @@ hf download a-m-team/AM-Thinking-v1-Distilled \
 
 ## 2. Dependency Installation (CUDA)
 
+The recommended path is `bash scripts/runs/bailing_v3/install_swift_deps.sh`, which installs `ms-swift`, `einops`, `flash-linear-attention@954438d1` (aligned with `docker/npu/Dockerfile_aarch64`), and editable `torchturbo`:
+
 ```bash
-pip install "torch>=2.10.0" omegaconf pyyaml safetensors tensorboard \
-  ms_swift==4.4.2 transformers==5.9.0 peft==0.18.0 accelerate==1.11.0 \
-  trl==0.29.0 binpacking==1.5.2 flash-linear-attention==0.6.1
+bash scripts/runs/deps/gpu.sh
+bash scripts/runs/bailing_v3/install_swift_deps.sh
 # Install FlashAttention-2 wheel matching your PyTorch/CUDA/Python ABI
 pip install flash-attn --no-build-isolation
 ```
 
-> **Note**: Remove any conflicting `kernels` package if `transformers==5.9.0` reports missing kernel revision metadata. TorchTurbo's `fla` adapters now support both `fla<0.6` (`fla.modules.convolution`, `fla.modules.fused_norm_gate`) and `fla>=0.6` (`fla.modules.causal_conv1d`, `fla.modules.norm.fused_norm_gate`).
+> **Note**: Remove any conflicting `kernels` package if `transformers` reports missing kernel revision metadata.
 
 ## 3. Launch 100-Step Full-Parameter BF16 SFT
 
@@ -102,22 +103,12 @@ RESUME_FROM_CHECKPOINT=/path/to/runs/ling_tiny_cuda_100/v0-<timestamp>/checkpoin
 bash scripts/runs/bailing_v3/swift_sft_tiny_cuda.sh
 ```
 
-## 5. Numerical Parity Verification
+## 5. Unit Tests & Verification Report
 
 ```bash
-# End-to-end 24-layer FSDP2 vs TorchTurbo FSDP2 loss parity
-python scripts/runs/bailing_v3/verify_tiny_cuda_parity.py \
-  --mode prepare --model $MODEL --dataset $DATASET --work-dir /tmp/parity
-CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDA_VISIBLE_DEVICES=0,2 \
-  torchrun --nproc_per_node=2 scripts/runs/bailing_v3/verify_tiny_cuda_parity.py \
-  --mode reference --model $MODEL --work-dir /tmp/parity
-CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDA_VISIBLE_DEVICES=0,2 \
-  torchrun --nproc_per_node=2 scripts/runs/bailing_v3/verify_tiny_cuda_parity.py \
-  --mode torchturbo --model $MODEL --work-dir /tmp/parity
-
-# Per-module BF16 gradient parity (RMSNorm, MoELayer, KDA, chunk_loss) + MTP toggle check
-CUDA_VISIBLE_DEVICES=0 MODEL=$MODEL \
-  python scripts/runs/bailing_v3/verify_tiny_cuda_modules_and_mtp.py
+pytest tests/models/bailing_hybrid/test_cuda_support.py \
+  tests/engine/backends/fsdp2/test_dcp_optimizer.py \
+  tests/engine/backends/fsdp2/test_dcp.py
 ```
 
-See [TINY_CUDA_SFT_REPORT.md](TINY_CUDA_SFT_REPORT.md) for full experimental results, loss curves, resume logs, parity tables, and baseline metrics.
+See [TINY_CUDA_SFT_REPORT.md](TINY_CUDA_SFT_REPORT.md) for full experimental results, loss curves, checkpoint save/resume logs (`100 -> 110`), numerical parity tables, and baseline metrics.
