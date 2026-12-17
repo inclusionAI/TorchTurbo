@@ -7,9 +7,10 @@ from functools import partial
 from importlib.metadata import entry_points
 from inspect import signature
 from types import MethodType, ModuleType
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
+from torch import nn
 
 from ...engine.config import EngineConfig, MixedPrecisionPolicy
 from ...ops import get_ops, ops
@@ -23,6 +24,7 @@ from .modeling_deepseek_v41 import (
     DeepseekV41GroupedMLP,
     DeepseekV41RMSNorm,
     HcPost,
+    SequenceParallelContext,
 )
 from .packed_metadata import PackedAttentionMetadata, metadata_from_segments
 
@@ -30,6 +32,7 @@ from .packed_metadata import PackedAttentionMetadata, metadata_from_segments
 DISPATCH_FUSIONS = {
     "rms_norm": ("rms_norm", "npu_rms_norm"),
     "gated_activation": ("swiglu", "npu_fused_swiglu"),
+    "sparse_attention": ("sparse_flash_mla", "npu_sparse_flash_mla"),
 }
 
 
@@ -67,13 +70,22 @@ def check_fused_ops(config: DeepseekV41TextConfig, enabled: Collection[str]) -> 
             raise RuntimeError("DeepSeek V4.1 requires torch_npu.npu_swiglu.")
 
 
-def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> tuple[str, ...]:
+class NpuFusionPlan(NamedTuple):
+    enabled: tuple[str, ...]
+    compressor: Callable[..., torch.Tensor] | None = None
+
+
+def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> NpuFusionPlan:
     """Resolve the compatible training fusions under the Engine auto policy."""
     if engine.mixed_precision is not MixedPrecisionPolicy.BF16:
-        return ()
+        return NpuFusionPlan(())
 
-    candidates = ("rms_norm", "mhc_pre", "mhc_post", "gated_activation")
+    candidates = (
+        "rms_norm", "mhc_pre", "mhc_post", "gated_activation",
+        "sparse_attention", "lightning_indexer", "csa2_compressor",
+    )
     selected = []
+    compressor = None
     for name in candidates:
         try:
             if name in DISPATCH_FUSIONS:
@@ -81,18 +93,40 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> tu
                 if engine.ops.overrides.get(op, provider) != provider:
                     continue
                 get_ops().get_impl(op, impl=provider)
-            check_fused_ops(config, (name,))
+            if name == "sparse_attention":
+                check_mla_config(config, engine.mixed_precision)
+            elif name == "lightning_indexer":
+                if (
+                    "sparse_attention" not in selected
+                    or config.index_head_dim != 128
+                    or not any(
+                        0 <= i < len(config.compress_ratios) and config.compress_ratios[i] > 0
+                        for i in config.index_source_layer_ids
+                    )
+                ):
+                    continue
+                check_indexer_kernels(config)
+            elif name == "csa2_compressor":
+                if "sparse_attention" not in selected or not _has_csa2_source(config):
+                    continue
+                compressor = select_compressor(config.hidden_size)
+                if compressor is None:
+                    continue
+            else:
+                check_fused_ops(config, (name,))
         except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
             continue
         selected.append(name)
 
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        # Every rank must select the same fusions.
+        # Every rank must agree on the fused training path.
         local = torch.tensor([int(name in selected) for name in candidates],
                              device=get_device_runtime().device, dtype=torch.int32)
         torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MIN)
-        return tuple(name for name, available in zip(candidates, local.tolist(), strict=True) if available)
-    return tuple(selected)
+        selected = [name for name, available in zip(candidates, local.tolist(), strict=True) if available]
+    if "csa2_compressor" not in selected:
+        compressor = None
+    return NpuFusionPlan(tuple(selected), compressor)
 
 
 def _check_mhc_input(x: torch.Tensor) -> None:
@@ -521,6 +555,13 @@ def compress_cann(kernel, x, wkv, wgate, norm, boundaries, num_blocks, head_dim,
     return npu_rms_norm(latent[:num_blocks], norm.float().contiguous(), eps)[0]
 
 
+def _has_csa2_source(config: DeepseekV41TextConfig) -> bool:
+    return any(
+        0 <= index < len(config.compress_ratios) and config.compress_ratios[index] == 2
+        for index in config.kv_source_layer_ids
+    )
+
+
 def select_compressor(hidden_size: int) -> Callable[..., torch.Tensor] | None:
     """Return a CANN forward when its training shape and dependency are supported."""
     disabled = os.environ.get("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", "").lower() in ("1", "true", "yes")
@@ -559,3 +600,28 @@ def compress_csa2(
         cann, tokens, self.wkv.weight, self.wgate.weight, self.norm.weight,
         boundaries, num_blocks, self.head_dim, self.norm.variance_epsilon,
     ).unsqueeze(0)
+
+
+def install_sequence_parallel(model: nn.Module, settings: dict[str, Any], plan: NpuFusionPlan) -> None:
+    """Install shared read-only SP context after the collective groups exist."""
+    context = SequenceParallelContext(
+        group=settings["sp_group"], size=settings["sp_size"], rank=settings["sp_rank"],
+    )
+    if context.size > 1 and context.group is None:
+        raise ValueError("DeepSeek V4.1 sequence parallelism requires a process group.")
+    model.sequence_parallel = context
+    use_fused_indexer = "lightning_indexer" in plan.enabled
+    fused_compressor = plan.compressor
+
+    for layer in model.layers:
+        layer.sequence_parallel = context
+        layer.attn.sequence_parallel = context
+        layer.attn.pre_attention_ops.sequence_parallel = context
+        if fused_compressor is not None and layer.is_kv_source and layer.attn.compress_ratio == 2:
+            compressor = layer.attn.compressor
+            compressor.forward = MethodType(fused_compressor, compressor)
+        if layer.attn.indexer is not None:
+            indexer = layer.attn.indexer
+            indexer.sequence_parallel = context
+            if use_fused_indexer:
+                indexer._select_blocks = MethodType(select_indexer_blocks, indexer)

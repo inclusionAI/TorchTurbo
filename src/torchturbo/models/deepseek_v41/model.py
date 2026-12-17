@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 from torch import nn
@@ -16,15 +17,20 @@ from ...logging import get_logger
 from ...ops import OpPolicy
 from ...parallel import FSDPParallelPlan
 from ...runtime import TurboDevice, get_device_runtime
-from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
 from ..base import TurboModel
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from .configuration_deepseek_v41 import DeepseekV41Config
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from .packed_metadata import PackedAttentionMetadata
 from .parallel_plan import get_parallel_plan
 
-_npu_fusion_plan: ContextVar[tuple[str, ...]] = ContextVar("deepseek_v41_npu_fusion_plan", default=())
+if TYPE_CHECKING:
+    from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+    from .npu import NpuFusionPlan
+
+
+_npu_fusion_plan: ContextVar[NpuFusionPlan | None] = ContextVar("deepseek_v41_npu_fusion_plan", default=None)
 logger = get_logger(__name__)
 
 
@@ -76,21 +82,22 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             # Source checkpoints may append MTP ratios before base init strips MTP.
             text.compress_ratios = text.compress_ratios[:num_decoder_layers]
 
-        fused_ops = ()
+        fusion_plan = None
         if engine_config.ops.policy is OpPolicy.AUTO and get_device_runtime().turbo_device is TurboDevice.NPU:
             from .npu import resolve_fused_ops
 
-            fused_ops = resolve_fused_ops(text, engine_config)
-            logger.info_rank0("DeepSeek V4.1 NPU fusions: %s", list(fused_ops))
+            fusion_plan = resolve_fused_ops(text, engine_config)
+            logger.info_rank0("DeepSeek V4.1 NPU fusions: %s", list(fusion_plan.enabled))
+        fused_ops = fusion_plan.enabled if fusion_plan is not None else ()
         if engine_config.parallel_plan is not None:
-            if engine_config.parallel_plan.sp_size != 1:
+            if engine_config.parallel_plan.sp_size != 1 and "sparse_attention" not in fused_ops:
                 raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
         if engine_config.activation_checkpointing.enabled and engine_config.activation_checkpointing.use_reentrant:
             raise NotImplementedError("DeepSeek V4.1 requires non-reentrant activation checkpointing.")
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
-            fusion_token = _npu_fusion_plan.set(fused_ops)
+            fusion_token = _npu_fusion_plan.set(fusion_plan)
             try:
                 yield
             finally:
@@ -108,11 +115,13 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         for layer in self.layers:
             if layer.is_kv_source and isinstance(layer, FSDPModule):
                 register_fsdp_forward_method(layer, "publish_shared")
-        fused_ops = _npu_fusion_plan.get()
-        if fused_ops:
-            from .npu import install_fused_ops
+        fusion_plan = _npu_fusion_plan.get()
+        if fusion_plan is not None and fusion_plan.enabled:
+            from .npu import install_fused_ops, install_sequence_parallel
 
-            install_fused_ops(self, fused_ops)
+            install_fused_ops(self, fusion_plan.enabled)
+            if "sparse_attention" in fusion_plan.enabled:
+                install_sequence_parallel(self, parallel_context["sp"], fusion_plan)
 
     def on_materialized(self) -> None:
         self._freeze_fixed_parameters()
@@ -134,6 +143,17 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         from .mfu import DeepseekV41Flops
 
         return DeepseekV41Flops
+
+    def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
+        """Keep boundary metadata global and slice aligned token inputs."""
+        from ..modules.attention.ulysses import SequencePadding
+
+        spec = super().get_sequence_parallel_input_slicing_spec()
+        return replace(
+            spec,
+            sliced_inputs=(*spec.sliced_inputs, ("inputs_embeds", 1)),
+            padded_inputs=(*spec.padded_inputs, ("attention_mask", SequencePadding.ZERO)),
+        )
 
     def on_prepare_inputs(
         self,
@@ -157,19 +177,15 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             raise ValueError("Packed query/key boundaries must be one-dimensional int32 tensors.")
         if cu_q.device != cu_k.device or not torch.equal(cu_q, cu_k):
             raise ValueError("Packed text SFT requires identical query/key boundaries.")
-        lengths = cu_q.diff()
         width = input_ids.shape[-1]
-        if cu_q[0] != 0 or cu_q[-1] > width or torch.any(lengths <= 0):
-            raise ValueError("Packed boundaries must increase from zero within the token row.")
-        max_length = int(lengths.max())
+        cu_q = cu_q.to(input_ids.device)
+        metadata = PackedAttentionMetadata.from_boundaries(cu_q, width)
+        max_length = int(cu_q.diff().max())
         if any(prepared.get(key) != max_length for key in ("max_length_q", "max_length_k")):
             raise ValueError("Packed maximum query/key length must match the longest sample.")
-        cu_q = cu_q.to(input_ids.device)
         prepared["cu_seq_lens_q"] = prepared["cu_seq_lens_k"] = cu_q
-        segments = cu_seqlens_to_segment_ids(cu_q, width)
-        token_indices = torch.arange(width, device=input_ids.device)
-        positions = token_indices - cu_q[(segments - 1).clamp_min(0)]
-        positions = positions.masked_fill(segments == 0, 0)
+        segments = metadata.segment_ids
+        positions = metadata.position_ids
         provided = prepared.get("position_ids")
         if provided is None:
             prepared["position_ids"] = positions

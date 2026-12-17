@@ -170,14 +170,15 @@ def test_fused_model_matches_native_training(npu, tmp_path):
             plan = resolve_fused_ops(text_config, engine_config)
             if enabled is None:
                 return plan
-            assert set(enabled).issubset(plan)
-            return tuple(enabled)
+            assert set(enabled).issubset(plan.enabled)
+            return plan._replace(enabled=tuple(enabled))
 
         with patch.object(dsv41_npu, "resolve_fused_ops", resolve):
             model = engine.prepare_model(str(source), init_kwargs={"config": selected})
         model.train()
         if enabled is None:
             assert all(layer._hc_pre.__func__ is _fused_mhc_pre for layer in model.layers)
+            assert all(layer.attn.sequence_parallel is None for layer in model.layers)
         optimizer = engine.prepare_optimizer(torch.optim.SGD, lr=0.01, weight_decay=0.0)
         weights = dict(model.named_parameters())
         names = (

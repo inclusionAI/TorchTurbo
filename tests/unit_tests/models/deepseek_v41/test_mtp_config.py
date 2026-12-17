@@ -2,6 +2,7 @@
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,10 +11,45 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 
 from torchturbo.engine import TorchTurboEngine
+from torchturbo.engine.args import parse_torchturbo_args
 from torchturbo.engine.checkpoint.format import CheckpointFormat
 from torchturbo.engine.checkpoint.layout import HF_INDEX_FILE, HF_MODEL_DIR
-from torchturbo.engine.config import EngineConfig, MTPConfig, MixedPrecisionPolicy
+from torchturbo.engine.config import EngineConfig, MTPConfig, MixedPrecisionPolicy, build_from_args
 from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
+from torchturbo.runtime import TurboDevice
+
+
+@pytest.mark.parametrize("include_mtp_ratios", [False, True])
+def test_mtp_disabled_normalizes_ratios_before_fusion_and_meta_build(config, monkeypatch, include_mtp_ratios):
+    from torchturbo.models.deepseek_v41 import model, npu
+
+    raw = config.to_dict()
+    decoder_ratios = [0, 2, 2, *([0] * 37)]
+    raw["text_config"].update(
+        num_hidden_layers=40,
+        num_nextn_predict_layers=3,
+        compress_ratios=decoder_ratios + ([0, 0, 0] if include_mtp_ratios else []),
+    )
+    config = DeepseekV41Config.from_dict(raw)
+    original_ratios = config.text_config.compress_ratios
+    monkeypatch.setattr(model, "get_device_runtime", lambda: SimpleNamespace(turbo_device=TurboDevice.NPU))
+
+    def resolve_fused_ops(text, _engine):
+        assert text.compress_ratios == decoder_ratios
+        assert text.num_nextn_predict_layers == 3
+        if not include_mtp_ratios:
+            assert text.compress_ratios is original_ratios
+        return npu.NpuFusionPlan(())
+
+    monkeypatch.setattr(npu, "resolve_fused_ops", resolve_fused_ops)
+    args, _ = parse_torchturbo_args(["--tt_enable_mtp", "false"])
+    with TurboDeepseekV41ForCausalLM.init_context(config, build_from_args(args)), torch.device("meta"):
+        prepared = TurboDeepseekV41ForCausalLM._from_config(config)
+
+    assert len(prepared.layers) == 40
+    assert prepared.embed.weight.is_meta
+    assert config.text_config.num_nextn_predict_layers == 0
+    assert config.text_config.compress_ratios == decoder_ratios
 
 
 @pytest.mark.parametrize("num_mtp,ratios", [(3, []), (3, [0, 2]), (3, [0, 2, 2, 0]), (0, [0, 2, 2, 0])])

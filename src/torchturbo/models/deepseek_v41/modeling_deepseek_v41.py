@@ -523,6 +523,7 @@ class DeepseekV41Indexer(nn.Module):
 
     def __init__(self, config, compress_ratio: int, owns_k: bool, is_candidate_source: bool):
         super().__init__()
+        self.sequence_parallel = None
         self.compress_ratio = compress_ratio
         self.owns_k = owns_k
         self.is_candidate_source = is_candidate_source
@@ -600,6 +601,10 @@ class DeepseekV41Indexer(nn.Module):
     ):
         bsz, seqlen = q.shape[:2]
         global_position_ids = position_ids
+        local_mask = attention_mask
+        if self.sequence_parallel is not None and self.sequence_parallel.size > 1:
+            global_position_ids = packed.metadata_from_segments(attention_mask).position_ids
+            local_mask = attention_mask[:, self.sequence_parallel.span(seqlen)]
         block_ids, block_positions = packed.packed_compress_kv_ids_and_positions(
             attention_mask, self.compress_ratio, global_position_ids
         )
@@ -613,13 +618,13 @@ class DeepseekV41Indexer(nn.Module):
         index_score = (index_score.relu_() * weights.float().unsqueeze(-1)).sum(dim=2)
 
         invisible = packed.packed_compress_mask(
-            attention_mask,
+            local_mask,
             block_ids.unsqueeze(1),
             block_positions.unsqueeze(1),
             self.compress_ratio,
             position_ids,
         )
-        invisible = invisible | (attention_mask <= 0).unsqueeze(-1)
+        invisible = invisible | (local_mask <= 0).unsqueeze(-1)
         if not self.is_candidate_source and candidates is not None:
             invisible = invisible | ~candidates
         index_score = index_score.masked_fill(invisible, float("-inf"))
@@ -630,7 +635,7 @@ class DeepseekV41Indexer(nn.Module):
                 index_score,
                 block_ids,
                 block_positions,
-                attention_mask,
+                local_mask,
                 position_ids,
                 self.compress_ratio,
                 self.candidate_topk_blocks,
@@ -664,6 +669,7 @@ class DeepseekV41PreAttentionOps(nn.Module):
     def __init__(self, config, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
+        self.sequence_parallel = None
         self.n_heads = config.num_attention_heads
         self.head_dim = config.head_dim
         self.rope_head_dim = config.qk_rope_head_dim
@@ -710,6 +716,9 @@ class DeepseekV41PreAttentionOps(nn.Module):
         kv = _rope_tail(kv, inv_freq, position_ids, rd)
 
         query_start = 0
+        if self.sequence_parallel is not None:
+            kv = self.sequence_parallel.gather(kv)
+            query_start = self.sequence_parallel.span(seqlen).start
         window_topk = get_window_topk_idxs(
             self.window_size, bsz, kv.shape[1], x.device, attention_mask,
             query_start=query_start, query_end=query_start + seqlen,
@@ -892,6 +901,7 @@ class DeepseekV41Attention(nn.Module):
         self.pre_attention_ops = DeepseekV41PreAttentionOps(config, layer_idx)
         self.inner_attention_ops = DeepseekV41InnerAttentionOps(config, layer_idx)
         self.post_attention_ops = DeepseekV41PostAttentionOps(config)
+        self.sequence_parallel = None
 
         # Lazy rope frequencies: plain (theta, no YaRN) and compress
         # (YaRN + compress theta). Built on first use; None buffers are
@@ -962,9 +972,15 @@ class DeepseekV41Attention(nn.Module):
             # Shared slots persist across the decoder stack. SWA layers only
             # consume original KV, even after a preceding CSA source.
             kv_compress = used_topk = None
-        o = self.inner_attention_ops(
-            q, kv, window_topk, kv_compress, used_topk, self.attn_sink
-        )
+        if self.sequence_parallel is None:
+            o = self.inner_attention_ops(q, kv, window_topk, kv_compress, used_topk, self.attn_sink)
+        else:
+            from .npu import packed_sparse_attention
+
+            o = packed_sparse_attention(
+                q, kv, kv_compress, used_topk, self.attn_sink, self.inner_attention_ops.softmax_scale,
+                self.compress_ratio, packed.metadata_from_segments(attention_mask), self.sequence_parallel.rank,
+            )
 
         inv_freq = self.inv_freq_yarn if self.compress_ratio > 0 else self.inv_freq_plain
         attn_output = self.post_attention_ops(
@@ -1160,7 +1176,11 @@ class DeepseekV41GroupedMLP(GroupedMLP):
 class DeepseekV41MoELayer(MoELayer):
     """Preserve FP32 routed-plus-shared accumulation through the standard EP exchange."""
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, valid_tokens: int | None = None) -> torch.Tensor:
+        tail = 0
+        if valid_tokens is not None:
+            tail = hidden_states.size(1) - valid_tokens
+            hidden_states = hidden_states[:, :valid_tokens]
         probs, routing_map, indices = self.router(hidden_states)
         dispatcher = self.token_dispatcher
         tokens, probs = dispatcher.dispatch_preprocess(
@@ -1172,7 +1192,8 @@ class DeepseekV41MoELayer(MoELayer):
         tokens = dispatcher.combine_preprocess(tokens)
         tokens = dispatcher.token_combine(tokens)
         routed = dispatcher.combine_postprocess(tokens.float())
-        return (routed + self.shared_experts(hidden_states)).to(hidden_states.dtype)
+        output = (routed + self.shared_experts(hidden_states)).to(hidden_states.dtype)
+        return F.pad(output, (0, 0, 0, tail)) if tail else output
 
 
 def replace_moe(
@@ -1217,6 +1238,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.norm_eps = text_config.rms_norm_eps
         self.hc_mult = text_config.hc_mult
         self.is_kv_source = layer_idx in text_config.kv_source_layer_ids
+        self.sequence_parallel = None
 
         self.attn = DeepseekV41Attention(text_config, layer_idx)
         self.ffn = DeepseekV41MoE(text_config, layer_idx, vision_enabled)
@@ -1269,13 +1291,17 @@ class DeepseekV41DecoderLayer(nn.Module):
         attn = self.attn
         attn._ensure_inv_freq(hidden_states.device)
         x = self.attn_norm(collapse_hc(hidden_states, pre_mix))
-        latent = attn.compressor(x, attention_mask, position_ids)
+        global_x, global_positions = x, position_ids
+        if self.sequence_parallel is not None and self.sequence_parallel.size > 1:
+            global_x = self.sequence_parallel.gather(x)
+            global_positions = packed.metadata_from_segments(attention_mask).position_ids
+        latent = attn.compressor(global_x, attention_mask, global_positions)
 
         if latent.size(1) == 0:
             return latent, None, None, candidates
         inv_freq = attn.inv_freq_yarn
         _, block_positions = packed.packed_compress_kv_ids_and_positions(
-            attention_mask, attn.compress_ratio, position_ids
+            attention_mask, attn.compress_ratio, global_positions
         )
         compress_kv = _rope_tail(latent, inv_freq, block_positions, attn.rope_head_dim)
         if attn.indexer is not None and attn.indexer.owns_k:
@@ -1337,7 +1363,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_ffn_base, attn_pre,
         )
         hidden_states = self.ffn_norm(hidden_states)
-        hidden_states = self.ffn(hidden_states)
+        if self.sequence_parallel is None:
+            hidden_states = self.ffn(hidden_states)
+        else:
+            valid = attention_mask[:, self.sequence_parallel.span(hidden_states.size(1))].ne(0)
+            hidden_states = self.ffn(hidden_states, valid_tokens=int(valid.sum()))
         hidden_states = self.hc_post(hidden_states, residual, ffn_post, ffn_comb)
         return hidden_states, ffn_pre, new_topk
 
@@ -1465,6 +1495,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
     def __init__(self, config: DeepseekV41Config):
         super().__init__(config)
+        self.sequence_parallel = None
         # LLaMA-Factory reads this metadata even for training without generation.
         self.generation_config = GenerationConfig.from_model_config(config)
         text_config = config.text_config
@@ -1621,7 +1652,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         engram_hashes = None
         if self.engram_hash is not None:
-            engram_hashes = self.engram_hash(input_ids, attention_mask)
+            if self.sequence_parallel is None:
+                engram_hashes = self.engram_hash(input_ids, attention_mask)
+            else:
+                global_ids = self.sequence_parallel.gather(input_ids)
+                span = self.sequence_parallel.span(seq_length)
+                engram_hashes = self.engram_hash(global_ids, attention_mask)[:, span]
 
         hc_mult = self.config.text_config.hc_mult
         hidden_states = inputs_embeds.unsqueeze(2).repeat(1, 1, hc_mult, 1)
