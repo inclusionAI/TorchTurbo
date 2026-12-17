@@ -1,0 +1,93 @@
+name: PR Code
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "docker/**/Dockerfile*"
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: Dispatch
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 10
+    outputs:
+      change_mode: ${{ steps.route.outputs.change_mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Route
+        id: route
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changed="$RUNNER_TEMP/changed.txt"
+          git diff --name-only --no-renames \
+            "$BASE_SHA...HEAD" > "$changed"
+          change_mode=$(
+            python3 -m ci classify \
+              --changed-files "$changed"
+          )
+
+          printf 'change_mode=%s\n' "$change_mode" >> "$GITHUB_OUTPUT"
+          printf 'change_mode=%s\n' "$change_mode" >> "$GITHUB_STEP_SUMMARY"
+
+  test-pipeline:
+    name: Test Pipeline
+    needs: dispatch
+    if: |
+      needs.dispatch.outputs.change_mode == 'code' ||
+      needs.dispatch.outputs.change_mode == 'mixed'
+    uses: ./.github/workflows/test-pipeline.yml
+    with:
+      ci_type: pull_request
+      target_filter: ${{ needs.dispatch.outputs.change_mode == 'mixed' && 'cpu' || '' }}
+      artifact_prefix: ci
+
+  pr-code-gate:
+    needs: [dispatch, test-pipeline]
+    if: always()
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Check workflow result
+        env:
+          DISPATCH_RESULT: ${{ needs.dispatch.result }}
+          TEST_RESULT: ${{ needs.test-pipeline.result }}
+          CHANGE_MODE: ${{ needs.dispatch.outputs.change_mode }}
+        run: |
+          set -euo pipefail
+          if [ "$DISPATCH_RESULT" != success ]; then
+            echo "::error::dispatch finished with result $DISPATCH_RESULT"
+            exit 1
+          fi
+          if [ "$TEST_RESULT" != success ]; then
+            if [ "$TEST_RESULT" = skipped ] && \
+              [ "$CHANGE_MODE" != code ] && [ "$CHANGE_MODE" != mixed ]; then
+              echo "test pipeline skipped for change_mode=$CHANGE_MODE"
+            else
+              echo "::error::test pipeline finished with result $TEST_RESULT"
+              exit 1
+            fi
+          fi
+          echo "PR code gate passed" >> "$GITHUB_STEP_SUMMARY"

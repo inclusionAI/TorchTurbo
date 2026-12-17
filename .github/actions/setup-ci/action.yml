@@ -1,0 +1,24 @@
+name: Setup CI
+description: Set up Python and the dependencies used by CI planning and gates.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Add CI tooling to PYTHONPATH
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf 'PYTHONPATH=%s%s\n' \
+          "$GITHUB_WORKSPACE/scripts" \
+          "${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+
+    - name: Install CI dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+          -r scripts/ci/config/requirements-ci.txt
