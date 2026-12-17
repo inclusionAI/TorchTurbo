@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from types import MethodType
 from typing import Any
 
 import torch
@@ -20,6 +21,7 @@ from ..bailing_hybrid.attention import (
 from ..bailing_hybrid.model import BailingV3WeightConverter
 from ..base import TurboVLMModel
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+from ..modules.mtp import MTPLinearHead
 from ..registry import register_model
 from .configuration_bailing_moe_v3_vl import BailingMoeV3VLConfig
 from .modeling_bailing_moe_v3_vl import (
@@ -29,6 +31,10 @@ from .modeling_bailing_moe_v3_vl import (
     BailingMoeV3VLModel,
     Qwen3VLMoeVisionRotaryEmbedding,
 )
+from .mtp import lm_forward, text_forward
+
+# Capture the differentiable implementation before any backbone installs fused RMSNorm.
+_mtp_norm_forward = BailingMoeV3RMSNorm.forward
 
 
 class BailingVLWeightConverter(BailingV3WeightConverter):
@@ -66,6 +72,14 @@ class TurboBailingMoeV3VLForConditionalGeneration(
                 config.to_dict(), attn_implementation=config._attn_implementation
             )
         super().__init__(config)
+        if self.model.num_nextn_predict_layers:
+            self.forward = MethodType(lm_forward, self)
+            self.model._forward_text = MethodType(text_forward, self.model)
+            self.lm_head.__class__ = MTPLinearHead
+            for layer in self.model.layers[config.text_config.num_hidden_layers :]:
+                for norm in layer.children():
+                    if isinstance(norm, BailingMoeV3RMSNorm):
+                        norm.forward = MethodType(_mtp_norm_forward, norm)
 
     @classmethod
     @contextmanager
@@ -82,6 +96,9 @@ class TurboBailingMoeV3VLForConditionalGeneration(
         from .parallel_plan import get_parallel_plan
 
         return get_parallel_plan()
+
+    def should_detach_mtp_head(self) -> bool:
+        return self.config.text_config.mtp_detach_from_backbone
 
     def get_optimizer_recipe(self, optimizer_name: str) -> OptimizerRecipe:
         if optimizer_name == "muon":
@@ -116,7 +133,7 @@ class TurboBailingMoeV3VLForConditionalGeneration(
     def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
         return SequenceParallelInputSlicingSpec(
             self.model,
-            BailingMoeV3VLModel._forward_text,
+            text_forward if self.model.num_nextn_predict_layers else BailingMoeV3VLModel._forward_text,
             forward_name="_forward_text",
             sliced_inputs=(
                 ("inputs_embeds", 1),

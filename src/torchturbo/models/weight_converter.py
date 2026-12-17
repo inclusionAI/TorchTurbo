@@ -52,6 +52,11 @@ class CheckpointInfo:
 
 
 class BaseWeightConverter:
+    def validate_hf_export(
+        self, source_weight_map: dict[str, str], exported_weight_map: dict[str, str]
+    ) -> None:
+        """Override to check model-specific weights before publishing the HF index."""
+
     def __init__(self, model, parallel_context, model_path):
         config = model.config
         ep_info = parallel_context["ep"]
