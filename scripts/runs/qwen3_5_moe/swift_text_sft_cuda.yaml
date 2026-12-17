@@ -1,0 +1,18 @@
+engine_config:
+  parallel_plan:
+    sp_size: 1
+    ep_size: 1
+  freeze_policy:
+    vision_tower: true
+    multi_modal_projector: true
+  activation_checkpointing:
+    use_reentrant: true
+  backend_config:
+    cpu_offload:
+      enabled: true
+      mode: optimizer
+  moe:
+    aux_loss_coeff: 1e-6
+  mfu:
+    enabled: true
+    card: a800
