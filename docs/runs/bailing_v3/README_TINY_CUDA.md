@@ -2,6 +2,24 @@
 
 This guide documents end-to-end single-node CUDA BF16 full-parameter text SFT for **`inclusionAI/Ling-3.0-tiny`** using **ms-swift + TorchTurbo** (`turbo_bailing_hybrid`, `ling_v3` template), reusing the shared `bailing_hybrid` implementation.
 
+## Container & Dependencies (CUDA x86_64)
+
+Build the open-source CUDA image (aligned with `docker/npu/Dockerfile_aarch64`, including `torch==2.10.0` and `flash-linear-attention@954438d1`):
+
+```bash
+docker build \
+    --platform linux/amd64 \
+    -f docker/cuda/Dockerfile_x86_64 \
+    -t torchturbo:cuda-x86_64 \
+    .
+```
+
+Inside the container, install `ms-swift` and Bailing-MoE-V3 dependencies before launching SFT:
+
+```bash
+bash scripts/runs/bailing_v3/install_swift_deps.sh
+```
+
 ## Key Differences vs. `Ling-3.0-flash` NPU Guide
 
 | Item | `Ling-3.0-flash` NPU (`README_NPU.md` / `sft.yaml`) | `Ling-3.0-tiny` CUDA (`sft_tiny_cuda.yaml`) |

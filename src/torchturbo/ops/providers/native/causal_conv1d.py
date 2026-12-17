@@ -12,14 +12,6 @@ from ...base import OpImpl, OpImplKind
 from ...registry import register_op
 
 
-def _load_fla_causal_conv1d():
-    try:
-        from fla.modules.convolution import causal_conv1d
-    except ImportError:
-        from fla.modules.causal_conv1d import causal_conv1d
-    return causal_conv1d
-
-
 @register_op(
     op_name="causal_conv1d",
     impl_name="fla_causal_conv1d",
@@ -30,7 +22,7 @@ def _load_fla_causal_conv1d():
 class FlaCausalConv1d(OpImpl):
     def available(self) -> bool:
         try:
-            _load_fla_causal_conv1d()
+            from fla.modules.convolution import causal_conv1d  # noqa: F401
         except ImportError:
             return False
         return True
@@ -38,24 +30,33 @@ class FlaCausalConv1d(OpImpl):
     def __call__(
         self,
         x,
-        weight=None,
+        weight,
         bias=None,
-        residual=None,
+        *,
+        activation=None,
         initial_state=None,
         output_final_state: bool = False,
-        activation: str | None = None,
-        cu_seqlens=None,
+        packed_params=None,
         **kwargs,
     ):
-        causal_conv1d = _load_fla_causal_conv1d()
-        return causal_conv1d(
+        # fla's causal_conv1d is an autograd function returning (y, final_state).
+        from fla.modules.convolution import causal_conv1d
+
+        # ``packed_params`` is the provider API. Keep accepting the legacy
+        # dispatcher keyword during the transition so older model paths do not
+        # lose their varlen metadata.
+        cu_seqlens = kwargs.pop("cu_seqlens", None)
+        if packed_params is not None:
+            if cu_seqlens is not None:
+                raise ValueError("pass either cu_seqlens or packed_params, not both")
+            cu_seqlens = packed_params.cu_seqlens
+        y, final_state = causal_conv1d(
             x=x,
             weight=weight,
             bias=bias,
-            residual=residual,
+            activation=activation,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            activation=activation,
             cu_seqlens=cu_seqlens,
-            **kwargs,
         )
+        return y, final_state

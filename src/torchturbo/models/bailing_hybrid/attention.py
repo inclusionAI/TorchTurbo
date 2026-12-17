@@ -36,10 +36,7 @@ def patch_kda_forward(
     stream, so its convolution waits only on that gather and overlaps the
     exchanges still in flight.
     """
-    try:
-        from fla.modules.fused_norm_gate import rms_norm_gated
-    except ImportError:
-        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+    from fla.modules.fused_norm_gate import rms_norm_gated
 
     from torchturbo.models.modules.attention.ulysses.ulysses import (
         gather_heads_scatter_seq,

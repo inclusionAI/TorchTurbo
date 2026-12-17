@@ -107,8 +107,9 @@ class DcpCheckpoint:
                     names[fqn] = names[state_fqn] = disk_fqn
         return names
 
-    def _strip_fqn(self, fqn: str) -> str:
-        idx = fqn.find(self._EP_SUFFIX)
+    @classmethod
+    def _strip_fqn(cls, fqn: str) -> str:
+        idx = fqn.find(cls._EP_SUFFIX)
         return fqn[:idx] if idx != -1 else fqn
 
     def _validate_ep_size(
@@ -142,24 +143,17 @@ class DcpCheckpoint:
             )
 
     @classmethod
-    def _map_optim_state(
-        cls,
-        optim_state: dict,
-        names: dict[str, str],
-        *,
-        group_names: dict[str, str] | None = None,
-        strip_group_ep: bool = False,
-    ) -> dict:
+    def _map_optim_state(cls, optim_state: dict, names: dict[str, str]) -> dict:
         state = {names.get(fqn, fqn): value for fqn, value in optim_state.get("state", {}).items()}
-        gmap = names if group_names is None else group_names
         groups = []
         for group in optim_state.get("param_groups", []):
             group = dict(group)
-            mapped = []
-            for fqn in group.get("params", []):
-                key = fqn.partition(cls._EP_SUFFIX)[0] if strip_group_ep else fqn
-                mapped.append(gmap.get(key, key))
-            group["params"] = mapped
+            # param_groups holds global hyperparameters and FQNs deduplicated by DCP across ranks;
+            # never attach per-rank ::ep<rank> suffixes to group["params"].
+            group["params"] = [
+                cls._strip_fqn(names.get(cls._strip_fqn(fqn), fqn))
+                for fqn in group.get("params", [])
+            ]
             groups.append(group)
         return {"state": state, "param_groups": groups}
 
@@ -393,15 +387,7 @@ class DcpCheckpoint:
         optimizers = self._unwrap_optimizer(optimizer)
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
         names = self._checkpoint_fqns(model)
-        # Keep per-EP-rank keys in ``state`` so expert shards do not collide,
-        # but store rank-invariant canonical names in ``param_groups`` because
-        # DCP deduplicates bytes metadata across ranks.
-        canonical_group_names = {
-            fqn: self._strip_fqn(disk_fqn) for fqn, disk_fqn in names.items()
-        }
-        stamped = self._map_optim_state(
-            optim_state, names, group_names=canonical_group_names
-        )
+        stamped = self._map_optim_state(optim_state, names)
         start = time.perf_counter()
         dcp.save({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         logger.info_rank0(
@@ -422,15 +408,7 @@ class DcpCheckpoint:
 
         optim_state = get_optimizer_state_dict(model, optimizers, options=options)
         names = self._checkpoint_fqns(model)
-        # Keep per-EP-rank keys in ``state`` so expert shards do not collide,
-        # but store rank-invariant canonical names in ``param_groups`` because
-        # DCP deduplicates bytes metadata across ranks.
-        canonical_group_names = {
-            fqn: self._strip_fqn(disk_fqn) for fqn, disk_fqn in names.items()
-        }
-        stamped = self._map_optim_state(
-            optim_state, names, group_names=canonical_group_names
-        )
+        stamped = self._map_optim_state(optim_state, names)
         # Native state initialization creates entries for unused parameters.
         # Keep only saved parameters, but let DCP validate every retained leaf.
         saved_fqns = {
@@ -441,7 +419,9 @@ class DcpCheckpoint:
 
         def validate_targets() -> None:
             current_fqns = {
-                fqn for group in stamped["param_groups"] for fqn in group["params"]
+                names.get(fqn, fqn)
+                for group in optim_state["param_groups"]
+                for fqn in group["params"]
             }
             missing = sorted((saved_fqns & current_fqns) - stamped["state"].keys())
             if missing:
@@ -460,25 +440,16 @@ class DcpCheckpoint:
         dcp.load({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         # Unused parameters legitimately have no state. The native setter
         # replaces the optimizer state, removing any initialized placeholders.
-        current_names = {
-            names.get(fqn, fqn): fqn
-            for group in optim_state["param_groups"]
-            for fqn in group["params"]
-        }
-        current_group_names = {
-            self._strip_fqn(names.get(fqn, fqn)): fqn
-            for group in optim_state["param_groups"]
-            for fqn in group["params"]
-        }
+        current_names: dict[str, str] = {}
+        for group in optim_state["param_groups"]:
+            for fqn in group["params"]:
+                disk_fqn = names.get(fqn, fqn)
+                current_names[disk_fqn] = fqn
+                current_names[self._strip_fqn(disk_fqn)] = fqn
         set_optimizer_state_dict(
             model,
             optimizers,
-            self._map_optim_state(
-                stamped,
-                current_names,
-                group_names=current_group_names,
-                strip_group_ep=True,
-            ),
+            self._map_optim_state(stamped, current_names),
             options=StateDictOptions(full_state_dict=False, strict=False),
         )
         logger.info_rank0(
