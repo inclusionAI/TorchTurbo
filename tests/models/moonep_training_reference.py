@@ -45,7 +45,7 @@ def _training_layers(mesh, runtime, checkpoint, reentrant):
             runtime,
         )
         plan = FSDPParallelPlan(plan={checkpoint: FSDPPlanSpec(activation_checkpoint=True)})
-        resolved = backend._compile_parallel_plan(plan, build_model_fqn_map(moon))
+        resolved = backend._compile_parallel_plan(plan, None, build_model_fqn_map(moon))
         backend._apply_activation_checkpointing(moon, resolved)
     dtype = torch.bfloat16 if edp_mesh.size() > 1 else torch.float32
     policy = MixedPrecisionPolicy(param_dtype=dtype, reduce_dtype=torch.float32, cast_forward_inputs=False)

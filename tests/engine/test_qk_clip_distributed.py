@@ -798,7 +798,7 @@ def _run_replicated_qk_clip(rank: int, world_size: int, init_file: str) -> None:
         parallel_plan = FSDPParallelPlan({"layers": FSDPPlanSpec(no_shard=True)})
         backend._init_mesh(parallel_plan)
         model_fqn_map = build_model_fqn_map(model)
-        resolved_plan = backend._compile_parallel_plan(parallel_plan, model_fqn_map)
+        resolved_plan = backend._compile_parallel_plan(parallel_plan, None, model_fqn_map)
         ignored_params, _ = backend._collect_no_shard(model, resolved_plan)
         assert ignored_params == set(model.parameters())
         assert all(not isinstance(parameter, DTensor) for parameter in ignored_params)

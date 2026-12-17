@@ -130,31 +130,51 @@ class BaseBackend(ABC):
         """Return the FQN map captured while preparing the current model."""
         if self._model_fqn_map is None:
             raise RuntimeError(
-                "Model FQN map is unavailable. Call prepare_model() first."
+                "Model FQN map is unavailable. Call apply_parallel_plan() first."
             )
         return self._model_fqn_map
 
     @abstractmethod
-    def prepare_model(
+    def setup_model_topology(
         self,
         model: nn.Module,
         parallel_plan: Any = None,
         peft_config: Any = None,
+        *,
+        sp_size: int | None = None,
+        ep_size: int | None = None,
     ) -> nn.Module:
-        """Wrap / shard the model according to this backend's strategy.
+        """Initialize topology, replace modules, apply LoRA, and install SP slicing.
 
         Parameters
         ----------
         model:
-            The raw model to shard.
+            The raw model to prepare.
         parallel_plan:
-            Optional ``ParallelPlan`` with layer-name → placement mapping.
-            If provided, applies per-layer sharding based on FQN patterns.
+            Optional ``ParallelPlan`` with layer-name to placement mapping.
         peft_config:
             Optional PEFT/LoRA configuration (``LoraConfig`` or ``dict``).
-            When provided, LoRA adapters are applied **after** module
-            replacement but **before** sharding.  Backends that don't
-            support PEFT should raise an error if this is non-None.
+        sp_size, ep_size:
+            Optional runtime overrides for the model plan's SP/EP sizes.
+        """
+
+    @abstractmethod
+    def apply_parallel_plan(
+        self,
+        model: nn.Module,
+        parallel_plan: Any = None,
+        user_plan: Any = None,
+    ) -> nn.Module:
+        """Compile the plan, apply checkpointing/sharding, and install hooks.
+
+        Parameters
+        ----------
+        model:
+            The model returned by :meth:`setup_model_topology`.
+        parallel_plan:
+            Model-default ``ParallelPlan``.
+        user_plan:
+            Optional user ``ParallelPlan`` overrides from ``EngineConfig``.
         """
 
     @abstractmethod

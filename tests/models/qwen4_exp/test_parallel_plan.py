@@ -41,7 +41,7 @@ def test_default_plan_recomputes_only_decoder_blocks(enabled):
             hidden_states
         )
     plan = FSDP2Backend._compile_parallel_plan(
-        model.get_default_parallel_plan(), build_model_fqn_map(model)
+        model.get_default_parallel_plan(), None, build_model_fqn_map(model)
     )
     targets = {
         model.get_submodule(fqn)
