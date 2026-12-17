@@ -43,6 +43,7 @@ class CPUOffloadMode(str, Enum):
 
     FULL = "full"
     OPTIMIZER = "optimizer"
+    SELECTIVE_HYBRID = "selective_hybrid"
 
 
 @dataclass
@@ -67,6 +68,9 @@ class CPUOffloadConfig:
     enabled: Optional[bool] = None
     mode: CPUOffloadMode = CPUOffloadMode.FULL
     optimizer_memory_fraction: float = 0.8
+    offload_ratio: float = 0.2
+    cpu_adam_threads: int = 16
+    offload_grads: bool = True
 
     def __post_init__(self) -> None:
         if self.enabled is None:
@@ -81,6 +85,9 @@ class CPUOffloadConfig:
         if not self.enabled:
             self.mode = CPUOffloadMode.FULL
             self.optimizer_memory_fraction = 0.8
+            self.offload_ratio = 0.2
+            self.cpu_adam_threads = 16
+            self.offload_grads = True
             return
         self.mode = CPUOffloadMode(self.mode)
         self.optimizer_memory_fraction = float(self.optimizer_memory_fraction)
@@ -89,6 +96,24 @@ class CPUOffloadConfig:
                 "optimizer_memory_fraction must be in [0, 1], got "
                 f"{self.optimizer_memory_fraction}"
             )
+        self.offload_ratio = float(self.offload_ratio)
+        if not 0 < self.offload_ratio <= 1:
+            raise ValueError(
+                "offload_ratio must be in (0, 1], got "
+                f"{self.offload_ratio}"
+            )
+        self.cpu_adam_threads = int(self.cpu_adam_threads)
+        if self.cpu_adam_threads < 1:
+            raise ValueError(
+                "cpu_adam_threads must be >= 1, got "
+                f"{self.cpu_adam_threads}"
+            )
+        if isinstance(self.offload_grads, str):
+            from ...args import string_to_bool
+
+            self.offload_grads = string_to_bool(self.offload_grads)
+        else:
+            self.offload_grads = bool(self.offload_grads)
 
 
 @dataclass

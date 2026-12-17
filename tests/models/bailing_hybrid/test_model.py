@@ -39,7 +39,9 @@ def test_on_materialized_rebuilds_meta_rotary_buffer():
 
     inv_freq = model.model.rotary_emb.inv_freq
     assert inv_freq.is_meta is False
-    assert inv_freq.device == torch.device("cpu")
+    from torchturbo.runtime import get_device_runtime
+
+    assert inv_freq.device.type == get_device_runtime().device.type
 
 
 @pytest.mark.parametrize("attn_implementation", ["flash_attention_2", "turbo_ulysses"])
