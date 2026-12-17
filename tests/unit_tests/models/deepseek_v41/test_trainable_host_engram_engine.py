@@ -307,3 +307,20 @@ def test_engine_preserves_host_engram_ownership(tmp_path, monkeypatch, freeze_ta
             assert controller.states[TABLE].step_count == restored["step"].item() == 1
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("train", [False, True])
+def test_sft_settings_reach_engine(trainable_engram_source, monkeypatch, train):
+    from torchturbo.models.deepseek_v41.engram.host_embedding import FrozenHostEmbedding
+
+    source = trainable_engram_source
+    original = (source / "config.json").read_bytes()
+    monkeypatch.setenv("DSV41_ENGRAM_HOST_OFFLOAD", "true")
+    monkeypatch.setenv("DSV41_TRAIN_ENGRAM", str(train).lower())
+    monkeypatch.setenv("DSV41_INDEXER_KL_LOSS_COEFF", "0")
+    engine = TorchTurboEngine(EngineConfig())
+    model = engine.prepare_model(str(source))
+    table = model.layers[1].engram.embed
+    assert type(table) is (TrainableHostEmbedding if train else FrozenHostEmbedding)
+    assert model.config.text_config.train_engram is train
+    assert (source / "config.json").read_bytes() == original

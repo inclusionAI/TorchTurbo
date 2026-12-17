@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,6 +13,7 @@ import torch
 from torch import nn
 from transformers import AutoModelForCausalLM
 
+from ...engine.args import string_to_bool
 from ...engine.checkpoint.distributed import collective_check, rank_zero_call
 from ...engine.config import EngineConfig, MixedPrecisionPolicy
 from ...engine.backends.fsdp2.config import CPUOffloadMode
@@ -38,6 +40,20 @@ if TYPE_CHECKING:
 _host_engram_plan = ContextVar("deepseek_v41_host_engram_plan", default=False)
 _npu_fusion_plan: ContextVar[NpuFusionPlan | None] = ContextVar("deepseek_v41_npu_fusion_plan", default=None)
 logger = get_logger(__name__)
+
+
+def _apply_sft_overrides(text: DeepseekV41TextConfig) -> None:
+    """Apply explicit text settings before either framework builds the parallel plan."""
+    if "DSV41_ENGRAM_HOST_OFFLOAD" in os.environ:
+        text.engram_host_offload = string_to_bool(os.environ["DSV41_ENGRAM_HOST_OFFLOAD"])
+    if "DSV41_TRAIN_ENGRAM" in os.environ:
+        text.train_engram = string_to_bool(os.environ["DSV41_TRAIN_ENGRAM"])
+    if "DSV41_INDEXER_KL_LOSS_COEFF" in os.environ:
+        text.indexer_kl_loss_coeff = float(os.environ["DSV41_INDEXER_KL_LOSS_COEFF"])
+    logger.info_rank0(
+        "DeepSeek V4.1 engram_host_offload=%s train_engram=%s indexer_kl_loss_coeff=%s",
+        text.engram_host_offload, text.train_engram, text.indexer_kl_loss_coeff,
+    )
 
 
 def supervised_queries(labels: torch.Tensor, segments: torch.Tensor) -> torch.Tensor:
@@ -132,6 +148,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             # Source checkpoints may append MTP ratios before base init strips MTP.
             text.compress_ratios = text.compress_ratios[:num_decoder_layers]
 
+        _apply_sft_overrides(text)
         if text.train_engram:
             if not text.engram_host_offload:
                 raise ValueError("train_engram requires engram_host_offload.")

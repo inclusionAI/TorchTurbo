@@ -75,3 +75,11 @@ def test_indexer_kl_dependencies_fail_together(tmp_path, monkeypatch):
         pytest.skip("requires Gloo")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
     torch.multiprocessing.spawn(_worker, (tmp_path,), nprocs=2)
+
+
+def test_sft_kl_override_reaches_dependency_check(config, monkeypatch):
+    monkeypatch.setenv("DSV41_INDEXER_KL_LOSS_COEFF", "0.03125")
+    with pytest.raises(ValueError, match="Indexer KL requires the fused sparse attention"):
+        with TurboDeepseekV41ForCausalLM.init_context(config, EngineConfig()):
+            pytest.fail("Native does not support Indexer KL")
+    assert config.text_config.indexer_kl_loss_coeff == 0.03125
