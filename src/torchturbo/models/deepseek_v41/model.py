@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator
 
 import torch
@@ -11,7 +12,10 @@ from transformers import AutoModelForCausalLM
 
 from ...engine.config import EngineConfig
 from ...engine.metrics.flops import BaseModelFlops
+from ...logging import get_logger
+from ...ops import OpPolicy
 from ...parallel import FSDPParallelPlan
+from ...runtime import TurboDevice, get_device_runtime
 from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
 from ..base import TurboModel
 from ..registry import register_model
@@ -19,6 +23,9 @@ from ..weight_converter import BaseWeightConverter
 from .configuration_deepseek_v41 import DeepseekV41Config
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from .parallel_plan import get_parallel_plan
+
+_npu_fusion_plan: ContextVar[tuple[str, ...]] = ContextVar("deepseek_v41_npu_fusion_plan", default=())
+logger = get_logger(__name__)
 
 
 class DeepseekV41WeightConverter(BaseWeightConverter):
@@ -69,6 +76,12 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             # Source checkpoints may append MTP ratios before base init strips MTP.
             text.compress_ratios = text.compress_ratios[:num_decoder_layers]
 
+        fused_ops = ()
+        if engine_config.ops.policy is OpPolicy.AUTO and get_device_runtime().turbo_device is TurboDevice.NPU:
+            from .npu import resolve_fused_ops
+
+            fused_ops = resolve_fused_ops(text, engine_config)
+            logger.info_rank0("DeepSeek V4.1 NPU fusions: %s", list(fused_ops))
         if engine_config.parallel_plan is not None:
             if engine_config.parallel_plan.sp_size != 1:
                 raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
@@ -77,9 +90,11 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
+            fusion_token = _npu_fusion_plan.set(fused_ops)
             try:
                 yield
             finally:
+                _npu_fusion_plan.reset(fusion_token)
                 cls._restore_config_dtype(config.text_config, state)
 
     @classmethod
@@ -93,6 +108,11 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         for layer in self.layers:
             if layer.is_kv_source and isinstance(layer, FSDPModule):
                 register_fsdp_forward_method(layer, "publish_shared")
+        fused_ops = _npu_fusion_plan.get()
+        if fused_ops:
+            from .npu import install_fused_ops
+
+            install_fused_ops(self, fused_ops)
 
     def on_materialized(self) -> None:
         self._freeze_fixed_parameters()

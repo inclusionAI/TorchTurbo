@@ -6,6 +6,7 @@ released checkpoint's ``config.json`` keys exactly; ``rope_scaling`` is
 flattened into the plain attributes used by the modeling code.
 """
 
+import warnings
 from typing import Any
 
 from transformers import AutoConfig, PretrainedConfig
@@ -94,6 +95,13 @@ class DeepseekV41TextConfig(PretrainedConfig):
         )
         beta_fast = rope_scaling.get("beta_fast", 32)
         beta_slow = rope_scaling.get("beta_slow", 1)
+        if kwargs.pop("npu_fused_ops", None) is not None:
+            warnings.warn(
+                "DeepSeek V4.1 text_config.npu_fused_ops is retired. "
+                "Use engine_config.ops.policy=native for a Torch-only run.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size

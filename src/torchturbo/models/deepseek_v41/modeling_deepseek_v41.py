@@ -1051,14 +1051,16 @@ class DeepseekV41Expert(nn.Module):
         self.w2 = nn.Linear(text_config.moe_intermediate_size, text_config.hidden_size, bias=False)
         self.w3 = nn.Linear(text_config.hidden_size, text_config.moe_intermediate_size, bias=False)
 
-    def forward(self, x: torch.Tensor, weights: Optional[torch.Tensor] = None):
-        dtype = x.dtype
-        gate = self.w1(x).float()
-        up = self.w3(x).float()
+    def _activate(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        gate, up = gate.float(), up.float()
         if self.swiglu_limit > 0:
             up = torch.clamp(up, min=-self.swiglu_limit, max=self.swiglu_limit)
             gate = torch.clamp(gate, max=self.swiglu_limit)
-        x = F.silu(gate) * up
+        return F.silu(gate) * up
+
+    def forward(self, x: torch.Tensor, weights: Optional[torch.Tensor] = None):
+        dtype = x.dtype
+        x = self._activate(self.w1(x), self.w3(x))
         if weights is not None:
             x = x * weights
         return self.w2(x.to(dtype))
