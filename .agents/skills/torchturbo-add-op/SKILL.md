@@ -16,7 +16,7 @@ Start from the repository root and read `AGENTS.md`. Inspect the current impleme
 - `src/torchturbo/ops/dispatcher.py` for provider discovery, policy filtering, caching, explicit facades
 - `src/torchturbo/ops/providers/__init__.py` for automatic provider discovery
 - the closest existing native provider and its CUDA or NPU counterpart
-- the closest existing tests under `tests/ops/`
+- the closest existing tests under `tests/unit_tests/ops/`
 
 For the detailed implementation workflow and acceptance checks, read [references/integration-workflow.md](references/integration-workflow.md).
 
