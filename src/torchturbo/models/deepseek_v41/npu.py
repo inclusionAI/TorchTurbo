@@ -1,9 +1,13 @@
 """Optional Ascend training kernels scoped to DeepSeek V4.1."""
 
 import os
-from collections.abc import Collection
+from collections import defaultdict
+from collections.abc import Callable, Collection
 from functools import partial
+from importlib.metadata import entry_points
+from inspect import signature
 from types import MethodType, ModuleType
+from typing import NamedTuple
 
 import torch
 
@@ -14,12 +18,13 @@ from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
     DeepseekV41Compressor,
     DeepseekV41DecoderLayer,
+    DeepseekV41Indexer,
     DeepseekV41Expert,
     DeepseekV41GroupedMLP,
     DeepseekV41RMSNorm,
     HcPost,
 )
-from .packed_metadata import metadata_from_segments
+from .packed_metadata import PackedAttentionMetadata, metadata_from_segments
 
 
 DISPATCH_FUSIONS = {
@@ -197,6 +202,285 @@ def install_fused_ops(model: torch.nn.Module, enabled: Collection[str]) -> None:
                 module.activation_func_with_probs = MethodType(_fused_grouped_activation, module)
 
 
+# Packed sparse MLA
+
+class _AttentionPart(NamedTuple):
+    query: torch.Tensor
+    original: torch.Tensor
+    compressed: torch.Tensor | None
+    indices: torch.Tensor | None
+    residual: int
+    query_slice: slice
+
+
+def check_mla_kernels() -> None:
+    """Require the DeepSeek forward and grad wheels, including metadata."""
+    import cann_ops_transformer
+
+    vendor_entry_points = entry_points(group="cann_ops_transformer.ops")
+    for name, wheel in (
+        ("sparse_flash_mla", "cann_ops_transformer_dsv41_smla"),
+        ("sparse_flash_mla_grad", "cann_ops_transformer_dsv41_smlag"),
+    ):
+        if not any(ep.name == name and ep.value.startswith(wheel) for ep in vendor_entry_points):
+            raise RuntimeError(f"DeepSeek V4.1 requires the {wheel} vendor wheel.")
+        if not all(callable(getattr(cann_ops_transformer, op, None)) for op in (name, f"{name}_metadata")):
+            raise RuntimeError(f"DeepSeek V4.1 requires {name} and its metadata kernel.")
+
+
+def check_mla_config(config: DeepseekV41TextConfig, precision: MixedPrecisionPolicy) -> None:
+    """Validate the existing CANN TND provider's DSV4.1 discrete choices."""
+    if precision is not MixedPrecisionPolicy.BF16:
+        raise ValueError("Fused DeepSeek V4.1 MLA requires BF16 Engine mixed precision.")
+    if config.head_dim != 512 or config.sliding_window != 128:
+        raise ValueError("Fused MLA requires head_dim=512 and sliding_window=128.")
+    if config.num_attention_heads not in (1, 2, 4, 8, 16, 32, 64, 128):
+        raise ValueError("Fused MLA received an unsupported query head count.")
+    if set(config.compress_ratios) - {0, 1, 2, 4} or config.index_topk > 8192:
+        raise ValueError("Fused MLA requires ratios 0, 1, 2, or 4 and top-k at most 8192.")
+    check_mla_kernels()
+
+
+def _cumulative(parts: list[torch.Tensor]) -> torch.Tensor:
+    lengths = parts[0].new_tensor([0, *(part.size(0) for part in parts)], dtype=torch.int32)
+    return lengths.cumsum(0, dtype=torch.int32)
+
+
+def _pack(parts: list[torch.Tensor]) -> torch.Tensor:
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+class _ContiguousAttentionGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value):
+        return value
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.contiguous()
+
+
+def packed_sparse_attention(
+    q: torch.Tensor,
+    original: torch.Tensor,
+    compressed: torch.Tensor | None,
+    indices: torch.Tensor | None,
+    sinks: torch.Tensor,
+    scale: float,
+    ratio: int,
+    metadata: PackedAttentionMetadata,
+    sp_rank: int,
+) -> torch.Tensor:
+    """Run local Q against global original and replicated compressed KV.
+
+    Original KV prefixes and compressed indices are relative to each sample
+    in the kernel. The caller retains ownership of sequence collectives.
+    """
+    sp_size = original.size(1) // q.size(1)
+    shard = metadata.query_shard(sp_size, sp_rank)
+    if original.shape[:2] != metadata.segment_ids.shape or q.shape[:2] != shard.segment_ids.shape:
+        raise ValueError("TND Q and original KV must match the local and global packed widths.")
+    has_compressed = compressed is not None and indices is not None and indices.size(-1) > 0
+    if has_compressed:
+        if ratio not in (1, 2, 4):
+            raise ValueError("CANN compressed MLA requires compression ratio 1, 2, or 4.")
+        metadata.check_compressed_indices(shard, indices, ratio)
+        compressed_cu = metadata.compressed_kv(ratio)[0].tolist()
+        if compressed.size(1) != compressed_cu[-1]:
+            raise ValueError("Compressed KV must match the global complete-block layout.")
+    # Preserve gradient participation even when the local shard has no query
+    # or a batch has no visible compressed blocks.
+    output = q * 0 + original.reshape(-1)[:0].sum() + sinks[:0].sum()
+    if compressed is not None:
+        output = output + compressed.reshape(-1)[:0].sum()
+
+    groups: dict[int, list[_AttentionPart]] = defaultdict(list)
+    irregular_parts: list[tuple[int, list[_AttentionPart]]] = []
+    start = shard.token_slice.start
+    cu = metadata.cu_seqlens.tolist()
+    for sample, (begin, end) in enumerate(zip(cu[:-1], cu[1:], strict=True)):
+        left = max(begin, start) - start
+        right = min(end, shard.token_slice.stop) - start
+        if left >= right:
+            continue
+        if not has_compressed:
+            groups[0].append(_AttentionPart(
+                q[0, left:right], original[0, begin : start + right].unsqueeze(1),
+                None, None, 0, slice(left, right),
+            ))
+            continue
+
+        block_start, block_end = compressed_cu[sample : sample + 2]
+        # Pack irregular selections into groups with the same number of
+        # selected blocks. Keep the normal causal-prefix progression fused.
+        selected = indices[0, left:right]
+        valid = selected >= 0
+        counts = valid.sum(-1)
+        relative = torch.where(valid, selected - block_start, block_end - block_start)
+        relative = relative.to(torch.int32).sort(dim=-1).values
+        visible = ((shard.position_ids[0, left:right] + 1) // ratio).clamp_max(selected.size(-1))
+        chunks = [(0, right - left, selected.size(-1))]
+        irregular = not torch.equal(counts, visible)
+        if int(visible[-1]) == 0:
+            chunks = [(0, right - left, 0)]
+        elif irregular:
+            count_list = counts.tolist()
+            chunks = []
+            chunk_start = 0
+            for stop in range(1, len(count_list) + 1):
+                if stop == len(count_list) or count_list[stop] != count_list[chunk_start]:
+                    chunks.append((chunk_start, stop, count_list[chunk_start]))
+                    chunk_start = stop
+
+        for chunk_start, stop, topk in chunks:
+            chunk_left = left + chunk_start
+            chunk_right = left + stop
+            prefix = start + chunk_right - begin
+            blocks = compressed[0, block_start : block_start + prefix // ratio].unsqueeze(1) if topk else None
+            picks = relative[chunk_start:stop, :topk].unsqueeze(1) if topk else None
+            if picks is not None:
+                picks = picks.masked_fill(picks >= block_end - block_start, -1)
+            part = _AttentionPart(
+                q[0, chunk_left:chunk_right], original[0, begin : start + chunk_right].unsqueeze(1),
+                blocks, picks, prefix % ratio if topk else 0, slice(chunk_left, chunk_right),
+            )
+            if irregular:
+                # Prefixes of one sample overlap. Keep a view per call so
+                # varying top-k does not copy O(tokens**2) KV into autograd.
+                irregular_parts.append((topk, [part]))
+            else:
+                groups[topk].append(part)
+
+    outputs, positions = [], []
+    for topk, parts in [*groups.items(), *irregular_parts]:
+        queries = [part.query for part in parts]
+        originals = [part.original for part in parts]
+        blocks = [part.compressed for part in parts] if topk else []
+        result = ops.sparse_flash_mla(
+            _pack(queries), _pack(originals), _pack(blocks) if topk else None,
+            _pack([part.indices for part in parts]) if topk else None,
+            q.new_tensor([part.residual for part in parts], dtype=torch.int32) if topk else None,
+            sinks.contiguous(), scale, ratio if topk else 1, 127, 0,
+            cu_seq_lens_q=_cumulative(queries),
+            cu_seq_lens_ori_kv=_cumulative(originals),
+            cu_seq_lens_cmp_kv=_cumulative(blocks) if topk else None,
+            impl="npu_sparse_flash_mla",
+        )
+        positions.extend(
+            torch.arange(part.query_slice.start, part.query_slice.stop, device=q.device)
+            for part in parts
+        )
+        outputs.append(_ContiguousAttentionGradient.apply(result))
+    if outputs:
+        output = output.index_copy(1, _pack(positions), _pack(outputs).unsqueeze(0))
+    return output
+
+
+# Lightning Indexer
+
+def _load_indexer_ops() -> ModuleType:
+    import cann_ops_transformer
+
+    return cann_ops_transformer
+
+
+def check_indexer_kernels(config: DeepseekV41TextConfig) -> None:
+    if config.candidate_source_layer_id >= 0:
+        blocks = config.candidate_topk_blocks
+        if not 0 < blocks <= 2048 or blocks % 64:
+            raise ValueError("Fused Indexer candidate_topk_blocks must be a multiple of 64 in [64, 2048].")
+    master = _load_indexer_ops()
+    vendor = getattr(master, "lightning_indexer_v2", None)
+    entry = getattr(vendor, "lightning_indexer", None)
+    if not callable(entry) or "candidate_topk_blocks" not in signature(entry).parameters:
+        raise RuntimeError("DeepSeek V4.1 requires the vendor lightning_indexer_v2 wrapper.")
+    if config.candidate_source_layer_id >= 0 and not callable(getattr(master, "sparse_lightning_indexer", None)):
+        raise RuntimeError("DeepSeek V4.1 candidate selection requires sparse_lightning_indexer.")
+
+
+def _cu(lengths: list[int], device: torch.device) -> torch.Tensor:
+    return torch.tensor([0, *lengths], dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+
+
+@torch.no_grad()
+def select_indexer_blocks(
+    self: DeepseekV41Indexer,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k: torch.Tensor | None,
+    candidates: torch.Tensor | None,
+    attention_mask: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run the vendor ops on valid TND rows and map segment-local results back."""
+    context = self.sequence_parallel
+    local_width = q.size(1)
+    span = context.span(local_width)
+    geometry = metadata_from_segments(attention_mask)
+    sample_bounds = geometry.cu_seqlens.tolist()
+    ratio = self.compress_ratio
+    block_bounds = geometry.compressed_kv(ratio)[0].tolist()
+    if block_bounds[-1] == 0:
+        return q.new_empty((1, local_width, 0), dtype=torch.long), None
+    if index_k is None or index_k.size(1) != block_bounds[-1]:
+        raise ValueError("Fused Indexer expected the global complete-block key layout.")
+
+    q = context.gather(q)
+    weights = context.gather(weights)
+    token_ranges = []
+    token_lengths, block_lengths, residuals = [], [], []
+    offsets, visible = [], []
+    for sample in range(len(block_bounds) - 1):
+        block_start, block_end = block_bounds[sample:sample + 2]
+        if block_start == block_end:
+            continue
+        left, right = sample_bounds[sample:sample + 2]
+        length = right - left
+        token_ranges.append(torch.arange(left, right, device=q.device))
+        token_lengths.append(length)
+        block_lengths.append(block_end - block_start)
+        residuals.append(length % ratio)
+        offsets.append(torch.full((length, 1), block_start, device=q.device, dtype=torch.int32))
+        visible.append(torch.arange(1, length + 1, device=q.device).div(ratio, rounding_mode="floor")[:, None])
+
+    tokens = torch.cat(token_ranges)
+    query = q[0].index_select(0, tokens).to(torch.bfloat16).contiguous()
+    key = index_k[0].unsqueeze(1).to(torch.bfloat16).contiguous()
+    weight = weights[0].index_select(0, tokens).float().contiguous()
+    kwargs = {
+        "cu_seqlens_q": _cu(token_lengths, q.device),
+        "cu_seqlens_k": _cu(block_lengths, q.device),
+        "cmp_residual_k": None if ratio == 1 else torch.tensor(residuals, device=q.device, dtype=torch.int32),
+        "max_seqlen_q": -1, "layout_q": "TND", "layout_k": "TND", "mask_mode": 3, "cmp_ratio": ratio,
+    }
+    master = _load_indexer_ops()
+    pool = None
+    if candidates is not None and not self.is_candidate_source:
+        if self.candidate_source_ratio != ratio:
+            raise ValueError("Fused Indexer candidate source and consumer must use the same compression ratio.")
+        selected, _ = master.sparse_lightning_indexer(
+            query, key, weight, self.index_topk, candidates,
+            candidate_block_size=self.candidate_block_size, **kwargs,
+        )
+    elif self.is_candidate_source:
+        selected, _, pool, _ = master.lightning_indexer_v2.lightning_indexer(
+            query, key, weight, self.index_topk,
+            candidate_topk_blocks=self.candidate_topk_blocks, candidate_block_size=self.candidate_block_size,
+            **kwargs,
+        )
+        pool = pool.contiguous()
+    else:
+        selected, _ = master.lightning_indexer_v2.lightning_indexer(
+            query, key, weight, self.index_topk, return_value=0, **kwargs,
+        )
+    selected = selected.squeeze(1)
+    in_range = (selected >= 0) & (selected < torch.cat(visible))
+    global_picks = torch.where(in_range, selected + torch.cat(offsets), -1).long()
+    out = q.new_full((q.size(1), selected.size(-1)), -1, dtype=torch.long)
+    out.index_copy_(0, tokens, global_picks)
+    return out[None, span].clone(), pool
+
+
 # CANN CSA2 compressor
 
 _BLOCK_SIZE = 128
@@ -237,7 +521,7 @@ def compress_cann(kernel, x, wkv, wgate, norm, boundaries, num_blocks, head_dim,
     return npu_rms_norm(latent[:num_blocks], norm.float().contiguous(), eps)[0]
 
 
-def select_compressor(hidden_size: int):
+def select_compressor(hidden_size: int) -> Callable[..., torch.Tensor] | None:
     """Return a CANN forward when its training shape and dependency are supported."""
     disabled = os.environ.get("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", "").lower() in ("1", "true", "yes")
     if disabled or not 1024 <= hidden_size <= 10240 or hidden_size % 512:

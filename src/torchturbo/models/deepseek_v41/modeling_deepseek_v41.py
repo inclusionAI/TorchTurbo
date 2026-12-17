@@ -9,17 +9,20 @@ backward. Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
+from dataclasses import dataclass
 from functools import wraps
 from typing import Any, NoReturn, Optional, Self
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed import ProcessGroup
 from transformers.cache_utils import Cache
 from transformers.generation import GenerationConfig, GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
+from ..modules.attention.ulysses import all_gather_sp_with_grad_reduce
 from ..modules.moe.config_converter import get_base_moe_config
 from ..modules.moe.experts import GroupedMLP
 from ..modules.moe.moe_layer import MoEConfig, MoELayer, MoESubmodules
@@ -354,6 +357,20 @@ def select_candidate_blocks_packed(
 # ---------------------------------------------------------------------------
 # Compressor and indexer.
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SequenceParallelContext:
+    group: ProcessGroup | None
+    size: int
+    rank: int
+
+    def gather(self, rows: torch.Tensor) -> torch.Tensor:
+        return all_gather_sp_with_grad_reduce(rows, dim=1, sp_group=self.group, sp_size=self.size)
+
+    def span(self, local_width: int) -> slice:
+        start = self.rank * local_width
+        return slice(start, start + local_width)
 
 
 def compress_packed_kv(
