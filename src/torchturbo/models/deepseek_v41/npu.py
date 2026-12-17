@@ -1,6 +1,8 @@
 """Optional Ascend training kernels scoped to DeepSeek V4.1."""
 
+import os
 from collections.abc import Collection
+from functools import partial
 from types import MethodType, ModuleType
 
 import torch
@@ -10,12 +12,14 @@ from ...ops import get_ops, ops
 from ...runtime import get_device_runtime
 from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
+    DeepseekV41Compressor,
     DeepseekV41DecoderLayer,
     DeepseekV41Expert,
     DeepseekV41GroupedMLP,
     DeepseekV41RMSNorm,
     HcPost,
 )
+from .packed_metadata import metadata_from_segments
 
 
 DISPATCH_FUSIONS = {
@@ -191,3 +195,83 @@ def install_fused_ops(model: torch.nn.Module, enabled: Collection[str]) -> None:
                 module._activate = MethodType(_fused_shared_activation, module)
             if isinstance(module, DeepseekV41GroupedMLP):
                 module.activation_func_with_probs = MethodType(_fused_grouped_activation, module)
+
+
+# CANN CSA2 compressor
+
+_BLOCK_SIZE = 128
+
+
+def _block_table(lengths: list[int], ratio: int) -> tuple[torch.Tensor, int]:
+    # Follow the PR82 CANN prefill layout. The vendor kernel needs scratch
+    # pages around the initial and final complete pooling blocks.
+    width = (max(lengths) + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+    table = torch.zeros(len(lengths), width, dtype=torch.int32)
+    next_page = 1
+    capacity = table.numel()
+    for segment, length in enumerate(lengths):
+        read_end = min(ratio, length)
+        write_start = max(length // ratio * ratio - ratio, 0)
+        write_end = length
+        for start, end in ((0, read_end), (write_start, write_end)):
+            for column in range(start // _BLOCK_SIZE, (end - 1) // _BLOCK_SIZE + 1):
+                if next_page < capacity and table[segment, column] == 0:
+                    table[segment, column] = next_page
+                    next_page += 1
+    return table, next_page
+
+
+def compress_cann(kernel, x, wkv, wgate, norm, boundaries, num_blocks, head_dim, eps):
+    """Return the compact BF16 pre-RoPE latent, using the vendor autograd pair."""
+    from torch_npu import npu_rms_norm
+
+    ratio = 2
+    table, num_pages = _block_table(boundaries.diff().tolist(), ratio)
+    state = x.new_zeros((num_pages, _BLOCK_SIZE, 2 * head_dim), dtype=torch.float32)
+    ape = x.new_zeros((ratio, head_dim), dtype=torch.float32)
+    latent = kernel(
+        x, wkv.to(torch.bfloat16).contiguous(), wgate.to(torch.bfloat16).contiguous(),
+        state, ape, ratio, state_block_table=table.to(x.device),
+        cu_seqlens=boundaries.to(x.device), seqused=None, start_pos=None, coff=1, cache_mode=1,
+    )
+    return npu_rms_norm(latent[:num_blocks], norm.float().contiguous(), eps)[0]
+
+
+def select_compressor(hidden_size: int):
+    """Return a CANN forward when its training shape and dependency are supported."""
+    disabled = os.environ.get("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", "").lower() in ("1", "true", "yes")
+    if disabled or not 1024 <= hidden_size <= 10240 or hidden_size % 512:
+        return None
+    try:
+        from cann_ops_transformer import compressor
+        from torch_npu import npu_rms_norm
+    except (ImportError, OSError):
+        return None
+    if not callable(compressor) or not callable(npu_rms_norm):
+        return None
+    return partial(compress_csa2, cann=compressor)
+
+
+def compress_csa2(
+    self: DeepseekV41Compressor,
+    x: torch.Tensor,
+    attention_mask: torch.Tensor,
+    position_ids: torch.Tensor,
+    *,
+    cann,
+) -> torch.Tensor:
+    """Emit pre-RoPE BF16 complete blocks in global packed order."""
+    if self.compress_ratio != 2 or x.dtype != torch.bfloat16 or x.size(0) != 1:
+        raise ValueError("Fused CSA2 compressor requires a packed BF16 row and compression ratio 2.")
+    # The vendor kernel expects the validated packed prefix. Build its metadata
+    # on the host, avoiding device index-selection immediately before the call.
+    boundaries = metadata_from_segments(attention_mask.cpu()).cu_seqlens
+    num_blocks = int((boundaries.diff() // 2).sum())
+    if num_blocks == 0:
+        return DeepseekV41Compressor.forward(self, x, attention_mask, position_ids)
+    valid_tokens = int(boundaries[-1])
+    tokens = x[0, :valid_tokens].contiguous()
+    return compress_cann(
+        cann, tokens, self.wkv.weight, self.wgate.weight, self.norm.weight,
+        boundaries, num_blocks, self.head_dim, self.norm.variance_epsilon,
+    ).unsqueeze(0)

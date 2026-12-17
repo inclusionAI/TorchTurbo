@@ -1,7 +1,10 @@
 """Packed sample, compression block and query metadata for DeepSeek V4.1."""
 
+from dataclasses import dataclass
+
 import torch
 
+from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
 from ...utils.functools import cache
 
 
@@ -122,3 +125,34 @@ def _segment_spans(
     ids = row[starts]
     positive = ids > 0
     return starts[positive], ends[positive], ids[positive]
+
+
+@dataclass(frozen=True)
+class PackedAttentionMetadata:
+    """Forward-local metadata. Global boundaries exclude the alignment tail."""
+
+    cu_seqlens: torch.Tensor
+    segment_ids: torch.Tensor
+    position_ids: torch.Tensor
+
+    @classmethod
+    def from_boundaries(cls, cu_seqlens: torch.Tensor, width: int) -> "PackedAttentionMetadata":
+        if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or cu_seqlens.dtype != torch.int32:
+            raise ValueError("Packed boundaries must be one-dimensional int32 with at least two entries.")
+        if cu_seqlens[0] != 0 or cu_seqlens[-1] > width or torch.any(cu_seqlens[1:] <= cu_seqlens[:-1]):
+            raise ValueError("Packed boundaries must increase from zero within the token row.")
+        segments = cu_seqlens_to_segment_ids(cu_seqlens, width)
+        tokens = torch.arange(width, device=cu_seqlens.device)
+        positions = tokens - cu_seqlens[(segments - 1).clamp_min(0)]
+        return cls(cu_seqlens, segments, positions.masked_fill(segments == 0, 0))
+
+def metadata_from_segments(segments: torch.Tensor) -> PackedAttentionMetadata:
+    """Rebuild forward-local metadata from the validated packed input mask."""
+    ids, lengths = torch.unique_consecutive(segments[0], return_counts=True)
+    lengths = lengths[ids > 0].to(torch.int32)
+    cu = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+    if lengths.numel() == 0:
+        # The attention boundary accepts a physical placeholder row. Engine
+        # SFT input validation still requires at least one packed sample.
+        return PackedAttentionMetadata(cu, segments, torch.zeros_like(segments, dtype=torch.long))
+    return PackedAttentionMetadata.from_boundaries(cu, segments.size(-1))
