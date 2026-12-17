@@ -117,7 +117,7 @@ def test_cuda_profiler_creates_snapshot_parent_directory(tmp_path):
     assert Path(dumped_paths[0]).name == "rank0.pickle"
 
 
-def test_dcp_map_optim_state_keeps_param_groups_ep_free():
+def test_dcp_map_optim_state_leaves_param_groups_untouched():
     from torchturbo.engine.backends.fsdp2.checkpoint.dcp import DcpCheckpoint
 
     live_fqn = "model.layers.1.mlp.experts.fc1_linear.weight"
@@ -130,25 +130,15 @@ def test_dcp_map_optim_state_keeps_param_groups_ep_free():
     stamped_r0 = DcpCheckpoint._map_optim_state(live_optim, save_names_rank0)
     stamped_r1 = DcpCheckpoint._map_optim_state(live_optim, save_names_rank1)
 
-    # State keys stay per-EP-rank, while global param_groups have no ::ep suffix and match across ranks.
+    # State keys stay per-EP-rank, while global param_groups pass through unchanged across ranks.
     assert "model.layers.1.mlp.experts.weight1::ep0" in stamped_r0["state"]
     assert "model.layers.1.mlp.experts.weight1::ep1" in stamped_r1["state"]
     assert stamped_r0["param_groups"] == stamped_r1["param_groups"]
-    assert stamped_r0["param_groups"][0]["params"] == ["model.layers.1.mlp.experts.weight1"]
+    assert stamped_r0["param_groups"][0]["params"] == [live_fqn]
 
-    # Round-trip load on rank 0 (including backward-compat with a legacy ::ep1 param_groups entry).
-    current_names_r0 = {
-        "model.layers.1.mlp.experts.weight1::ep0": live_fqn,
-        "model.layers.1.mlp.experts.weight1": live_fqn,
-    }
+    # Round-trip load on rank 0 restores live state key and preserves param_groups unchanged.
+    current_names_r0 = {"model.layers.1.mlp.experts.weight1::ep0": live_fqn}
     restored = DcpCheckpoint._map_optim_state(stamped_r0, current_names_r0)
     assert live_fqn in restored["state"]
     assert restored["param_groups"][0]["params"] == [live_fqn]
     assert restored["param_groups"][0]["betas"] == (0.9, 0.95)
-
-    legacy = {
-        "state": stamped_r0["state"],
-        "param_groups": [{"lr": 1e-7, "params": ["model.layers.1.mlp.experts.weight1::ep1"]}],
-    }
-    restored_legacy = DcpCheckpoint._map_optim_state(legacy, current_names_r0)
-    assert restored_legacy["param_groups"][0]["params"] == [live_fqn]

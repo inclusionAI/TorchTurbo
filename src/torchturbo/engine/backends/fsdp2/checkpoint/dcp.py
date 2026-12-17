@@ -107,9 +107,8 @@ class DcpCheckpoint:
                     names[fqn] = names[state_fqn] = disk_fqn
         return names
 
-    @classmethod
-    def _strip_fqn(cls, fqn: str) -> str:
-        idx = fqn.find(cls._EP_SUFFIX)
+    def _strip_fqn(self, fqn: str) -> str:
+        idx = fqn.find(self._EP_SUFFIX)
         return fqn[:idx] if idx != -1 else fqn
 
     def _validate_ep_size(
@@ -142,20 +141,10 @@ class DcpCheckpoint:
                 f"{sorted(expected_ranks)}."
             )
 
-    @classmethod
-    def _map_optim_state(cls, optim_state: dict, names: dict[str, str]) -> dict:
+    @staticmethod
+    def _map_optim_state(optim_state: dict, names: dict[str, str]) -> dict:
         state = {names.get(fqn, fqn): value for fqn, value in optim_state.get("state", {}).items()}
-        groups = []
-        for group in optim_state.get("param_groups", []):
-            group = dict(group)
-            # param_groups holds global hyperparameters and FQNs deduplicated by DCP across ranks;
-            # never attach per-rank ::ep<rank> suffixes to group["params"].
-            group["params"] = [
-                cls._strip_fqn(names.get(cls._strip_fqn(fqn), fqn))
-                for fqn in group.get("params", [])
-            ]
-            groups.append(group)
-        return {"state": state, "param_groups": groups}
+        return {"state": state, "param_groups": optim_state.get("param_groups", [])}
 
     # ------------------------------------------------------------------ #
     # Model state.
@@ -436,16 +425,15 @@ class DcpCheckpoint:
         stamped["state"] = {
             fqn: state for fqn, state in stamped["state"].items() if fqn in saved_fqns
         }
+        current_names = {
+            names.get(fqn, fqn): fqn
+            for group in optim_state["param_groups"]
+            for fqn in group["params"]
+        }
         start = time.perf_counter()
         dcp.load({_OPTIMIZER_KEY: stamped}, checkpoint_id=dcp_dir)
         # Unused parameters legitimately have no state. The native setter
         # replaces the optimizer state, removing any initialized placeholders.
-        current_names: dict[str, str] = {}
-        for group in optim_state["param_groups"]:
-            for fqn in group["params"]:
-                disk_fqn = names.get(fqn, fqn)
-                current_names[disk_fqn] = fqn
-                current_names[self._strip_fqn(disk_fqn)] = fqn
         set_optimizer_state_dict(
             model,
             optimizers,
