@@ -1,7 +1,6 @@
 """MoE probability placement preserves model outputs, gradients, and wire dtype."""
 
 import copy
-import importlib
 import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -18,21 +17,12 @@ from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
-from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
-from torchturbo.runtime.cpu import CpuRuntime
 
 
 @pytest.fixture(autouse=True)
-def cpu_dispatch(monkeypatch):
-    runtime = CpuRuntime()
-    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
-    monkeypatch.setattr(
-        importlib.import_module("torchturbo.runtime.runtime"), "_SELECTED_RUNTIME", runtime,
-    )
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
-    get_or_create_ops(device_runtime=runtime, default_policy=OpPolicy.NATIVE)
+def cpu_dispatch(cpu_dispatch_base):
+    """Shared native-CPU dispatcher setup (see tests/models/conftest.py)."""
 
 
 def _layer(*, on_input, use_lora=False, dtype=torch.float32):
