@@ -40,9 +40,9 @@ class NpuPlanVirtualExpertRoutes(OpImpl):
         ep_size, num_experts = workspace.gathered_counts.shape
         if ep_size == 1:
             copies = torch.full(
-                (1, num_experts), -1, dtype=torch.int64, device=top_indices.device,
+                (1, num_experts), -1, dtype=torch.int32, device=top_indices.device,
             )
-            return top_indices.to(torch.int64), copies
+            return top_indices.to(torch.int32), copies
 
         from ._kernels.virtual_expert_planner import launch_virtual_expert_planner
 
