@@ -95,6 +95,19 @@ def test_parse_torchturbo_args_use_deterministic_algorithms():
     assert disabled_args.config_overrides == {"tt_use_deterministic_algorithms": False}
 
 
+def test_parse_routing_replay_mode():
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    flag = "--tt_moe_routing_replay_mode"
+    defaults, _ = parse_torchturbo_args([])
+    assert defaults.moe_routing_replay_mode == "disabled"
+    assert flag[2:] not in defaults.config_overrides
+    args, _ = parse_torchturbo_args([flag, "replace"])
+    assert args.moe_routing_replay_mode == "replace"
+    with pytest.raises(SystemExit):
+        parse_torchturbo_args([flag, "observe"])
+
+
 def test_parse_torchturbo_args_moe_aux_loss():
     from torchturbo.engine.args import parse_torchturbo_args
     from torchturbo.engine.config import build_from_args

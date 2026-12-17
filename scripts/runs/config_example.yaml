@@ -119,6 +119,8 @@ engine_config:
   moe:
     aux_loss_coeff: 0.0
     z_loss_coeff: 0.0
+    # Packed RL rollout routes: disabled or replace.
+    routing_replay_mode: disabled
     # alltoall (default) or flex.
     token_dispatcher: alltoall
     # Replicate hot experts across EP ranks when token_dispatcher is flex.

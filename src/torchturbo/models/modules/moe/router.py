@@ -19,6 +19,7 @@ from .moe_utils import (
     mask_padding_tokens,
     z_loss_func,
 )
+from .router_replay import RouterReplay
 from .utils import topk_softmax_with_capacity
 
 
@@ -117,6 +118,7 @@ class TopKRouter(Router):
         self.score_function = self.config.moe_router_score_function
         self.input_jitter = None
         self.layer_number = layer_number
+        self.router_replay: RouterReplay | None = None
         self.sp_group = sp_group
         self._metrics = None
         self.use_hash_routing = self._is_hash_routing_layer()
@@ -294,16 +296,12 @@ class TopKRouter(Router):
                 otherwise.
             expert_indices (torch.Tensor): Selected expert IDs shaped [num_tokens, topk].
         """
-        seq_length, bsz = logits.shape[:2]
         logits = logits.view(-1, self.config.num_moe_experts)
         input_ids = input_ids.view(-1) if input_ids is not None else None
-        if self.use_hash_routing and input_ids is None:
-            raise ValueError("Hash routing requires input_ids.")
 
         logits = self.apply_z_loss(logits, padding_mask=padding_mask)
 
         if self.routing_type == "none":
-            # A naive top-k routing without load balancing
             probs, routing_map, expert_indices = topk_softmax_with_capacity(
                 logits,
                 self.topk,
@@ -314,9 +312,10 @@ class TopKRouter(Router):
                 score_function=self.score_function,
                 expert_bias=self.expert_bias,
                 use_hash_routing=self.use_hash_routing,
-                hash_table=getattr(self, "tid2eid", None),
+                hash_table=self.tid2eid if self.use_hash_routing else None,
                 input_ids=input_ids,
                 compact_output=self.config.moe_virtual_expert_load_balance,
+                router_replay=self.router_replay,
             )
         else:
             raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")
@@ -378,7 +377,7 @@ class TopKRouter(Router):
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(
-            logits, input_ids, padding_mask, accumulate_tokens_per_expert
+            logits, input_ids, padding_mask, accumulate_tokens_per_expert,
         )
 
         return probs, routing_map, expert_indices, logits

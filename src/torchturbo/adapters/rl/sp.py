@@ -9,6 +9,7 @@ import torch.distributed as dist
 
 from torchturbo.models.modules.attention.ulysses import (
     all_gather_sp_with_grad_reduce,
+    slice_input_tensor,
 )
 
 from .packed import shifted_packed_tensor
@@ -16,6 +17,36 @@ from .packed import shifted_packed_tensor
 
 def _sp_group_and_size(sp_info: dict[str, Any]) -> tuple[dist.ProcessGroup | None, int]:
     return sp_info.get("sp_group"), int(sp_info.get("sp_size", 1))
+
+
+def pad_and_slice_replay_expert_ids(
+    ids: torch.Tensor,
+    num_tokens: int,
+    padded_tokens: int,
+    sp_info: dict[str, Any],
+) -> torch.Tensor:
+    """Align unshifted routes with the backend's padded decoder input."""
+    if not isinstance(ids, torch.Tensor):
+        raise TypeError("rollout_expert_ids must be a tensor")
+    # A singleton batch may wrap either [T, L, K] or [T, L*K].
+    if ids.ndim == 4 and ids.size(0) == 1:
+        ids = ids.squeeze(0)
+    elif ids.ndim == 3 and ids.size(0) == 1 and ids.size(1) == num_tokens:
+        ids = ids.squeeze(0)
+    if ids.ndim not in (2, 3) or ids.size(0) != num_tokens or padded_tokens < num_tokens:
+        raise ValueError(
+            f"rollout_expert_ids shape {tuple(ids.shape)} does not match "
+            f"{num_tokens} input tokens and {padded_tokens} padded tokens"
+        )
+    if ids.dtype == torch.uint8:
+        ids = ids.to(torch.int16)
+    if padded_tokens > num_tokens:
+        tail = ids.new_full((padded_tokens - num_tokens, *ids.shape[1:]), -1)
+        ids = torch.cat((ids, tail), dim=0)
+    group, size = _sp_group_and_size(sp_info)
+    if size == 1:
+        return ids
+    return slice_input_tensor(ids, dim=0, group=group, rank=sp_info["sp_rank"])
 
 
 def sp_gather_and_unpad(

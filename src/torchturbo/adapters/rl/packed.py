@@ -77,12 +77,14 @@ def prepare_packed_mb_inputs(mb_item: Any) -> tuple[dict[str, Any], dict[str, An
     pad_length = inputs.pop("_pad_length", 0)
     sp_pad_size = inputs.pop("_sp_pad_size", 0)
     input_ids_rolled = inputs.pop("_input_ids_rolled", None)
+    rollout_expert_ids = inputs.pop("rollout_expert_ids", None)
 
     ctx = {
         "model_inputs": inputs,
         "mb_input": get_packed_mb_orig(mb_item),
         "pad_length": pad_length,
         "sp_pad_size": sp_pad_size,
+        "rollout_expert_ids": rollout_expert_ids,
     }
     if input_ids_rolled is not None:
         ctx["mb_input"]["_input_ids_rolled"] = input_ids_rolled

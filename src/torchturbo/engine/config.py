@@ -46,6 +46,13 @@ class DistributedBackend(str, Enum):
     # MEGATRON = "megatron"
 
 
+class RoutingReplayMode(str, Enum):
+    """How packed RL consumes rollout expert selections."""
+
+    DISABLED = "disabled"
+    REPLACE = "replace"
+
+
 class ParameterGroup(str, Enum):
     """Semantic model parameter groups understood by engine policies."""
 
@@ -487,8 +494,10 @@ class MoEConfig:
     """Expert token dispatcher type: alltoall or flex."""
     virtual_expert_load_balance: bool = False
     """Replicate hot experts across EP ranks under the flex dispatcher."""
+    routing_replay_mode: RoutingReplayMode = RoutingReplayMode.DISABLED
 
     def __post_init__(self) -> None:
+        self.routing_replay_mode = RoutingReplayMode(self.routing_replay_mode)
         if isinstance(self.virtual_expert_load_balance, str):
             self.virtual_expert_load_balance = string_to_bool(
                 self.virtual_expert_load_balance
@@ -1341,6 +1350,7 @@ def _build_moe_config(fields: Mapping[str, Any]) -> MoEConfig:
         aux_loss_coeff=float(moe_d.get("aux_loss_coeff", 0.0)),
         z_loss_coeff=float(moe_d.get("z_loss_coeff", 0.0)),
         token_dispatcher=moe_d.get("token_dispatcher", "alltoall"),
+        routing_replay_mode=moe_d.get("routing_replay_mode", RoutingReplayMode.DISABLED),
         virtual_expert_load_balance=string_to_bool(
             moe_d.get("virtual_expert_load_balance", False)
         ),

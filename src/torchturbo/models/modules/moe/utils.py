@@ -14,6 +14,8 @@ import torch
 
 from torchturbo.runtime import get_device_runtime
 
+from .router_replay import RouterReplay
+
 
 def slice_tensor_for_ep_rank(tensor, ep_rank, ep_world_size):
     assert ep_world_size > 0, "must be"
@@ -137,6 +139,8 @@ def topk_softmax_with_capacity(
     hash_table: Optional[torch.Tensor] = None,
     input_ids: Optional[torch.Tensor] = None,
     compact_output: bool = False,
+    *,
+    router_replay: RouterReplay | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select fixed-top-k experts and compute their routing probabilities.
     Args:
@@ -149,6 +153,7 @@ def topk_softmax_with_capacity(
         score_function (str): "softmax", "sigmoid", or "sqrtsoftplus".
         expert_bias (torch.Tensor): The bias added to logits for expert routing.
         compact_output (bool): Return weights and routes in top-k column order.
+        router_replay: Validated local expert selections and missing row indices.
 
     Returns:
         Routing weights, assignment map, and selected expert IDs in top-k order.
@@ -158,66 +163,57 @@ def topk_softmax_with_capacity(
     assert (
         logits.dim() == 2
     ), f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
-    num_tokens, num_experts = logits.shape
+    if score_function == "softmax":
+        scores = torch.softmax(logits, dim=-1, dtype=torch.float32) if use_pre_softmax else logits
+    elif score_function == "sigmoid":
+        scores = torch.sigmoid(logits.float())
+    elif score_function == "sqrtsoftplus":
+        scores = torch.nn.functional.softplus(logits.float()).sqrt()
+    else:
+        raise ValueError(f"Invalid score_function: {score_function}")
 
-    def compute_topk(scores, topk, num_groups=None, group_topk=None):
+    def dynamic_topk(rows: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.Tensor]:
+        if use_hash_routing:
+            if input_ids is None:
+                raise ValueError("Hash routing requires input_ids.")
+            if hash_table is None:
+                raise ValueError("Hash routing requires a hash table.")
+            tokens = input_ids if rows is None else input_ids.index_select(0, rows)
+            return None, hash_table[tokens].long()
+
+        candidates = scores if rows is None else scores.index_select(0, rows)
+        biased = expert_bias is not None and (score_function != "softmax" or use_pre_softmax)
+        if biased:
+            candidates = candidates + expert_bias.float()
         if group_topk:
-            return group_limited_topk(
-                scores=scores,
+            values, indices = group_limited_topk(
+                scores=candidates,
                 topk=topk,
-                num_tokens=num_tokens,
-                num_experts=num_experts,
+                num_tokens=candidates.size(0),
+                num_experts=candidates.size(1),
                 num_groups=num_groups,
                 group_topk=group_topk,
             )
         else:
-            return torch.topk(scores, k=topk, dim=1)
+            values, indices = torch.topk(candidates, k=topk, dim=1)
+        # Bias affects selection only. Gather weights from the original scores.
+        return (None if biased else values), indices
 
-    if score_function == "softmax":
-        if use_hash_routing:
-            assert (
-                hash_table is not None and input_ids is not None
-            ), "Hash routing requires hash_table and input_ids."
-            top_indices = hash_table[input_ids]
-        if use_pre_softmax:
-            scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-            if use_hash_routing:
-                probs = torch.gather(scores, dim=1, index=top_indices)
-            elif expert_bias is not None:
-                # Some model adapters use bias only for softmax expert selection.
-                _, top_indices = compute_topk(scores + expert_bias.float(), topk, num_groups, group_topk)
-                probs = torch.gather(scores, dim=1, index=top_indices)
-            else:
-                probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
-        else:
-            if use_hash_routing:
-                top_scores = torch.gather(logits, dim=1, index=top_indices)
-            else:
-                top_scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
-            probs = torch.softmax(top_scores, dim=-1, dtype=torch.float32)
-    elif score_function in ("sigmoid", "sqrtsoftplus"):
-        if score_function == "sigmoid":
-            scores = torch.sigmoid(logits.float())
-        else:
-            scores = torch.nn.functional.softplus(logits.float()).sqrt()
-
-        if use_hash_routing:
-            assert (
-                hash_table is not None and input_ids is not None
-            ), "Hash routing requires hash_table and input_ids."
-            top_indices = hash_table[input_ids]
-            scores = torch.gather(scores, dim=1, index=top_indices)
-        elif expert_bias is not None:
-            scores_for_routing = scores + expert_bias.float()
-            _, top_indices = compute_topk(
-                scores_for_routing, topk, num_groups, group_topk
-            )
-            scores = torch.gather(scores, dim=1, index=top_indices)
-        else:
-            scores, top_indices = compute_topk(scores, topk, num_groups, group_topk)
-        probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
+    if router_replay is None:
+        selected, top_indices = dynamic_topk(None)
     else:
-        raise ValueError(f"Invalid score_function: {score_function}")
+        selected, top_indices = router_replay.get_replay_topk(scores, topk, dynamic_topk)
+
+    # Gather current-model scores only after the final logical IDs are known.
+    if selected is None:
+        selected = scores.gather(1, top_indices)
+    del scores
+    if score_function == "softmax":
+        probs = selected if use_pre_softmax else torch.softmax(selected, dim=-1, dtype=torch.float32)
+    elif topk > 1:
+        probs = selected / (selected.sum(dim=-1, keepdim=True) + 1e-20)
+    else:
+        probs = selected
 
     if scaling_factor:
         probs = probs * scaling_factor

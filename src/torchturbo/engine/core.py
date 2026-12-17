@@ -7,6 +7,7 @@ import json
 import os
 import socket
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
 import math
@@ -25,6 +26,7 @@ from .config import EngineConfig, FreezePolicy
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
+from .routing_replay import ValidatedReplay, validate_replay_batch
 from .utils import has_meta_tensor, match_fqn, strip_peft_prefix
 from torchturbo.adapters.rl.packed import (
     gather_logprobs_entropy,
@@ -1217,6 +1219,7 @@ class TorchTurboEngine:
         """
 
         input_ids = mb["input_ids"]
+        rollout_expert_ids = mb.get("rollout_expert_ids")
         total_len = input_ids.shape[0]
         cu_seqlens = mb["cu_seqlens"]
 
@@ -1238,11 +1241,20 @@ class TorchTurboEngine:
             "max_length_k": max_seqlen,
             "_pad_length": 0,
         }
+        if rollout_expert_ids is not None:
+            # Preserve the original token prefix even if a hook edits its input in place.
+            result["input_ids"] = result["input_ids"].clone()
         result = self.model.on_prepare_inputs(result, source_inputs=mb)
         result = self.backend.prepare_inputs(self.model, result)
         result["_sp_pad_size"] = result["input_ids"].size(-1) - total_len
 
         sp_info = self.get_sp_info()
+        if rollout_expert_ids is not None:
+            from torchturbo.adapters.rl.sp import pad_and_slice_replay_expert_ids
+
+            result["rollout_expert_ids"] = pad_and_slice_replay_expert_ids(
+                rollout_expert_ids, total_len, result["input_ids"].size(-1), sp_info
+            )
         if sp_info["sp_size"] > 1:
             from torchturbo.models.modules.attention.ulysses import slice_input_tensor
 
@@ -1257,6 +1269,31 @@ class TorchTurboEngine:
                 rank=sp_info["sp_rank"],
             ).squeeze(0)
         return result
+
+    @contextmanager
+    def _prepare_rl_moe_runtime(
+        self,
+        ctx: dict[str, Any],
+        replay: ValidatedReplay | None,
+    ) -> Iterator[None]:
+        """Scope validated routes to one forward and all its backward recomputations."""
+        if replay is None:
+            yield
+            return
+
+        from ..models.modules.moe.router_replay import RouterReplay
+
+        ctx["rollout_expert_ids"] = replay.ids
+        previous = [(layer, layer._runtime_inputs) for layer in replay.layers]
+        try:
+            for layer, runtime in previous:
+                indices = replay.ids[:, layer.layer_number, :]
+                router_replay = RouterReplay(indices, replay.missing_rows)
+                layer.set_runtime_inputs(dataclasses.replace(runtime, router_replay=router_replay))
+            yield
+        finally:
+            for layer, runtime in previous:
+                layer.set_runtime_inputs(runtime)
 
     def forward_backward_batch(
         self,
@@ -1281,6 +1318,9 @@ class TorchTurboEngine:
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before forward_backward_batch().")
 
+        replays = validate_replay_batch(
+            self.model, mb_list, self.config.moe.routing_replay_mode, self.get_sp_info()["sp_size"]
+        )
         mb_weights = [
             loss_weight_fn(get_packed_mb_orig(mb_item)).detach()
             for mb_item in mb_list
@@ -1290,46 +1330,47 @@ class TorchTurboEngine:
 
         for mb_idx, mb_item in enumerate(mb_list):
             inputs, ctx = prepare_packed_mb_inputs(mb_item)
-            outputs = self._forward_microbatch(inputs)
-            logits = self._get_main_logits(outputs)
+            with self._prepare_rl_moe_runtime(ctx, replays[mb_idx]):
+                outputs = self._forward_microbatch(inputs)
+                logits = self._get_main_logits(outputs)
 
-            if process_fn is None:
-                logprobs, entropy = (
-                    self._compute_logrobs_and_entropy(
-                        logits,
-                        ctx,
-                        temperature=temperature,
-                        grad_scaler=True,
+                if process_fn is None:
+                    logprobs, entropy = (
+                        self._compute_logrobs_and_entropy(
+                            logits,
+                            ctx,
+                            temperature=temperature,
+                            grad_scaler=True,
+                        )
                     )
-                )
-                loss = loss_fn(
-                    logprobs=logprobs,
-                    entropy=entropy,
-                    mb_input=ctx["mb_input"],
-                )
-            else:
-                loss = process_fn(logits, ctx, loss_fn)
-
-            scaled_policy_loss = self._scale_loss(
-                loss,
-                mb_weights[mb_idx],
-                total_loss_weight,
-                loss_multiplier,
-            )
-            total_loss = scaled_policy_loss
-
-            if not forward_only and auxiliary_loss_fn is not None:
-                auxiliary_loss = auxiliary_loss_fn(outputs, ctx, loss_multiplier)
-                total_loss = total_loss + auxiliary_loss
-
-            if not forward_only:
-                if mb_idx == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
-                    logger.info_rank0(
-                        "packed mb[%d] before backward, loss=%.6f",
-                        mb_idx,
-                        total_loss.item(),
+                    loss = loss_fn(
+                        logprobs=logprobs,
+                        entropy=entropy,
+                        mb_input=ctx["mb_input"],
                     )
-                self._backward_loss(total_loss)
+                else:
+                    loss = process_fn(logits, ctx, loss_fn)
+
+                scaled_policy_loss = self._scale_loss(
+                    loss,
+                    mb_weights[mb_idx],
+                    total_loss_weight,
+                    loss_multiplier,
+                )
+                total_loss = scaled_policy_loss
+
+                if not forward_only and auxiliary_loss_fn is not None:
+                    auxiliary_loss = auxiliary_loss_fn(outputs, ctx, loss_multiplier)
+                    total_loss = total_loss + auxiliary_loss
+
+                if not forward_only:
+                    if mb_idx == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
+                        logger.info_rank0(
+                            "packed mb[%d] before backward, loss=%.6f",
+                            mb_idx,
+                            total_loss.item(),
+                        )
+                    self._backward_loss(total_loss)
 
     @torch.no_grad()
     def compute_logprobs(
@@ -1343,18 +1384,22 @@ class TorchTurboEngine:
         if self.model is None:
             raise RuntimeError("Call engine.prepare_model() before compute_logprobs().")
 
+        replays = validate_replay_batch(
+            self.model, mb_list, self.config.moe.routing_replay_mode, self.get_sp_info()["sp_size"]
+        )
         all_logprobs = []
-        for mb_item in mb_list:
+        for mb_item, replay in zip(mb_list, replays, strict=True):
             inputs, ctx = prepare_packed_mb_inputs(mb_item)
-            outputs = self._forward_microbatch(inputs)
-            logits = self._get_main_logits(outputs)
-            logprobs, _ = self._compute_logrobs_and_entropy(
-                logits,
-                ctx,
-                temperature=temperature,
-                grad_scaler=False,
-            )
-            all_logprobs.append(logprobs.cpu())
+            with self._prepare_rl_moe_runtime(ctx, replay):
+                outputs = self._forward_microbatch(inputs)
+                logits = self._get_main_logits(outputs)
+                logprobs, _ = self._compute_logrobs_and_entropy(
+                    logits,
+                    ctx,
+                    temperature=temperature,
+                    grad_scaler=False,
+                )
+                all_logprobs.append(logprobs.cpu())
         return torch.cat(all_logprobs, dim=0)
 
     def _forward_microbatch(self, inputs: dict[str, Any]) -> Any:

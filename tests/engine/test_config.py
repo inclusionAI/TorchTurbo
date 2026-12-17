@@ -8,6 +8,16 @@ import pytest
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
 
+def test_routing_replay_config():
+    from torchturbo.engine.config import EngineConfig, RoutingReplayMode
+
+    assert EngineConfig().moe.routing_replay_mode is RoutingReplayMode.DISABLED
+    cfg = EngineConfig.from_dict({"moe": {"routing_replay_mode": "replace"}})
+    assert cfg.moe.routing_replay_mode is RoutingReplayMode.REPLACE
+    with pytest.raises(ValueError):
+        EngineConfig.from_dict({"moe": {"routing_replay_mode": "observe"}})
+
+
 def test_engine_config_env_injects_gradient_checkpointing(monkeypatch):
     from torchturbo.engine.args import TorchTurboArgs
     from torchturbo.engine.config import build_from_args

@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 from torch import nn
 
 from torchturbo.adapters.rl.sp import sp_gather_and_unpad
+from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.core import TorchTurboEngine
 
 _HAS_GLOO = dist.is_available() and dist.is_gloo_available()
@@ -206,6 +207,7 @@ def _distributed_worker(
         )
 
         engine = object.__new__(TorchTurboEngine)
+        engine.config = EngineConfig()
         engine.model = _ToySPLM(vocab_size, hidden_size)
         engine.model.load_state_dict(base_state)
         engine.get_sp_info = lambda: {

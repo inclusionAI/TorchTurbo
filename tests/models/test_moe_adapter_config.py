@@ -38,6 +38,7 @@ import torchturbo.runtime.runtime as runtime_module
 
 def _adapter_cases():
     common = SimpleNamespace(
+        num_hidden_layers=4,
         hidden_size=4, moe_intermediate_size=4, num_experts=4,
         n_routed_experts=4, num_experts_per_tok=2, n_group=1, topk_group=1,
         routed_scaling_factor=1.0, scoring_func="sigmoid", router_dtype="fp32",
@@ -75,6 +76,25 @@ def _original_block(name, config):
     block.gate = nn.Identity()
     block.layer_idx = 0
     return block
+
+
+@pytest.mark.parametrize("index", [2, 4])
+def test_replay_preserves_absolute_layer_numbers(monkeypatch, index):
+    def capture(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr("torchturbo.models.bailing_hybrid.parallel_plan.MoELayer", capture)
+    monkeypatch.setattr("torchturbo.models.deepseek_v4.parallel_plan.MoELayer", capture)
+    for name, config, replace, _ in _adapter_cases():
+        if name not in ("bailing", "bailing_vl", "deepseek_v4"):
+            continue
+        original = _original_block(name, config)
+        original.layer_idx = index
+        layer = replace(
+            original, config, {"sp_group": None}, {"ep_group": None, "ep_size": 1},
+            MoESubmodules(), EngineConfig(),
+        )
+        assert layer.layer_number == index
 
 
 @pytest.mark.parametrize("virtual", [False, True], ids=["flex", "moonep"])

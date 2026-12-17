@@ -754,6 +754,7 @@ class TestEngineSetup:
         class RuntimeMoELayer(BaseMoELayer):
             def __init__(self):
                 nn.Module.__init__(self)
+                self.router = None
                 self._runtime_inputs = MoERuntimeInputs()
 
             def forward(self, hidden_states, input_ids=None):
@@ -852,6 +853,7 @@ class TestEngineSetup:
         class RuntimeMoELayer(BaseMoELayer):
             def __init__(self):
                 nn.Module.__init__(self)
+                self.router = None
 
             def forward(self, hidden_states, input_ids=None):
                 return hidden_states
@@ -909,6 +911,7 @@ class TestEngineSetup:
 
     def test_forward_backward_batch_runs_forward_and_backward(self):
         engine = object.__new__(TorchTurboEngine)
+        engine.config = EngineConfig()
         engine.model = TinyLogitsModel()
         engine.get_sp_info = lambda: {"sp_size": 1}
         engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
@@ -937,6 +940,7 @@ class TestEngineSetup:
 
     def test_forward_backward_batch_forward_only_skips_backward(self):
         engine = object.__new__(TorchTurboEngine)
+        engine.config = EngineConfig()
         engine.model = TinyLogitsModel()
         engine.get_sp_info = lambda: {"sp_size": 1}
         engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
@@ -1084,6 +1088,7 @@ class TestEngineSetup:
         ]:
             ref_grads, ref_norm = _run_reference(mode)
             engine = object.__new__(TorchTurboEngine)
+            engine.config = EngineConfig()
             engine.model = _PackedLM()
             engine.model.load_state_dict(base_state)
             engine.get_sp_info = lambda: {"sp_size": 1}
@@ -1118,6 +1123,7 @@ class TestEngineSetup:
 
         # Zero weights (e.g. empty/placeholder batch) produce finite zero grad.
         engine_zero = object.__new__(TorchTurboEngine)
+        engine_zero.config = EngineConfig()
         engine_zero.model = TinyLogitsModel()
         engine_zero.get_sp_info = lambda: {"sp_size": 1}
         engine_zero.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
@@ -1133,6 +1139,7 @@ class TestEngineSetup:
 
         # Fractional weights summing to < 1.0 (0.25 + 0.25 = 0.5) must not clamp to 1.0.
         engine_frac = object.__new__(TorchTurboEngine)
+        engine_frac.config = EngineConfig()
         engine_frac.model = TinyLogitsModel()
         engine_frac.get_sp_info = lambda: {"sp_size": 1}
         engine_frac.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
@@ -1169,6 +1176,7 @@ class TestEngineSetup:
             return torch.tensor(float(mb["input_ids"].numel()), dtype=torch.float32)
 
         engine = object.__new__(TorchTurboEngine)
+        engine.config = EngineConfig()
         engine.model = TinyLogitsModel()
         engine.get_sp_info = lambda: {"sp_size": 1}
         engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}

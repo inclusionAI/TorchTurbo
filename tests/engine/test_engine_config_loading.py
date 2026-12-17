@@ -176,6 +176,16 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
     assert cfg.activation_checkpointing.enabled is False
 
 
+def test_routing_replay_file_and_explicit_disable(tmp_path):
+    from torchturbo.engine.config import RoutingReplayMode
+
+    contents = _engine_config("moe:\n  routing_replay_mode: replace\n")
+    args = ["--tt_config", _write(tmp_path, "moe.yaml", contents)]
+    assert _build_from_argv(args).moe.routing_replay_mode is RoutingReplayMode.REPLACE
+    config = _build_from_argv([*args, "--tt_moe_routing_replay_mode", "disabled"])
+    assert config.moe.routing_replay_mode is RoutingReplayMode.DISABLED
+
+
 def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
     yaml_config = _engine_config("moe:\n  token_dispatcher: flex\n  virtual_expert_load_balance: true\n")
     file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]

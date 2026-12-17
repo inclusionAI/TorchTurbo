@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from .moe_config import MoEConfig
 from .router import TopKRouter
+from .router_replay import RouterReplay
 from .token_dispatcher import (
     MoEAlltoAllTokenDispatcher,
     MoEFlexTokenDispatcher,
@@ -37,6 +38,7 @@ class MoERuntimeInputs:
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True
+    router_replay: RouterReplay | None = None
 
 
 class BaseMoELayer(torch.nn.Module, ABC):
@@ -86,6 +88,8 @@ class BaseMoELayer(torch.nn.Module, ABC):
 
     def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
         self._runtime_inputs = inputs
+        if self.router is not None:
+            self.router.router_replay = inputs.router_replay
 
     @abstractmethod
     def forward(
@@ -112,7 +116,7 @@ class MoELayer(BaseMoELayer):
         self.use_te = use_te
         self.submodules = submodules
         super(MoELayer, self).__init__(
-            config=config, ep_group=ep_group, layer_number=layer_number
+            config=config, ep_group=ep_group, layer_number=layer_number,
         )
 
         # Initialize router

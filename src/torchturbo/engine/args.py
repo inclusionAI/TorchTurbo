@@ -179,6 +179,7 @@ class TorchTurboArgs:
     mtp_loss_scaling_factor: float | None = 0.1
     moe_aux_loss_coeff: float = 0.0
     moe_z_loss_coeff: float = 0.0
+    moe_routing_replay_mode: str = "disabled"
     moe_token_dispatcher: str | None = None
     moe_virtual_expert_load_balance: bool | None = None
     mtp_log_loss: bool = False
@@ -524,6 +525,15 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         "Unset keeps the official DeepSpec default.",
     ),
     TurboArgSpec(
+        name="moe_routing_replay_mode",
+        args_name="moe_routing_replay_mode",
+        cli_name="--tt_moe_routing_replay_mode",
+        config_path="moe.routing_replay_mode",
+        type=str,
+        choices=("disabled", "replace"),
+        help="Packed RL routing replay: disabled (default) or replace.",
+    ),
+    TurboArgSpec(
         name="moe_token_dispatcher",
         args_name="moe_token_dispatcher",
         cli_name="--tt_moe_token_dispatcher",
@@ -858,6 +868,7 @@ def parse_torchturbo_args(argv: list[str]) -> tuple[TorchTurboArgs, list[str]]:
             args.mtp_loss_scaling_factor,
             args.moe_aux_loss_coeff,
             args.moe_z_loss_coeff,
+            args.moe_routing_replay_mode,
             args.moe_token_dispatcher,
             args.moe_virtual_expert_load_balance,
             args.mtp_log_loss,
