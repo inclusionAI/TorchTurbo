@@ -1,0 +1,166 @@
+"""TorchTurbo integration for DeepSeek V4.1 text SFT."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+import torch
+from torch import nn
+from transformers import AutoModelForCausalLM
+
+from ...engine.config import EngineConfig
+from ...engine.metrics.flops import BaseModelFlops
+from ...parallel import FSDPParallelPlan
+from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
+from ..base import TurboModel
+from ..registry import register_model
+from ..weight_converter import BaseWeightConverter
+from .configuration_deepseek_v41 import DeepseekV41Config
+from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from .parallel_plan import get_parallel_plan
+
+
+class DeepseekV41WeightConverter(BaseWeightConverter):
+    """Map TorchTurbo expert and router names to the flat HF checkpoint."""
+
+    def __init__(
+        self, model: TurboDeepseekV41ForCausalLM, parallel_context: dict[str, Any], model_path: str,
+    ) -> None:
+        super().__init__(model, parallel_context, model_path)
+        self.config = model.config.text_config
+
+    def get_expert_gate_name(self) -> str:
+        return "w1"
+
+    def get_expert_up_name(self) -> str:
+        return "w3"
+
+    def get_expert_down_name(self) -> str:
+        return "w2"
+
+    def get_hf_expert_mlp_name(self) -> str:
+        return "ffn"
+
+    def get_hf_gate_bias_name(self) -> str:
+        return "gate.bias"
+
+
+@register_model(
+    "deepseek_v41", config_cls=DeepseekV41Config, auto_class=AutoModelForCausalLM
+)
+class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
+    @classmethod
+    @contextmanager
+    def init_context(cls, config: DeepseekV41Config, engine_config: EngineConfig) -> Iterator[None]:
+        text = config.text_config
+        if engine_config.mtp.enabled:
+            raise NotImplementedError("DeepSeek V4.1 Native training supports the text backbone only.")
+        num_decoder_layers = text.num_hidden_layers
+        num_mtp_layers = text.num_nextn_predict_layers
+        num_ratios = len(text.compress_ratios)
+        if num_ratios != num_decoder_layers:
+            if num_ratios != num_decoder_layers + num_mtp_layers:
+                raise ValueError(
+                    f"compress_ratios has {num_ratios} entries for {num_decoder_layers} decoder "
+                    f"layers and {num_mtp_layers} MTP layers. Expected one entry per decoder "
+                    "layer, optionally followed by one per MTP layer."
+                )
+            # Source checkpoints may append MTP ratios before base init strips MTP.
+            text.compress_ratios = text.compress_ratios[:num_decoder_layers]
+
+        if engine_config.parallel_plan is not None:
+            if engine_config.parallel_plan.sp_size != 1:
+                raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
+        if engine_config.activation_checkpointing.enabled and engine_config.activation_checkpointing.use_reentrant:
+            raise NotImplementedError("DeepSeek V4.1 requires non-reentrant activation checkpointing.")
+        with super().init_context(config, engine_config):
+            config._attn_implementation = "eager"
+            state = cls._force_config_dtype_float32(config.text_config)
+            try:
+                yield
+            finally:
+                cls._restore_config_dtype(config.text_config, state)
+
+    @classmethod
+    def get_default_parallel_plan(cls, **kwargs: Any) -> FSDPParallelPlan:
+        return get_parallel_plan()
+
+    def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
+        from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
+
+        # Shared KV is published before the layer's checkpointed forward.
+        for layer in self.layers:
+            if layer.is_kv_source and isinstance(layer, FSDPModule):
+                register_fsdp_forward_method(layer, "publish_shared")
+
+    def on_materialized(self) -> None:
+        self._freeze_fixed_parameters()
+
+    def get_weight_converter(
+        self, parallel_context: dict[str, Any], model_path: str,
+    ) -> DeepseekV41WeightConverter:
+        if self.engram_hash is not None:
+            self.config._name_or_path = model_path
+        return DeepseekV41WeightConverter(self, parallel_context, model_path)
+
+    def get_lm_head(self) -> nn.Module:
+        return self.head
+
+    def get_norm(self) -> nn.Module:
+        return self.norm
+
+    def get_flops_class(self) -> type[BaseModelFlops]:
+        from .mfu import DeepseekV41Flops
+
+        return DeepseekV41Flops
+
+    def on_prepare_inputs(
+        self,
+        inputs: dict[str, Any],
+        *,
+        source_inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        prepared = dict(super().on_prepare_inputs(inputs, source_inputs=source_inputs))
+        input_ids = prepared["input_ids"]
+        if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+            raise ValueError("Packed DeepSeek V4.1 inputs must have one token row.")
+        cu_q = prepared["cu_seq_lens_q"]
+        cu_k = prepared.get("cu_seq_lens_k")
+        if any(
+            not isinstance(cu, torch.Tensor)
+            or cu.ndim != 1
+            or cu.numel() < 2
+            or cu.dtype != torch.int32
+            for cu in (cu_q, cu_k)
+        ):
+            raise ValueError("Packed query/key boundaries must be one-dimensional int32 tensors.")
+        if cu_q.device != cu_k.device or not torch.equal(cu_q, cu_k):
+            raise ValueError("Packed text SFT requires identical query/key boundaries.")
+        lengths = cu_q.diff()
+        width = input_ids.shape[-1]
+        if cu_q[0] != 0 or cu_q[-1] > width or torch.any(lengths <= 0):
+            raise ValueError("Packed boundaries must increase from zero within the token row.")
+        max_length = int(lengths.max())
+        if any(prepared.get(key) != max_length for key in ("max_length_q", "max_length_k")):
+            raise ValueError("Packed maximum query/key length must match the longest sample.")
+        cu_q = cu_q.to(input_ids.device)
+        prepared["cu_seq_lens_q"] = prepared["cu_seq_lens_k"] = cu_q
+        segments = cu_seqlens_to_segment_ids(cu_q, width)
+        token_indices = torch.arange(width, device=input_ids.device)
+        positions = token_indices - cu_q[(segments - 1).clamp_min(0)]
+        positions = positions.masked_fill(segments == 0, 0)
+        provided = prepared.get("position_ids")
+        if provided is None:
+            prepared["position_ids"] = positions
+        elif (
+            provided.shape != segments.shape
+            or provided.device != input_ids.device
+            or not torch.equal(provided.masked_fill(segments == 0, 0), positions)
+        ):
+            raise ValueError("Packed text position IDs must restart at each sample boundary.")
+        labels = prepared.get("labels")
+        if labels is not None and labels.shape != input_ids.shape:
+            raise ValueError("Packed labels must align with input_ids.")
+        prepared["attention_mask"] = segments
+        return prepared

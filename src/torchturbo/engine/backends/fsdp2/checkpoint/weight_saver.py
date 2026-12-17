@@ -42,9 +42,9 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
     """Record the trained MTP layer count in a copied source ``config.json``.
 
     Training with MTP disabled strips the MTP layers, so the export holds no
-    MTP weights and its config must not declare any. Every other field keeps
-    its source value, and the file stays byte-identical when the MTP layer
-    counts it declares match the runtime config.
+    MTP weights and its config must not declare any. DeepSeek V4.1 also drops
+    the compression ratios for the removed MTP layers. Other fields keep their
+    source values. A matching MTP layer count leaves the file unchanged.
 
     Args:
         config_path: ``config.json`` copied from the source model.
@@ -64,6 +64,16 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
         if key not in source_section or key not in runtime_section:
             continue
         if source_section[key] != runtime_section[key]:
+            if (
+                runtime_config.get("model_type") == "deepseek_v41"
+                and (*parents, key) == ("text_config", "num_nextn_predict_layers")
+                and source_section[key] > 0
+                and runtime_section[key] == 0
+            ):
+                source_ratios = source_section.get("compress_ratios")
+                runtime_ratios = runtime_section["compress_ratios"]
+                if isinstance(source_ratios, list) and len(source_ratios) == len(runtime_ratios) + source_section[key]:
+                    source_section["compress_ratios"] = runtime_ratios
             source_section[key] = runtime_section[key]
             changed = True
     if changed:
