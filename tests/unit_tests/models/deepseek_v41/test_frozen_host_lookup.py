@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
-from torchturbo.models.deepseek_v41.engram.host_embedding import lookup_frozen_rows
+from torchturbo.models.deepseek_v41.engram.host_embedding import lookup_host_rows
 
 
 def _worker(rank, root, world_size):
@@ -24,13 +24,13 @@ def _worker(rank, root, world_size):
         padded = torch.nn.functional.pad(logical, (0, 0, 0, 1))
         weight = padded[owner * 4:(owner + 1) * 4].clone()
         requested = torch.tensor([[6, 0, 6, 3]], dtype=torch.long) if owner == 0 else torch.empty(1, 0, dtype=torch.long)
-        got = lookup_frozen_rows(weight, requested, 7, group)
+        got = lookup_host_rows(weight, requested, 7, group)
         torch.testing.assert_close(got, logical[requested], rtol=0, atol=0)
         assert not got.requires_grad
         invalid = torch.tensor([7]) if owner == 1 else torch.tensor([1])
         with pytest.raises(IndexError, match="Engram row IDs"):
-            lookup_frozen_rows(weight, invalid, 7, group)
-        repaired = lookup_frozen_rows(weight, torch.tensor([6, 1]), 7, group)
+            lookup_host_rows(weight, invalid, 7, group)
+        repaired = lookup_host_rows(weight, torch.tensor([6, 1]), 7, group)
         torch.testing.assert_close(repaired, logical[[6, 1]], rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
@@ -45,4 +45,4 @@ def test_frozen_table_routes_to_owners_with_empty_and_invalid_requests(world_siz
 def test_ep1_reads_cpu_storage_without_collectives():
     weight = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
     rows = torch.tensor([3, 0, 3], dtype=torch.long)
-    torch.testing.assert_close(lookup_frozen_rows(weight, rows, 4, None), weight[rows], rtol=0, atol=0)
+    torch.testing.assert_close(lookup_host_rows(weight, rows, 4, None), weight[rows], rtol=0, atol=0)

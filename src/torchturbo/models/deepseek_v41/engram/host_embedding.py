@@ -1,5 +1,6 @@
-"""EP owner-local storage and routing for read-only Engram embeddings."""
+"""EP owner-local storage and routing for Host Engram embeddings."""
 
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from ....runtime import TurboDevice, get_device_runtime
 
 _IO_BYTES = 64 * 1024 * 1024
 _HASH_METADATA_KEY = "engram_hash_fingerprint"
+engine_trainable_host_engram = ContextVar("deepseek_v41_trainable_host_engram", default=False)
 
 
 def _save_sharded_weight(module, state, prefix, _metadata):
@@ -157,7 +159,7 @@ class FrozenHostEmbedding(nn.Module):
         collective_check(write_rows)
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
-        return lookup_frozen_rows(
+        return lookup_host_rows(
             self.weight, indices, self.num_embeddings, self.ep_group, pin_result=self.pin_result,
         )
 
@@ -171,13 +173,29 @@ def replace_host_embedding(
     weight = collective_check(
         lambda: torch.empty(rows, embedding.embedding_dim, device="cpu", dtype=torch.bfloat16)
     )
-    return FrozenHostEmbedding(
-        weight, embedding.num_embeddings, group, "",
-        pin_result=get_device_runtime().turbo_device is TurboDevice.NPU,
-    )
+    pin_result = get_device_runtime().turbo_device is TurboDevice.NPU
+    if embedding.weight.requires_grad:
+        return TrainableHostEmbedding(
+            weight, embedding.num_embeddings, group, "", requires_grad=True, pin_result=pin_result,
+        )
+    return FrozenHostEmbedding(weight, embedding.num_embeddings, group, "", pin_result=pin_result)
 
 
-def lookup_frozen_rows(
+def _exchange_owner_rows(
+    sorted_rows: torch.Tensor, local_rows: int, ep_group: ProcessGroup,
+) -> tuple[torch.Tensor, list[int], list[int]]:
+    """Exchange global row IDs, already grouped by contiguous EP owner."""
+    owners = sorted_rows.div(local_rows, rounding_mode="floor")
+    send_counts = torch.bincount(owners, minlength=dist.get_world_size(ep_group))
+    recv_counts = torch.empty_like(send_counts)
+    dist.all_to_all_single(recv_counts, send_counts, group=ep_group)
+    sends, receives = send_counts.tolist(), recv_counts.tolist()
+    requested = sorted_rows.new_empty(sum(receives))
+    dist.all_to_all_single(requested, sorted_rows, receives, sends, group=ep_group)
+    return requested, sends, receives
+
+
+def lookup_host_rows(
     weight: torch.Tensor,
     indices: torch.Tensor,
     num_embeddings: int,
@@ -208,18 +226,11 @@ def lookup_frozen_rows(
     if invalid_ids:
         raise IndexError(f"Engram row IDs must be in [0, {num_embeddings}).")
     if invalid_weight:
-        raise ValueError("Frozen Engram requires BF16 owner-local CPU storage.")
+        raise ValueError("Host Engram requires BF16 owner-local CPU storage.")
     unique, inverse = torch.unique(flat, sorted=True, return_inverse=True)
     requested = unique
     if ep_size > 1:
-        # Sorted unique IDs are already grouped by contiguous owner.
-        owners = unique.div(local_rows, rounding_mode="floor")
-        send_counts = torch.bincount(owners, minlength=ep_size)
-        recv_counts = torch.empty_like(send_counts)
-        dist.all_to_all_single(recv_counts, send_counts, group=ep_group)
-        sends, receives = send_counts.tolist(), recv_counts.tolist()
-        requested = unique.new_empty(sum(receives))
-        dist.all_to_all_single(requested, unique, receives, sends, group=ep_group)
+        requested, sends, receives = _exchange_owner_rows(unique, local_rows, ep_group)
 
     owner_indices = (requested - ep_rank * local_rows).to(device="cpu", dtype=torch.long)
     host_weight = weight.detach()
@@ -234,3 +245,54 @@ def lookup_frozen_rows(
         dist.all_to_all_single(ordered, fetched, sends, receives, group=ep_group)
         fetched = ordered
     return fetched[inverse].reshape(*indices.shape, weight.size(1))
+
+
+def merge_row_gradients(
+    row_ids: torch.Tensor, gradients: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not row_ids.numel():
+        return row_ids, gradients
+    rows, inverse = torch.unique(row_ids, sorted=True, return_inverse=True)
+    merged = gradients.new_zeros((rows.numel(), gradients.size(1)))
+    return rows, merged.index_add_(0, inverse, gradients)
+
+
+class _TrainableHostLookup(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, indices, table):
+        ctx.save_for_backward(indices)
+        ctx.table = table
+        return lookup_host_rows(
+            weight, indices, table.num_embeddings, table.ep_group, pin_result=table.pin_result,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (indices,) = ctx.saved_tensors
+        table = ctx.table
+        if table.gradients_closed:
+            raise RuntimeError("Clear the Host Engram gradients before starting another backward window.")
+        if indices.numel():
+            rows, values = merge_row_gradients(
+                indices.flatten(), grad_output.detach().reshape(-1, table.weight.size(1)).float(),
+            )
+            table.pending_gradients.append((rows.cpu(), values.cpu()))
+        return None, None, None
+
+
+class TrainableHostEmbedding(FrozenHostEmbedding):
+    """Reuse the frozen table layout and accumulate FP32 gradients by visited row."""
+
+    def __init__(
+        self, weight: torch.Tensor, num_embeddings: int, ep_group: ProcessGroup | None,
+        hash_fingerprint: str, *, requires_grad: bool, pin_result: bool = False,
+    ) -> None:
+        super().__init__(weight, num_embeddings, ep_group, hash_fingerprint, pin_result=pin_result)
+        self.weight.requires_grad_(requires_grad)
+        self.pending_gradients: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.gradients_closed = False
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        if torch.is_grad_enabled() and self.weight.requires_grad:
+            return _TrainableHostLookup.apply(self.weight, indices, self)
+        return super().forward(indices)

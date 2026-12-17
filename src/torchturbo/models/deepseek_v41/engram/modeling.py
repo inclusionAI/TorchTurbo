@@ -244,7 +244,7 @@ class NgramHashState(nn.Module):
 
 
 class DeepseekV41Engram(nn.Module):
-    """Gated n-gram lookup with a frozen table and trainable projections."""
+    """Gated n-gram lookup with trainable projections and an opt-in trainable table."""
 
     def __init__(self, text_config, layer_hash_index: int):
         super().__init__()
@@ -256,7 +256,7 @@ class DeepseekV41Engram(nn.Module):
         num_rows = text_config.engram_num_embeddings[layer_hash_index]
         n_hash_cols = (text_config.engram_max_ngram_size - 1) * text_config.engram_n_heads
         self.embed = nn.Embedding(num_rows, text_config.engram_head_dim)
-        self.embed.weight.requires_grad_(False)
+        self.embed.weight.requires_grad_(text_config.train_engram)
         self.wkv = nn.Linear(
             n_hash_cols * text_config.engram_head_dim,
             text_config.hidden_size * (text_config.hc_mult + 1),
