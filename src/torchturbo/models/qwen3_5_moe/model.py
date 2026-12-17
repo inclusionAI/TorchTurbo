@@ -40,6 +40,7 @@ class TurboQwen3_5MoeForConditionalGeneration(
 
     config_class = Qwen3_5MoeConfig
     base_model_prefix = "model"
+    supports_mtp_detach_heads = True
     multi_modal_projector_module_names = ("model.visual.merger",)
     language_model_module_names = ("model.language_model",)
 

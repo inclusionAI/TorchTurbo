@@ -1,8 +1,9 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from importlib.util import find_spec
 from types import MappingProxyType, MethodType
 from typing import Any, Optional
 
@@ -29,6 +30,7 @@ from torchturbo.engine.optimizers import (
     OptimizersContainer,
 )
 from torchturbo.engine.utils import match_fqn
+from torchturbo.models.modules import LMHead
 from torchturbo.models.modules.attention.ulysses import (
     patch_forward_for_sp_input_slicing,
     slice_input_tensor,
@@ -114,6 +116,11 @@ def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
     log_probs = nn.functional.log_softmax(logits_c.float(), dim=-1)
     entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
     return entropy.sum(), num_correct
+
+
+class _BypassedLMHead(nn.Identity):
+    def forward(self, input: torch.Tensor, *, detach_weight: bool = False) -> torch.Tensor:
+        return input
 
 
 class FSDP2Backend(BaseBackend):
@@ -463,6 +470,24 @@ class FSDP2Backend(BaseBackend):
 
             logger.info_rank0("Applying PEFT LoRA to model")
             model = apply_peft(model, peft_config)
+        if self.config.loss_chunk.enabled:
+            # Chunked CE bypasses the head's forward and only reads its weight.
+            head = model.get_lm_head()
+            if find_spec("peft") is not None:
+                from peft.tuners.lora.layer import LoraLayer
+
+                if (
+                    isinstance(head, LoraLayer)
+                    and not head.merged
+                    and not head.disable_adapters
+                    and any(adapter in head.lora_A for adapter in head.active_adapters)
+                ):
+                    raise ValueError(
+                        "loss_chunk does not support active unmerged PEFT adapters on lm_head."
+                    )
+        detach_mtp_heads = self.config.mtp.enabled and self.config.mtp.detach_heads
+        if detach_mtp_heads:
+            LMHead.prepare(model)
 
         # Models slice inputs at their declared boundary. Install slicing
         # first so activation checkpointing wraps it and remains effective.
@@ -516,6 +541,8 @@ class FSDP2Backend(BaseBackend):
         if ep_size > 1:
             self.gradient_scaling_factor = 1 / ep_size
 
+        if detach_mtp_heads:
+            self._detached_mtp_models.add(model)
         return model
 
     def create_checkpoint_manager(self) -> FSDP2CheckpointManager:
@@ -1111,7 +1138,7 @@ class FSDP2Backend(BaseBackend):
         parent = model.get_submodule(parent_name)
 
         # Shadow the attribute without changing its FSDP module registration.
-        object.__setattr__(parent, name, nn.Identity())
+        object.__setattr__(parent, name, _BypassedLMHead())
         try:
             outputs = model(**forward_inputs)
         finally:
@@ -1622,7 +1649,9 @@ class FSDP2Backend(BaseBackend):
         self.device_runtime.synchronize()  # D2H complete; chunk_dev freed on return
 
     @torch.no_grad()
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
+    def _clip_single_group_grad_norm_(
+        self, parameters: Iterable[nn.Parameter], max_norm: float, norm_type: float
+    ) -> torch.Tensor:
         offload = self.fsdp_config.cpu_offload
         params = []
         grads = []
@@ -1960,15 +1989,38 @@ class FSDP2Backend(BaseBackend):
                 hidden_states[0],
                 loss_anchor,
             ) = self._prepare_chunk_loss_lm_head(model, hidden_states[0])
-            total_loss, component_losses = chunk_loss(
-                hidden_states,
-                shifted_labels,
-                lm_head=lm_head_weight,
-                normalizers=normalizers,
-                loss_scaling_factors=loss_scaling_factors,
-                loss_scale=shifted_loss_scale,
-                chunk_size=self.config.loss_chunk.chunk_size,
-            )
+            # FSDP's unsharded compute weight can have a different dtype from its stored shard.
+            for index, state in enumerate(hidden_states):
+                hidden_states[index] = state.to(lm_head_weight.dtype)
+
+            def compute_chunk_loss(
+                streams: slice, weight: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return chunk_loss(
+                    hidden_states[streams],
+                    shifted_labels[streams],
+                    lm_head=weight,
+                    normalizers=normalizers[streams],
+                    loss_scaling_factors=loss_scaling_factors[streams],
+                    loss_scale=None if shifted_loss_scale is None else shifted_loss_scale[streams],
+                    chunk_size=self.config.loss_chunk.chunk_size,
+                )
+
+            if (
+                len(hidden_states) > 1
+                and mtp_loss_scaling_factor != 0.0
+                and self.config.mtp.enabled
+                and self.config.mtp.detach_heads
+                and torch.is_grad_enabled()
+            ):
+                main_loss, main_metrics = compute_chunk_loss(slice(1), lm_head_weight)
+                draft_loss, draft_metrics = compute_chunk_loss(
+                    slice(1, None), lm_head_weight.detach()
+                )
+                total_loss = main_loss + draft_loss
+                component_losses = torch.cat((main_metrics, draft_metrics))
+            else:
+                total_loss, component_losses = compute_chunk_loss(slice(None), lm_head_weight)
             # The anchor is always zero. It only requires grad when the main
             # hidden state is detached, where the wrapped positional input
             # cannot trigger FSDP's callbacks (for example, head-only training).

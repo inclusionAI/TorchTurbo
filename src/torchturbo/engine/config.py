@@ -53,6 +53,7 @@ class ParameterGroup(str, Enum):
     VISION_TOWER = "vision_tower"
     MULTI_MODAL_PROJECTOR = "multi_modal_projector"
     LANGUAGE_MODEL = "language_model"
+    MTP = "mtp"
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +378,7 @@ class MTPConfig:
     enabled: bool = False
     loss_scaling_factor: float = 0.1
     log_loss: bool = False
+    detach_heads: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.enabled, str):
@@ -393,6 +395,7 @@ class MTPConfig:
             self.log_loss = string_to_bool(self.log_loss)
         else:
             self.log_loss = bool(self.log_loss)
+        self.detach_heads = string_to_bool(self.detach_heads)
 
 
 @dataclass
@@ -884,6 +887,7 @@ class EngineConfig:
             "enable_mtp",
             "mtp_loss_scaling_factor",
             "mtp_log_loss",
+            "mtp_detach_heads",
             "loss_chunk",
             "enable_chunk_loss",
             "loss_chunk_size",
@@ -938,22 +942,25 @@ class EngineConfig:
         return LossChunkConfig(**chunk_d)
 
     @staticmethod
-    def _parse_mtp_config(d: dict[str, Any]) -> MTPConfig:
-        mtp_d = d.get("mtp", {})
+    def _parse_mtp_config(d: Mapping[str, Any]) -> MTPConfig:
+        mtp_d = d.get("mtp")
         if isinstance(mtp_d, MTPConfig):
-            return mtp_d
-        if mtp_d is None:
+            mtp_d = dataclasses.asdict(mtp_d)
+        elif isinstance(mtp_d, dict):
+            mtp_d = dict(mtp_d)
+        elif mtp_d is None:
             mtp_d = {}
-        if not isinstance(mtp_d, dict):
+        else:
             raise TypeError("mtp must be a dict or MTPConfig.")
 
-        mtp_d = dict(mtp_d)
         if "enable_mtp" in d:
             mtp_d["enabled"] = d["enable_mtp"]
         if "mtp_loss_scaling_factor" in d:
             mtp_d["loss_scaling_factor"] = d["mtp_loss_scaling_factor"]
         if "mtp_log_loss" in d:
             mtp_d["log_loss"] = d["mtp_log_loss"]
+        if "mtp_detach_heads" in d:
+            mtp_d["detach_heads"] = d["mtp_detach_heads"]
         if mtp_d.get("loss_scaling_factor") is None:
             mtp_d["loss_scaling_factor"] = 0.1
         return MTPConfig(**mtp_d)
@@ -1304,19 +1311,7 @@ def _build_ops_config(fields: Mapping[str, Any]) -> OpsConfig:
 
 def _build_mtp_config(fields: Mapping[str, Any]) -> MTPConfig:
     """MTPConfig from the merged config dict (nested or flat keys)."""
-    mtp_d = dict(fields.get("mtp") or {})
-    if "enable_mtp" in fields:
-        mtp_d["enabled"] = fields["enable_mtp"]
-    if "mtp_loss_scaling_factor" in fields:
-        mtp_d["loss_scaling_factor"] = fields["mtp_loss_scaling_factor"]
-    loss_scaling_factor = mtp_d.get("loss_scaling_factor")
-    return MTPConfig(
-        enabled=string_to_bool(mtp_d.get("enabled", False)),
-        loss_scaling_factor=float(
-            loss_scaling_factor if loss_scaling_factor is not None else 0.1
-        ),
-        log_loss=string_to_bool(mtp_d.get("log_loss", False)),
-    )
+    return EngineConfig._parse_mtp_config(fields)
 
 
 def _build_dspark_training_config(fields: Mapping[str, Any]) -> DSparkTrainingConfig:

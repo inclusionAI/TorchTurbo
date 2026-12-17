@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 class TurboModel:
     """Base contract between TorchTurboEngine and TorchTurbo models."""
 
+    _mtp_detach_heads: bool = False
+    supports_mtp_detach_heads: bool = False
     is_diffusion_model = False  # Set to True for subclasses to indicate a diffusion model (uses block-diffusion loss).
 
     def get_norm(self) -> Optional[nn.Module]:
@@ -44,6 +46,12 @@ class TurboModel:
         head is nested (e.g. under ``language_model``)."""
         lm_head = getattr(self, "lm_head", None)
         return lm_head if isinstance(lm_head, nn.Module) else None
+
+    def _enable_mtp_detach_heads(self) -> None:
+        self._mtp_detach_heads = True
+        for module in (self._modules.get("model"), self._modules.get("mtp")):
+            if isinstance(module, nn.Module):
+                module._mtp_detach_heads = True
 
     def get_output_embeddings(self) -> Optional[nn.Module]:
         """Output embedding module (drives the resident tail unit + tying check).
@@ -218,10 +226,29 @@ class TurboModel:
     def get_parameter_groups(
         self,
     ) -> dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]]:
-        return {
+        language_params = self.named_language_model_parameters()
+        groups: dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]] = {
             ParameterGroup.ALL: self.named_parameters(),
-            ParameterGroup.LANGUAGE_MODEL: self.named_parameters(),
+            ParameterGroup.LANGUAGE_MODEL: language_params,
         }
+        mtp_params = tuple(self._named_mtp_parameters())
+        if mtp_params:
+            groups[ParameterGroup.MTP] = mtp_params
+            if self._mtp_detach_heads:
+                mtp_ids = {id(param) for _, param in mtp_params}
+                groups[ParameterGroup.LANGUAGE_MODEL] = (
+                    (name, param) for name, param in language_params if id(param) not in mtp_ids
+                )
+        return groups
+
+    def named_language_model_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        """Return the language freeze scope before excluding detached MTP parameters."""
+        return self.named_parameters()
+
+    def _named_mtp_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        predictor = self._modules.get("mtp")
+        if predictor is not None:
+            yield from predictor.named_parameters(prefix="mtp")
 
     def get_optimizer_recipe(self, optimizer_name: str) -> OptimizerRecipe:
         """Return model semantics for an engine-managed optimizer.
@@ -348,12 +375,12 @@ class TurboVLMModel(TurboModel):
                 ParameterGroup.MULTI_MODAL_PROJECTOR: self._named_parameters_from_modules(
                     self.multi_modal_projector_module_names
                 ),
-                ParameterGroup.LANGUAGE_MODEL: self._named_parameters_from_modules(
-                    self.language_model_module_names
-                ),
             }
         )
         return groups
+
+    def named_language_model_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        return self._named_parameters_from_modules(self.language_model_module_names)
 
     def _named_parameters_from_modules(
         self, module_names: Iterable[str]

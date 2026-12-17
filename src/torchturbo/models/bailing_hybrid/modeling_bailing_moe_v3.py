@@ -1224,6 +1224,7 @@ BAILINGMOEV3_START_DOCSTRING = r"""
 )
 class BailingMoeV3PreTrainedModel(PreTrainedModel):
     config_class = BailingMoeV3Config
+    _mtp_detach_heads: bool = False
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["BailingMoeV3DecoderLayer"]
@@ -1510,9 +1511,13 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         mtp_hidden_states = None
 
         if mtp_layers:
+            detach_heads = self._mtp_detach_heads and self.training and torch.is_grad_enabled()
+            if detach_heads:
+                hidden_states = hidden_states.detach()
             for decoder_layer in mtp_layers:
                 input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
                 inputs_embeds = self.word_embeddings(input_ids)
+                inputs_embeds = inputs_embeds.detach() if detach_heads else inputs_embeds
 
                 if self.gradient_checkpointing and self.training:
                     layer_outputs = self._gradient_checkpointing_func(
@@ -1689,13 +1694,13 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
 
         all_mtp_logits = None
         if self.num_nextn_predict_layers > 0:
-            mtp_hidden_states = outputs.mtp_hidden_states
+            detach_heads = self._mtp_detach_heads and self.training and torch.is_grad_enabled()
+            all_mtp_logits = []
             shift_labels_mtp = None
-            for i in range(self.num_nextn_predict_layers):
-                mtp_hidden_states = mtp_hidden_states[i]
-                mtp_logits = self.lm_head(mtp_hidden_states[:, slice_indices, :]).float()
-                if all_mtp_logits is None:
-                    all_mtp_logits = []
+            for state in outputs.mtp_hidden_states:
+                hidden = state[:, slice_indices, :]
+                projection = self.lm_head(hidden, detach_weight=True) if detach_heads else self.lm_head(hidden)
+                mtp_logits = projection.float()
                 all_mtp_logits.append(mtp_logits)
                 if labels is not None:
                     if shift_labels_mtp is None:

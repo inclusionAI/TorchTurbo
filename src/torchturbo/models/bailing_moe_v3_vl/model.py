@@ -1,6 +1,6 @@
 """TorchTurbo lifecycle and parallel input contract for Bailing V3 VL."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from transformers import AutoModelForCausalLM
 
-from torchturbo.engine.config import EngineConfig, ParameterGroup
+from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.optimizers import OptimizerRecipe
 from torchturbo.parallel import FSDPParallelPlan
 from torchturbo.runtime import get_device_runtime
@@ -17,7 +17,7 @@ from ..bailing_hybrid.attention import (
     patch_kda_forward,
     patch_rms_norm,
 )
-from ..bailing_hybrid.model import BailingV3WeightConverter
+from ..bailing_hybrid.model import BailingV3WeightConverter, bailing_mtp_parameters
 from ..base import TurboVLMModel
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..registry import register_model
@@ -56,6 +56,7 @@ class TurboBailingMoeV3VLForConditionalGeneration(
 
     config_class = BailingMoeV3VLConfig
     base_model_prefix = "model"
+    supports_mtp_detach_heads = True
     vision_tower_module_names = ("model.visual",)
     multi_modal_projector_module_names = ("linear_proj",)
 
@@ -90,17 +91,16 @@ class TurboBailingMoeV3VLForConditionalGeneration(
             return get_muon_recipe(self)
         return super().get_optimizer_recipe(optimizer_name)
 
-    def get_parameter_groups(
-        self,
-    ) -> dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]]:
-        groups = super().get_parameter_groups()
-        groups[ParameterGroup.LANGUAGE_MODEL] = (
+    def _named_mtp_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        return bailing_mtp_parameters(self.model)
+
+    def named_language_model_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        return (
             (name, parameter)
             for name, parameter in self.named_parameters()
-            if name.startswith("lm_head.")
-            or (name.startswith("model.") and not name.startswith("model.visual."))
+            if name.startswith(("lm_head.", "model."))
+            and not name.startswith("model.visual.")
         )
-        return groups
 
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str
