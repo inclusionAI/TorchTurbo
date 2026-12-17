@@ -74,13 +74,11 @@ def test_tiny_flops_recipe_accounts_for_hybrid_mla_kda_and_zero_mtp():
     assert sum(comps.values()) > 0
 
 
-def test_cuda_dockerfile_and_install_script_pin_matching_fla_commit():
-    dockerfile = (REPO_ROOT / "docker" / "cuda" / "Dockerfile_x86_64").read_text()
-    install_script = (
-        REPO_ROOT / "scripts" / "runs" / "bailing_v3" / "install_swift_deps.sh"
-    ).read_text()
-    assert "954438d1" in dockerfile
-    assert "954438d1" in install_script
+def test_cuda_dockerfile_pins_matching_fla_commit():
+    cuda_dockerfile = (REPO_ROOT / "docker" / "cuda" / "Dockerfile_x86_64").read_text()
+    npu_dockerfile = (REPO_ROOT / "docker" / "npu" / "Dockerfile_aarch64").read_text()
+    assert "954438d1" in cuda_dockerfile
+    assert "954438d1" in npu_dockerfile
     # FlaCausalConv1d availability should mirror fla.modules.convolution without modifying provider.
     provider = FlaCausalConv1d()
     try:

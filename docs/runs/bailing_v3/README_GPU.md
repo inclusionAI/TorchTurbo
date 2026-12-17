@@ -37,7 +37,6 @@ hf download a-m-team/AM-Thinking-v1-Distilled \
 
 ```bash
 # Install dependencies
-bash scripts/runs/deps/gpu.sh
 bash scripts/runs/bailing_v3/install_swift_deps.sh
 
 # Run training
