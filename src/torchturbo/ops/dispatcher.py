@@ -418,6 +418,20 @@ class OpDispatcher:
             impl=impl,
         )
 
+    def mxfp8_grouped_matmul(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        offsets: torch.Tensor,
+        *,
+        recipe: Any,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Run a packed MXFP8 projection with cumulative expert offsets."""
+        return self._dispatch(
+            "mxfp8_grouped_matmul", x, weight, offsets, recipe=recipe, impl=impl,
+        )
+
     def matmul_add(
         self,
         accumulator,

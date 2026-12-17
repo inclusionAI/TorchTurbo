@@ -44,7 +44,7 @@ from torchturbo.parallel import (
     FSDPParallelPlan,
     FSDPPlanSpec,
 )
-from torchturbo.runtime import CommPattern, DeviceRuntime
+from torchturbo.runtime import CommPattern, DeviceRuntime, TurboDevice
 from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
@@ -478,6 +478,15 @@ class FSDP2Backend(BaseBackend):
         # Freeze model-authored patterns into exact targets before later
         # transformations can add wrappers or replace parameter objects.
         self._model_fqn_map = build_model_fqn_map(model)
+        if self.config.quantization.enabled:
+            from ....quantization.modules import apply_quantization
+
+            if self.device_runtime.turbo_device != TurboDevice.NPU:
+                raise ValueError("TorchAO FP8 training requires the NPU runtime.")
+            apply_quantization(
+                model, self.config.quantization, model_fqn_map=self._model_fqn_map,
+            )
+
         self._resolved_parallel_plan = self._compile_parallel_plan(
             plan, self._model_fqn_map
         )
