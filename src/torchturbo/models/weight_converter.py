@@ -1,5 +1,7 @@
 import json
 import struct
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from safetensors.torch import _TYPES
@@ -51,7 +53,21 @@ class CheckpointInfo:
         return tensor_infos
 
 
+@dataclass(frozen=True)
+class StreamedHFParameter:
+    """Checkpoint callbacks for a parameter with model-owned storage."""
+
+    hf_name: str
+    nbytes: int
+    load: Callable[[Path, str], None]
+    save: Callable[[Path, str], None]
+
+
 class BaseWeightConverter:
+    def get_streamed_hf_parameters(self) -> dict[str, StreamedHFParameter]:
+        """Return opt-in streaming handlers keyed by model parameter name."""
+        return {}
+
     def __init__(self, model, parallel_context, model_path):
         config = model.config
         ep_info = parallel_context["ep"]

@@ -108,6 +108,7 @@ class DistParamLoader:
 
         self.param_converter = weight_converter
         self.moe_config = self.param_converter.moe_config
+        self._streamed_parameters = self.param_converter.get_streamed_hf_parameters()
 
         # Assignment data structures (mirrors weight_saver)
         self.param_size_map = {}
@@ -178,7 +179,7 @@ class DistParamLoader:
         expert_param_groups = []  # list of (model_param_name, [local_hf_names], total_local_bytes)
 
         for name, param in self.model.named_parameters():
-            if isinstance(param, CPUResidentParameter):
+            if name in self._streamed_parameters or isinstance(param, CPUResidentParameter):
                 continue
             clean_name = strip_peft_prefix(name)
             if is_peft_adapter_param(clean_name):
@@ -602,7 +603,7 @@ class DistParamLoader:
         budget_bytes = self._sync_memory_budget()
 
         for name, param in self.model.named_parameters():
-            if isinstance(param, CPUResidentParameter):
+            if name in self._streamed_parameters or isinstance(param, CPUResidentParameter):
                 continue
             clean_name = strip_peft_prefix(name)
             target_dtype = param.dtype
@@ -752,6 +753,12 @@ class DistParamLoader:
 
     def load_weights(self, *, assign: bool = False) -> None:
         """Load weights, assigning storage only during initial meta loading."""
+        for parameter in self._streamed_parameters.values():
+            def read():
+                file_path = self.path / self.param_to_filename[parameter.hf_name]
+                parameter.load(file_path, parameter.hf_name)
+
+            collective_check(read)
         self._load_cpu_resident_weights()
         # The timing barrier follows after all ranks report local read errors.
         self.local_sd = collective_check(self._load_local_shards)

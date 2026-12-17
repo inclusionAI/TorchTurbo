@@ -190,11 +190,12 @@ class NgramHashState(nn.Module):
                 starts.append(starts[-1] + size)
             offsets.append(starts)
 
-        # Integrity fingerprint over the full hash ABI (token map + bucket
-        # layout + multipliers): a tokenizer revision change rehashes every
+        # Integrity fingerprint over the token map, effective pad ID, bucket
+        # layout, and multipliers. A tokenizer revision change can rehash
         # row id while keeping shapes valid, so shape checks cannot catch it.
         self.hash_fingerprint = hashlib.sha256(
             torch.tensor(token_map, dtype=torch.int64).numpy().tobytes()
+            + torch.tensor(token_map[self.pad_token_id], dtype=torch.int64).numpy().tobytes()
             + primes.numpy().tobytes()
             + multipliers.numpy().tobytes()
         ).hexdigest()

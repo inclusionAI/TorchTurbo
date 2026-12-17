@@ -37,6 +37,7 @@ def test_load_weights_cpu_offload_assigns_and_restores_buffers(monkeypatch):
     model = TinyModel()
 
     loader = DistParamLoader.__new__(DistParamLoader)
+    loader._streamed_parameters = {}
     loader.model = model
     loader.device = torch.device("cuda:0")
     loader.is_cpu_offload = True
@@ -204,6 +205,7 @@ def test_hf_resume_preserves_parameters_hooks_and_optimizer_references(use_dora)
             )
 
     loader = DistParamLoader.__new__(DistParamLoader)
+    loader._streamed_parameters = {}
     loader.model = model
     loader.device = torch.device("cpu")
     loader.is_cpu_offload = False
