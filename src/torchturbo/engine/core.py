@@ -632,7 +632,10 @@ class TorchTurboEngine:
             raise RuntimeError("No model prepared. Call engine.prepare_model() first.")
 
         optimizer_name = self.config.optimizer.name
+        external_parameters = self.model.get_externally_optimized_parameters()
         if optimizer_name is not None:
+            if external_parameters:
+                raise ValueError("Engine-managed optimizer does not support externally optimized parameters.")
             if optimizer_cls is not None or kwargs:
                 raise ValueError(
                     "optimizer_cls and optimizer kwargs cannot be supplied when "
@@ -670,9 +673,20 @@ class TorchTurboEngine:
                 model=self.model,
                 optimizer_cls=optimizer_cls,
                 optimizer_kwargs=kwargs,
+                external_parameters=external_parameters,
+                external_gradients=(
+                    self.model.get_external_gradient_controller() if external_parameters else None
+                ),
             )
 
-        self.optimizer = self.backend.prepare_optimizer(plan)
+        optimizer = self.backend.prepare_optimizer(plan)
+        if external_parameters:
+            model = self.model
+            optimizer = model.wrap_external_optimizer(
+                optimizer,
+                lambda: self.backend.clip_grad_norm_(model.parameters(), max_norm=float("inf")),
+            )
+        self.optimizer = optimizer
         logger.info_rank0(
             "Created optimizer %s from %r",
             type(self.optimizer).__name__,

@@ -120,6 +120,7 @@ def test_hf_export_copies_the_source_config(tmp_path):
     _disable_mtp(config)
 
     saver = ShardedParamManager.__new__(ShardedParamManager)
+    saver._streamed_parameters = {}
     saver.rank = 0
     saver.world_size = 1
     saver.sharded_param_groups = []

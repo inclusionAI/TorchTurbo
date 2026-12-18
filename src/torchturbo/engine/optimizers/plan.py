@@ -5,15 +5,27 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Protocol
 
-from torch import nn
+from torch import Tensor, nn
 from torch.optim import Optimizer
 
 from ...logging import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class ExternalGradientController(Protocol):
+    """Gradients stored outside the model parameters allocated by FSDP."""
+
+    clipped: bool
+
+    def require_clean(self) -> None: ...
+    def synchronize(self) -> None: ...
+    def grad_norm(self) -> Tensor: ...
+    def scale_gradients(self, coefficient: float) -> None: ...
+    def zero_grad(self) -> None: ...
 
 
 class ParamGroup:
@@ -146,6 +158,8 @@ class OptimizerPlan(ABC):
         self,
         model: nn.Module,
         param_groups: Sequence[ParamGroup],
+        *,
+        external_param_ids: frozenset[int] = frozenset(),
     ) -> None:
         """Validate identity, uniqueness, and trainable-parameter coverage."""
         if not isinstance(model, nn.Module):
@@ -159,7 +173,7 @@ class OptimizerPlan(ABC):
         named_parameters = tuple(
             (name, param)
             for name, param in model.named_parameters()
-            if param.requires_grad
+            if param.requires_grad and id(param) not in external_param_ids
         )
         model_params_by_fqn = dict(named_parameters)
         claimed_param_ids: dict[int, tuple[str, str]] = {}
@@ -220,6 +234,8 @@ class OptimizerClassPlan(OptimizerPlan):
     __slots__ = (
         "_param_groups",
         "_param_groups_by_optimizer_name",
+        "_external_param_ids",
+        "external_gradients",
         "optimizer_cls",
         "optimizer_kwargs",
         "optimizer_name",
@@ -234,6 +250,9 @@ class OptimizerClassPlan(OptimizerPlan):
         model: nn.Module,
         optimizer_cls: type,
         optimizer_kwargs: Mapping[str, Any] | None = None,
+        *,
+        external_parameters: Sequence[nn.Parameter] = (),
+        external_gradients: ExternalGradientController | None = None,
     ) -> None:
         raw_optimizer_kwargs = {} if optimizer_kwargs is None else optimizer_kwargs
         self._validate(model, optimizer_cls, raw_optimizer_kwargs)
@@ -243,8 +262,14 @@ class OptimizerClassPlan(OptimizerPlan):
         self.optimizer_cls = optimizer_cls
         self.optimizer_kwargs = resolved_kwargs
         self.optimizer_name = self.optimizer_cls.__name__
+        self._external_param_ids = frozenset(id(param) for param in external_parameters)
+        self.external_gradients = external_gradients
+        if self._external_param_ids and not self._external_param_ids.issubset(
+            id(param) for param in model.parameters() if param.requires_grad
+        ):
+            raise ValueError("Externally optimized parameters must be trainable parameters of the model.")
         self._param_groups = self._prepare_param_groups(model)
-        self._validate_param_groups(model, self._param_groups)
+        self._validate_param_groups(model, self._param_groups, external_param_ids=self._external_param_ids)
         self._param_groups_by_optimizer_name = (
             self._group_param_groups_by_optimizer_name(self._param_groups)
         )
@@ -267,7 +292,7 @@ class OptimizerClassPlan(OptimizerPlan):
         # Megatron Core default: biases and 1-D parameters do not decay.
         # Reference: megatron.core.optimizer._get_param_groups
         for name, param in model.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or id(param) in self._external_param_ids:
                 continue
             if name.endswith(".bias") or param.ndim == 1:
                 no_decay.append(name)

@@ -42,9 +42,9 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
     """Record the trained MTP layer count in a copied source ``config.json``.
 
     Training with MTP disabled strips the MTP layers, so the export holds no
-    MTP weights and its config must not declare any. Every other field keeps
-    its source value, and the file stays byte-identical when the MTP layer
-    counts it declares match the runtime config.
+    MTP weights and its config must not declare any. DeepSeek V4.1 also drops
+    the compression ratios for the removed MTP layers. Other fields keep their
+    source values. A matching MTP layer count leaves the file unchanged.
 
     Args:
         config_path: ``config.json`` copied from the source model.
@@ -64,6 +64,16 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
         if key not in source_section or key not in runtime_section:
             continue
         if source_section[key] != runtime_section[key]:
+            if (
+                runtime_config.get("model_type") == "deepseek_v41"
+                and (*parents, key) == ("text_config", "num_nextn_predict_layers")
+                and source_section[key] > 0
+                and runtime_section[key] == 0
+            ):
+                source_ratios = source_section.get("compress_ratios")
+                runtime_ratios = runtime_section["compress_ratios"]
+                if isinstance(source_ratios, list) and len(source_ratios) == len(runtime_ratios) + source_section[key]:
+                    source_section["compress_ratios"] = runtime_ratios
             source_section[key] = runtime_section[key]
             changed = True
     if changed:
@@ -124,6 +134,7 @@ class ShardedParamManager:
         )
         self.param_to_filename = self._src_weight_map
         self._cpu_keys = {}
+        self._streamed_parameters = self.param_converter.get_streamed_hf_parameters()
         self.local_params = self._build_meta_info()
         self._lora_delta_map = build_lora_delta_map(model)
         if self._lora_delta_map:
@@ -209,6 +220,8 @@ class ShardedParamManager:
         common_params = []
         expert_params = []
         for name, param in self.model.named_parameters():
+            if name in self._streamed_parameters:
+                continue
             # Strip PEFT prefixes so names match the HF checkpoint format.
             # Skip LoRA adapter params (lora_A, lora_B) — they are not part
             # of the base model checkpoint.
@@ -388,6 +401,8 @@ class ShardedParamManager:
 
         full_sd = {}
         for name, param in self.model.named_parameters():
+            if name in self._streamed_parameters:
+                continue
             # Strip PEFT prefixes and skip LoRA adapter params.
             clean_name = strip_peft_prefix(name)
             if is_peft_adapter_param(clean_name):
@@ -517,6 +532,14 @@ class ShardedParamManager:
 
         saved_info = collective_check(write_files)
 
+        streamed_keys = {}
+        streamed_bytes = 0
+        for index, parameter in enumerate(self._streamed_parameters.values()):
+            file_name = f"streamed-{index:05d}.safetensors"
+            parameter.save(save_path / file_name, parameter.hf_name)
+            streamed_keys[parameter.hf_name] = file_name
+            streamed_bytes += parameter.nbytes
+
         def write_metadata() -> None:
             self._copy_non_safetensor_files(self.src_path, save_path)
             if self.processing_class is not None:
@@ -543,6 +566,11 @@ class ShardedParamManager:
         for cur_map, cur_size in saved_info_list:
             final_weight_map.update(cur_map)
             total_size += cur_size
+
+        if final_weight_map.keys() & streamed_keys.keys():
+            raise ValueError("A streamed HF parameter duplicates a regular checkpoint key")
+        final_weight_map.update(streamed_keys)
+        total_size += streamed_bytes
 
         # Every writer has synced its shards and rank zero has synced the
         # required metadata. The index is published only after that boundary.
