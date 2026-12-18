@@ -1361,6 +1361,74 @@ def test_reentrant_checkpointing_preserves_input_gradients(freeze_parameters):
         torch.testing.assert_close(parameter.grad, ref.grad)
 
 
+def test_reentrant_checkpointing_detaches_tensor_valued_kwargs():
+    """Regression for the kwargs-only reentrant checkpoint leak.
+
+    A module called with keyword-only tensors must not close over the original
+    (non-detached) tensors during recompute. Before the fix the recomputed graph
+    stayed connected to the outer graph, the nested backward freed its saved
+    activations, and the next checkpoint failed with "Trying to backward through
+    the graph a second time".
+    """
+    from torchturbo.engine.config import ActivationCheckpointingConfig
+
+    torch.manual_seed(45)
+
+    class Inner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(4, 4, bias=False)
+
+        def forward(self, hidden_states):
+            return torch.tanh(self.lin(hidden_states))
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = Inner()
+
+        def forward(self, x):
+            # Keyword-only call: args is empty and hidden_states is a kwarg.
+            return x + self.inner(hidden_states=x)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([Block() for _ in range(4)])
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    model = Model()
+    reference = Model()
+    reference.load_state_dict(model.state_dict())
+    backend = make_backend()
+    backend.config = types.SimpleNamespace(
+        activation_checkpointing=ActivationCheckpointingConfig(
+            enabled=True, use_reentrant=True
+        )
+    )
+    backend.prefetch_manager = types.SimpleNamespace(
+        suspend_expert_forward_prefetch=lambda model: nullcontext()
+    )
+    plan = FSDPParallelPlan(
+        plan={"blocks.*.inner": FSDPPlanSpec(activation_checkpoint=True)}
+    )
+    backend._apply_activation_checkpointing(model, resolve_plan(model, plan))
+    x = torch.randn(2, 4, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    actual = model(x)
+    expected = reference(ref_x)
+    actual.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x.grad, ref_x.grad)
+    for parameter, ref in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(parameter.grad, ref.grad)
+
+
 @pytest.mark.parametrize("mode", ["no_grad", "frozen_parameters"])
 def test_reentrant_checkpointing_keeps_frozen_execution_without_gradients(mode):
     from torchturbo.engine.config import ActivationCheckpointingConfig
