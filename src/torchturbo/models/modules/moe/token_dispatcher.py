@@ -7,6 +7,7 @@
 # Modified by the TorchTurbo contributors.
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -24,6 +25,8 @@ from .virtual_expert_load_balancer import VirtualExpertLoadBalancer
 
 class MoETokenDispatcher(ABC):
     """Separate source layout, EP communication, and local expert layout."""
+
+    fused_experts: Callable | None = None
 
     def __init__(self, config: MoEConfig, ep_group: dist.ProcessGroup) -> None:
         self.config = config
@@ -129,6 +132,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         self.permutation_expert_indices: torch.Tensor | None = None
         self.tokens_per_expert: torch.Tensor | None = None
         self.num_global_tokens_per_local_expert: torch.Tensor | None = None
+        self.global_counts: torch.Tensor | None = None
         self.input_splits: torch.Tensor | np.ndarray | None = None
         self.output_splits: torch.Tensor | np.ndarray | None = None
 
@@ -156,6 +160,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             global_counts = gather_from_sequence_parallel_region(
                 local_counts, group=self.ep_group
             ).reshape(self.ep_size, self.num_experts)
+            if self.fused_experts is not None:
+                self.global_counts = global_counts
             received_counts = global_counts[
                 :, self.local_expert_indices[0] : self.local_expert_indices[-1] + 1
             ].contiguous()
@@ -255,6 +261,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
     def release_routing_state(self) -> None:
         self.permutation_row_indices = self.permutation_expert_indices = None
         self.num_global_tokens_per_local_expert = None
+        self.global_counts = None
 
     def _maybe_dtoh_and_synchronize(self, point: str) -> None:
         if point == "before_permutation_1":
@@ -267,6 +274,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             if on_side_stream:
                 self.dtoh_stream.wait_stream(current_stream)
             with self.device_runtime.stream(self.dtoh_stream):
+                if self.global_counts is not None:
+                    self.global_counts = maybe_move_tensor_to_cpu(
+                        self.global_counts, record_stream=on_side_stream,
+                    )
                 self.tokens_per_expert = maybe_move_tensor_to_cpu(
                     self.tokens_per_expert, record_stream=on_side_stream,
                 )

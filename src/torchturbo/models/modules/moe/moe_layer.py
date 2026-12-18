@@ -198,17 +198,24 @@ class MoELayer(BaseMoELayer):
                 if self.config.moe_virtual_expert_load_balance
                 else None
             )
-            expert_tokens, expert_probs = dispatcher.token_dispatch(expert_tokens, expert_probs)
-            expert_tokens, tokens_per_expert, expert_probs = dispatcher.dispatch_postprocess(
-                expert_tokens, expert_probs,
-            )
-            expert_tokens, bias = self.experts(
-                expert_tokens, tokens_per_expert, expert_probs,
-            )
-            del expert_probs
-            assert bias is None, "Bias is not supported in MoE token dispatch"
-            expert_tokens = dispatcher.combine_preprocess(expert_tokens)
-            expert_tokens = dispatcher.token_combine(expert_tokens)
+            combined = None
+            if dispatcher.fused_experts is not None:
+                combined = dispatcher.fused_experts(dispatcher, self.experts, expert_tokens, expert_probs)
+            if combined is None:
+                expert_tokens, expert_probs = dispatcher.token_dispatch(expert_tokens, expert_probs)
+                expert_tokens, tokens_per_expert, expert_probs = dispatcher.dispatch_postprocess(
+                    expert_tokens, expert_probs,
+                )
+                expert_tokens, bias = self.experts(
+                    expert_tokens, tokens_per_expert, expert_probs,
+                )
+                del expert_probs
+                assert bias is None, "Bias is not supported in MoE token dispatch"
+                expert_tokens = dispatcher.combine_preprocess(expert_tokens)
+                expert_tokens = dispatcher.token_combine(expert_tokens)
+            else:
+                expert_tokens = combined
+                del combined, expert_probs
             expert_tokens = dispatcher.combine_postprocess(expert_tokens)
             output = expert_tokens.to(hidden_states.dtype)
 

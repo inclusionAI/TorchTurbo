@@ -2,12 +2,16 @@
 
 import copy
 import importlib
+import os
 from dataclasses import fields
 from importlib.util import find_spec
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from torchturbo.engine.config import QuantizationConfig
 from torchturbo.models.modules.moe.experts import GroupedMLP
@@ -74,3 +78,64 @@ def test_fp8_projections(monkeypatch, format, dgrad, wgrad, counts):
                 torch.testing.assert_close(result, target, rtol=0, atol=0)
         if args:
             assert layer.weight.grad.view(3, layer.in_features, -1)[1].count_nonzero().item() == 0
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="Run with torchrun --nproc-per-node=8")
+def test_hif8_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch):
+    """Compare the whole routed MLP, including dX, dW, router gradients and replay."""
+    import torch_npu
+
+    from torchturbo.models.modules.moe.module import ModuleSpec
+    from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+
+    runtime, group = npu_shmem_env
+    if not torch.npu.get_device_name().startswith("Ascend950") or not torch.version.cann.startswith("9.3."):
+        pytest.skip("Requires Ascend 950 with CANN 9.3")
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=runtime)
+    rank = dist.get_rank(group)
+    torch.manual_seed(458 + rank)
+    config = MoEConfig(
+        hidden_size=2048, moe_ffn_hidden_size=512, gated_linear_unit=True, activation_func=F.silu,
+        expert_model_parallel_size=8, num_moe_experts=256, moe_router_topk=8,
+    )
+    spec = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
+    block = MoELayer(config, group, spec).to("npu", torch.bfloat16)
+    with torch.no_grad():
+        for weight in block.parameters():
+            weight.normal_(0.0, 0.01)
+        dist.broadcast(block.router.weight, 0)
+    keys = set(block.state_dict())
+    policy = QuantizationConfig(enabled=True, format="hif8", linear=False)
+    apply_quantization(block, policy)
+    assert block.token_dispatcher.fused_experts is None
+    x = torch.randn(1, 4096 + rank, 2048, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn_like(x) * 1e-5
+
+    def run():
+        block.zero_grad(set_to_none=True)
+        x.grad = None
+        y = checkpoint(lambda inputs: block(inputs)[0], x, use_reentrant=True)
+        y.backward(grad)
+        return [y.detach(), x.grad, *(p.grad for p in block.parameters())]
+
+    expected = run()
+    from torchturbo.quantization.hif8 import enable_ep_fusion
+
+    assert enable_ep_fusion(block) == 1
+    assert set(block.state_dict()) == keys
+    assert block.token_dispatcher.fused_experts is not None
+    permute_flags = []
+    dispatch = torch_npu.npu_alltoallv_quant_gmm
+
+    def record_dispatch(*args, **kwargs):
+        permute_flags.append(kwargs["permute_out_flag"])
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_alltoallv_quant_gmm", record_dispatch)
+    actual = run()
+    assert permute_flags == [False, True, True]
+    assert block.token_dispatcher.global_counts is None
+    for result, ref in zip(actual, expected, strict=True):
+        error = (result.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)
+        assert error.item() < 0.06

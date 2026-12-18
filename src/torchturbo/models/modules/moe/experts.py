@@ -257,6 +257,8 @@ class GroupedMLP(torch.nn.Module):
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor,
         permuted_probs: torch.Tensor,
+        *,
+        ep_project: Callable | None = None,
     ) -> tuple[torch.Tensor, None]:
         """Apply routing probabilities inside each expert before its second linear."""
         hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
@@ -273,6 +275,10 @@ class GroupedMLP(torch.nn.Module):
             assert self.config.moe_router_topk == 1, "`moe_apply_probs_on_input` requires top-k 1."
             hidden = (hidden * probs).to(hidden.dtype)
             probs = torch.ones_like(probs)
+        if ep_project is not None:
+            hidden = ep_project(self.fc1_linear, hidden, dispatch=True)
+            hidden = self.activation_func_with_probs(hidden, probs)
+            return ep_project(self.fc2_linear, hidden, dispatch=False), None
         intermediate = self.fc1_linear(hidden, counts)
         intermediate = self.activation_func_with_probs(intermediate, probs)
         return self.fc2_linear(intermediate, counts), None

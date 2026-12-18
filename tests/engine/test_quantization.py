@@ -3,6 +3,7 @@
 from importlib.util import find_spec
 
 import pytest
+import torch
 from torch import nn
 
 from torchturbo.engine.config import QuantizationConfig
@@ -65,3 +66,46 @@ def test_virtual_experts_rejected_before_dense_conversion():
     with pytest.raises(ValueError, match="virtual weight banks"):
         apply_quantization(model, QuantizationConfig(enabled=True))
     assert "forward" not in vars(model[0])
+
+
+def test_ep_fusion_eligibility(monkeypatch):
+    from types import SimpleNamespace
+
+    from torchturbo.models.modules.moe.token_dispatcher import (
+        MoEAlltoAllTokenDispatcher,
+    )
+    from torchturbo.quantization.hif8.ep_fusion import _eligible, _fused_experts
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    monkeypatch.setattr(
+        "torchturbo.models.modules.moe.token_dispatcher.get_device_runtime", CpuRuntime,
+    )
+    config = MoEConfig(hidden_size=64, moe_ffn_hidden_size=64, expert_model_parallel_size=8, num_moe_experts=16)
+    dispatcher = MoEAlltoAllTokenDispatcher(2, [0, 1], config, None)
+    experts = GroupedMLP(2, False, config)
+    layer = SimpleNamespace(config=config, token_dispatcher=dispatcher, experts=experts)
+    assert not _eligible(layer, nn.Identity)
+    for fc in (experts.fc1_linear, experts.fc2_linear):
+        fc.grouped_gemm = nn.Identity()
+        fc.grouped_gemm.config = SimpleNamespace()
+    assert _eligible(layer, nn.Identity)
+    for obj, attr, value in (
+        (layer, "experts", nn.Sequential(experts)),
+        (layer, "token_dispatcher", None),
+        (config, "moe_apply_probs_on_input", True),
+        (dispatcher, "ep_size", 1),
+        (dispatcher, "num_local_experts", 33),
+        (experts.fc1_linear.grouped_gemm.config, "dgrad", False),
+        (experts.fc2_linear.grouped_gemm.config, "wgrad", False),
+        (experts.fc2_linear, "grouped_gemm", None),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, attr, value, raising=False)
+            assert not _eligible(layer, nn.Identity)
+
+    # All ranks must fall back if even one remote destination has no rows.
+    dispatcher.global_counts = torch.ones(8, 16, dtype=torch.long)
+    dispatcher.global_counts[:, -2:] = 0
+    assert _fused_experts(dispatcher, experts, torch.ones(8, 64, dtype=torch.bfloat16), None, hcom="") is None
+    experts.fc1_linear.weight.requires_grad_(False)
+    assert not _eligible(layer, nn.Identity)
