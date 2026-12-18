@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from functools import partial
 from types import MethodType
 from typing import Any
@@ -16,13 +17,18 @@ from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
 from ..modules.attention.gdn import build_gdn_sp_forward
-from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    patch_forward_for_sp_input_slicing,
+)
 from ..registry import register_model
 from ..weight_converter import FusedExpertWeightConverter
 from .configuration_qwen4_exp import Qwen4ExpConfig
 from .modeling_qwen4_exp import (
+    MtpLayerHC,
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpPreTrainedModel,
+    Qwen4ExpTextDecoderLayer,
     Qwen4ExpTextModel,
     Qwen4ExpTextRMSNorm,
     Qwen4ExpVisionModel,
@@ -136,7 +142,7 @@ class TurboQwen4ExpForConditionalGeneration(
     base_model_prefix = "model"
     vision_tower_module_names = ("model.visual",)
     multi_modal_projector_module_names = ("model.visual.merger",)
-    language_model_module_names = ("model.language_model",)
+    language_model_module_names = ("model.language_model", "mtp", "lm_head")
 
     def __init__(self, config: Qwen4ExpConfig) -> None:
         AutoModel.register(
@@ -163,7 +169,7 @@ class TurboQwen4ExpForConditionalGeneration(
         for module in self.modules():
             if isinstance(module, Qwen4ExpTextRMSNorm):
                 module.forward = MethodType(_rms_norm_forward, module)
-        for layer in self.model.language_model.layers:
+        for layer in self._iter_decoder_layers():
             if layer.layer_type == "full_attention":
                 layer.self_attn.forward = MethodType(qsa_forward, layer.self_attn)
             if layer.ple is not None:
@@ -175,6 +181,11 @@ class TurboQwen4ExpForConditionalGeneration(
         self._ple_prefetch_hook = install_ple_prefetch(
             self.model.language_model, sp_size=1, sp_rank=0
         )
+
+    def _iter_decoder_layers(self) -> Iterator[Qwen4ExpTextDecoderLayer]:
+        yield from self.model.language_model.layers
+        if self.mtp is not None:
+            yield from self.mtp.layers
 
     @property
     def visual(self) -> nn.Module:
@@ -251,6 +262,16 @@ class TurboQwen4ExpForConditionalGeneration(
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
         sp_info = parallel_context["sp"]
+        if self.mtp is not None:
+            patch_forward_for_sp_input_slicing(
+                SequenceParallelInputSlicingSpec(
+                    self.mtp,
+                    MtpLayerHC.forward,
+                    sliced_inputs=(("input_ids", -1), ("position_ids", -1)),
+                    padded_inputs=(),
+                ),
+                **sp_info,
+            )
         sp_group = sp_info["sp_group"]
         sp_size = sp_info["sp_size"]
         sp_rank = sp_info["sp_rank"]
@@ -264,7 +285,7 @@ class TurboQwen4ExpForConditionalGeneration(
             sp_group, sp_size, sp_rank
         )
 
-        for layer in language_model.layers:
+        for layer in self._iter_decoder_layers():
             if layer.layer_type == "linear_attention":
                 linear_attention = layer.linear_attn
                 linear_attention.forward = MethodType(gdn_forward, linear_attention)

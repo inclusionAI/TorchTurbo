@@ -29,6 +29,22 @@ def test_qwen4_components_include_architecture_specific_work() -> None:
     assert all(component.fwd_flops > 0 for component in components.values())
 
 
+def test_mtp_forward_flops() -> None:
+    config = _small_config()
+    config.text_config.mtp_num_hidden_layers = 1
+    recipe = Qwen4ExpFlops(config, ComputeProfile(batch_size=1, seq_length=16))
+    components = {component.name: component.fwd_flops for component in recipe.components()}
+
+    expected = (
+        503_808 + 100_352  # QSA and indexer
+        + 598_016  # MoE
+        + 851_968  # Three HC mixers and two injections
+        + 5 * 2 * 16 * 64 * 64  # Token and four HC stream projections
+        + 2 * 16 * 64 * 256  # LM head
+    )
+    assert components["mtp (QSA+MoE+HC+fusion+lm_head)"] == expected
+
+
 def test_qsa_attention_scales_with_budget_after_projection_cost() -> None:
     config = _small_config()
     profile = ComputeProfile(batch_size=1, seq_length=32)
