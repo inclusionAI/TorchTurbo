@@ -81,7 +81,8 @@ def test_fp8_projections(monkeypatch, format, dgrad, wgrad, counts):
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="Run with torchrun --nproc-per-node=8")
-def test_hif8_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch):
+@pytest.mark.parametrize("format", ["hif8", "e4m3"])
+def test_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch, format):
     """Compare the whole routed MLP, including dX, dW, router gradients and replay."""
     import torch_npu
 
@@ -89,6 +90,8 @@ def test_hif8_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch):
     from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 
     runtime, group = npu_shmem_env
+    if not find_spec("torchao_ascend") or os.getenv("HCCL_OP_EXPANSION_MODE", "AI_CPU").upper() != "AI_CPU":
+        pytest.skip("Requires the Ascend training backend and AI_CPU communication")
     if not torch.npu.get_device_name().startswith("Ascend950") or not torch.version.cann.startswith("9.3."):
         pytest.skip("Requires Ascend 950 with CANN 9.3")
     monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
@@ -106,7 +109,7 @@ def test_hif8_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch):
             weight.normal_(0.0, 0.01)
         dist.broadcast(block.router.weight, 0)
     keys = set(block.state_dict())
-    policy = QuantizationConfig(enabled=True, format="hif8", linear=False)
+    policy = QuantizationConfig(enabled=True, format=format, linear=False)
     apply_quantization(block, policy)
     assert block.token_dispatcher.fused_experts is None
     x = torch.randn(1, 4096 + rank, 2048, device="npu", dtype=torch.bfloat16, requires_grad=True)
@@ -120,21 +123,27 @@ def test_hif8_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch):
         return [y.detach(), x.grad, *(p.grad for p in block.parameters())]
 
     expected = run()
-    from torchturbo.quantization.hif8 import enable_ep_fusion
+    from torchturbo.quantization import hif8, mxfp8
 
-    assert enable_ep_fusion(block) == 1
+    selected, other = (mxfp8, hif8) if format == "e4m3" else (hif8, mxfp8)
+    assert other.enable_ep_fusion(block) == 0
+    assert selected.enable_ep_fusion(block) == 1
     assert set(block.state_dict()) == keys
     assert block.token_dispatcher.fused_experts is not None
     permute_flags = []
+    modes = []
     dispatch = torch_npu.npu_alltoallv_quant_gmm
 
     def record_dispatch(*args, **kwargs):
         permute_flags.append(kwargs["permute_out_flag"])
+        modes.append((kwargs["gmm_x_quant_mode"], kwargs["gmm_weight_quant_mode"]))
         return dispatch(*args, **kwargs)
 
     monkeypatch.setattr(torch_npu, "npu_alltoallv_quant_gmm", record_dispatch)
     actual = run()
     assert permute_flags == [False, True, True]
+    mode = 6 if format == "e4m3" else 1
+    assert modes == [(mode, mode)] * 3
     assert block.token_dispatcher.global_counts is None
     for result, ref in zip(actual, expected, strict=True):
         error = (result.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)

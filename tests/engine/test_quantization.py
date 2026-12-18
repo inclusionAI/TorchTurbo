@@ -74,7 +74,9 @@ def test_ep_fusion_eligibility(monkeypatch):
     from torchturbo.models.modules.moe.token_dispatcher import (
         MoEAlltoAllTokenDispatcher,
     )
-    from torchturbo.quantization.hif8.ep_fusion import _eligible, _fused_experts
+    from torchturbo.quantization.ep_fusion import _eligible, _fused_experts
+    from torchturbo.quantization.hif8.ep_fusion import _HiFloat8Route
+    from torchturbo.quantization.mxfp8.ep_fusion import _MXRoute
     from torchturbo.runtime.cpu import CpuRuntime
 
     monkeypatch.setattr(
@@ -84,11 +86,11 @@ def test_ep_fusion_eligibility(monkeypatch):
     dispatcher = MoEAlltoAllTokenDispatcher(2, [0, 1], config, None)
     experts = GroupedMLP(2, False, config)
     layer = SimpleNamespace(config=config, token_dispatcher=dispatcher, experts=experts)
-    assert not _eligible(layer, nn.Identity)
+    assert not _eligible(layer, nn.Identity, _HiFloat8Route)
     for fc in (experts.fc1_linear, experts.fc2_linear):
         fc.grouped_gemm = nn.Identity()
         fc.grouped_gemm.config = SimpleNamespace()
-    assert _eligible(layer, nn.Identity)
+    assert _eligible(layer, nn.Identity, _HiFloat8Route)
     for obj, attr, value in (
         (layer, "experts", nn.Sequential(experts)),
         (layer, "token_dispatcher", None),
@@ -101,11 +103,29 @@ def test_ep_fusion_eligibility(monkeypatch):
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, attr, value, raising=False)
-            assert not _eligible(layer, nn.Identity)
+            assert not _eligible(layer, nn.Identity, _HiFloat8Route)
 
-    # All ranks must fall back if even one remote destination has no rows.
+    recipe = SimpleNamespace(quant_format="E4M3", block_size=32, enable_fsdp_low_precision_all_gather=False)
+    for fc in (experts.fc1_linear, experts.fc2_linear):
+        fc.grouped_gemm.recipe = recipe
+    assert _eligible(layer, nn.Identity, _MXRoute)
+    for attr, value in (("quant_format", "W4A8"), ("block_size", 16), ("enable_fsdp_low_precision_all_gather", True)):
+        with monkeypatch.context() as patch:
+            patch.setattr(recipe, attr, value)
+            assert not _eligible(layer, nn.Identity, _MXRoute)
+
+    def falls_back():
+        return _fused_experts(
+            dispatcher, experts, torch.ones(8, 64, dtype=torch.bfloat16), None, hcom="", route_type=_HiFloat8Route,
+        ) is None
+
+    # A remote empty rank or disagreement about the collective split excludes every rank.
     dispatcher.global_counts = torch.ones(8, 16, dtype=torch.long)
     dispatcher.global_counts[:, -2:] = 0
-    assert _fused_experts(dispatcher, experts, torch.ones(8, 64, dtype=torch.bfloat16), None, hcom="") is None
+    assert falls_back()
+    dispatcher.num_local_experts = 32
+    dispatcher.global_counts = torch.full((8, 256), 1024, dtype=torch.long)
+    dispatcher.global_counts[0] *= 16
+    assert falls_back()
     experts.fc1_linear.weight.requires_grad_(False)
-    assert not _eligible(layer, nn.Identity)
+    assert not _eligible(layer, nn.Identity, _HiFloat8Route)
