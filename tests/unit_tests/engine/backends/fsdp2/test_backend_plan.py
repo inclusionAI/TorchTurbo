@@ -806,11 +806,18 @@ def test_tail_unit_skips_modules_inside_explicit_parent(monkeypatch):
     )
 
 
-def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch):
+@pytest.mark.parametrize(("precision", "cast", "keep_fp32", "merge"), [
+    ("no", None, None, True),
+    ("bf16", None, None, True),
+    ("bf16", True, False, True),
+    ("bf16", False, None, False),
+    ("bf16", None, True, False),
+])
+def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch, precision, cast, keep_fp32, merge):
     calls = []
 
     def fake_fully_shard(module, mesh, **kwargs):
-        calls.append((module_tags(module), kwargs.get("reshard_after_forward")))
+        calls.append((module_tags(module), kwargs.get("mp_policy"), kwargs["reshard_after_forward"]))
 
     import torch.distributed.fsdp as fsdp
 
@@ -819,7 +826,7 @@ def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch):
     backend = make_backend()
     backend._mesh = object()
     backend._world_mesh = "world"
-    backend.mixed_precision = types.SimpleNamespace(value="no")
+    backend.mixed_precision = types.SimpleNamespace(value=precision)
     backend.reshard_after_forward = True
     backend.fsdp_config = fsdp_config()
     backend.rank = 0
@@ -833,13 +840,25 @@ def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch):
     model.get_output_embeddings = lambda: model.lm_head
 
     plan = FSDPParallelPlan(
-        plan={"lm_head": FSDPPlanSpec(standalone_world_shard=True)}
+        plan={"lm_head": FSDPPlanSpec(
+            standalone_world_shard=True, cast_forward_inputs=cast, keep_fp32_params=keep_fp32,
+        )}
     )
     backend._shard_model(model, resolve_plan(model, plan))
 
-    assert (["norm", "lm_head"], False) in calls
-    assert ("norm", False) not in calls
-    assert ("lm_head", False) not in calls
+    if merge:
+        assert any(tags == ["norm", "lm_head"] and reshard is False for tags, _, reshard in calls)
+        assert not any(tags in ("norm", "lm_head") for tags, _, _ in calls)
+    else:
+        standalone = {tags: (policy, reshard) for tags, policy, reshard in calls if isinstance(tags, str)}
+        norm_policy, norm_reshard = standalone["norm"]
+        head_policy, head_reshard = standalone["lm_head"]
+        assert not any(tags == ["norm", "lm_head"] for tags, _, _ in calls)
+        assert norm_reshard is head_reshard is False
+        assert norm_policy.param_dtype is torch.bfloat16
+        assert norm_policy.cast_forward_inputs is True
+        assert head_policy.param_dtype is (torch.float32 if keep_fp32 else torch.bfloat16)
+        assert head_policy.cast_forward_inputs is (cast is not False)
 
 
 @pytest.mark.parametrize("explicit_output_unit", [False, True])
