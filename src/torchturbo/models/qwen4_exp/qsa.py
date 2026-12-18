@@ -76,7 +76,7 @@ def qsa_indexer_forward(
     with torch.no_grad():
         return ops.qsa_indexer(
             query[0], block_keys, cu_seq_lens, query_offset=sp_rank * local_length,
-            block_size=ratio, topk=indexer.block_topk,
+            block_size=ratio, topk=indexer.block_topk, projection_dtype=raw_keys.dtype,
         )
 
 
