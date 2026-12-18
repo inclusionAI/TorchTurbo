@@ -119,6 +119,11 @@ engine_config:
   moe:
     aux_loss_coeff: 0.0
     z_loss_coeff: 0.0
+    # Both modes include all routed tokens in the z-loss sum.
+    # routed_tokens uses the routed token count of each microbatch.
+    # supervised_tokens uses the supervised token count of the full step
+    # and requires a world-summed num_items_in_batch including SP replicas.
+    z_loss_normalization: routed_tokens
     # Global-batch load feedback for routers with expert bias. Zero skips counting and reduction.
     expert_bias_update_rate: 0.0
     # Subtract each router's mean bias, including when the update rate is zero.

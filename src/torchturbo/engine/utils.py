@@ -80,6 +80,16 @@ def validate_signature(
             )
 
 
+def enable_global_token_count(trainer: Any) -> None:
+    """Make HF supply the world-summed label count before TorchTurbo slices SP rows."""
+    if trainer.args.world_size > 1 and not trainer.args.average_tokens_across_devices:
+        raise ValueError("Global loss token counts require average_tokens_across_devices=True")
+    parallelism = trainer.accelerator.parallelism_config
+    if parallelism is not None and parallelism.non_data_parallel_size != 1:
+        raise ValueError("TorchTurbo must handle SP token normalization without Accelerate sharding")
+    trainer.model_accepts_loss_kwargs = True
+
+
 def raise_if_evaluation_enabled(
     training_args: Any, *, predict_with_generate: bool
 ) -> None:

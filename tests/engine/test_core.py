@@ -807,7 +807,7 @@ class TestEngineSetup:
         engine.report_metrics(logs, lambda value: value.reshape(1))
         assert logs == {"test_metric": 2.0}
 
-    def test_compute_loss_sets_moe_runtime_inputs(self):
+    def test_compute_loss_sets_moe_runtime_inputs(self, monkeypatch):
         calls = []
 
         class RuntimeMoELayer(BaseMoELayer):
@@ -856,7 +856,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel()
         padding_mask = torch.tensor([[False, True]])
         prepared_padding_mask = torch.tensor([[False, True, True]])
@@ -864,7 +864,26 @@ class TestEngineSetup:
         engine.compute_loss(model, _minimal_packed_inputs(padding_mask=padding_mask))
 
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
+
+        engine.config.moe.z_loss_normalization = "supervised_tokens"
+        engine.compute_loss(model, _minimal_packed_inputs())  # Zero coefficient.
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
+        engine.config.moe.z_loss_coeff = 0.1
+        with pytest.raises(ValueError, match="num_items_in_batch"):
+            engine.compute_loss(model, _minimal_packed_inputs())
+        monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 1.0)
+        with pytest.raises(ValueError, match="no supervised tokens"):
+            engine.compute_loss(model, _minimal_packed_inputs(), num_items_in_batch=torch.tensor(0))
+        engine.compute_loss(
+            model, _minimal_packed_inputs(), num_items_in_batch=8, gradient_accumulation_steps=2,
+        )
+        assert model.moe._runtime_inputs.z_loss_grad_scale == 0.25
+        assert MoEAuxLossAutoScaler.loss_scale == 0.5
+        engine.compute_loss(model.eval(), _minimal_packed_inputs())
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
 
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
@@ -932,7 +951,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel().train(training)
 
         engine.compute_loss(

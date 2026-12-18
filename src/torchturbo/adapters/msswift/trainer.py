@@ -18,6 +18,7 @@ from ...engine.distributed import assert_finite
 from ...engine.checkpoint import CheckpointFormat
 from ...engine.checkpoint.layout import validate_output_dir
 from ...engine.plugins import DatasetPlugin
+from ...engine.utils import enable_global_token_count
 from ...logging import get_logger
 from . import engine_registry
 
@@ -183,14 +184,9 @@ class TurboTrainerMixin:
 
         from .callbacks import DatasetCheckpointCallback, TorchTurboStepCallback
 
+        if self._plugin_dataloader is not None or engine.config.moe.requires_global_token_count:
+            enable_global_token_count(self)
         if self._plugin_dataloader is not None:
-            # FSDP2 accounts for the replicated SP rows in the world token sum.
-            if self.args.world_size > 1 and not self.args.average_tokens_across_devices:
-                raise ValueError("Plugin streams require average_tokens_across_devices=True")
-            parallelism = self.accelerator.parallelism_config
-            if parallelism is not None and parallelism.non_data_parallel_size != 1:
-                raise ValueError("TorchTurbo must handle SP token normalization without Accelerate sharding")
-            self.model_accepts_loss_kwargs = True
             self.add_callback(DatasetCheckpointCallback(self._dataset_plugin, self.train_dataset))
         self._step_callback = TorchTurboStepCallback(engine)
         self.add_callback(self._step_callback)

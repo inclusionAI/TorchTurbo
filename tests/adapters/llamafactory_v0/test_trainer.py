@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from torchturbo.engine.checkpoint import CheckpointFormat
+from torchturbo.engine.config import EngineConfig
 from torchturbo.adapters.llamafactory_v0.trainer import (
     LlamaFactoryInputCollator,
     TorchTurboDPOTrainer,
@@ -96,7 +97,8 @@ def test_pretraining_wraps_native_language_modeling_collation(padding_side):
             self.train_dataset = None
             self.data_collator = data_collator
 
-    trainer_cls = make_torchturbo_trainer(BaseTrainer, engine=object(), stage="pt")
+    engine = SimpleNamespace(config=EngineConfig())
+    trainer_cls = make_torchturbo_trainer(BaseTrainer, engine=engine, stage="pt")
     trainer = trainer_cls(data_collator=native_collator)
     assert isinstance(trainer.data_collator, LlamaFactoryInputCollator)
     result = trainer.data_collator([
@@ -109,6 +111,23 @@ def test_pretraining_wraps_native_language_modeling_collation(padding_side):
     assert result["labels"].tolist() == [[-100, 11, -100, 21, 22]]
     assert result["position_ids"].tolist() == [[0, 1, 0, 1, 2]]
     assert result["cu_seq_lens_q"].tolist() == [0, 2, 5]
+
+
+def test_supervised_tokens_enable_global_label_counts():
+    class BaseTrainer:
+        def __init__(self):
+            self.optimizer = None
+            self.args = SimpleNamespace(world_size=2, average_tokens_across_devices=True)
+            self.accelerator = SimpleNamespace(parallelism_config=None)
+            self.model_accepts_loss_kwargs = False
+
+    config = EngineConfig.from_dict({
+        "moe": {"z_loss_coeff": 0.1, "z_loss_normalization": "supervised_tokens"},
+    })
+    trainer = make_torchturbo_trainer(
+        BaseTrainer, engine=SimpleNamespace(config=config), stage="sft"
+    )()
+    assert trainer.model_accepts_loss_kwargs
 
 
 class _DiffusionEngine:

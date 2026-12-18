@@ -151,11 +151,12 @@ def test_parse_torchturbo_args_moe_z_loss():
 
     default_args, remaining = parse_torchturbo_args([])
     assert default_args.moe_z_loss_coeff == 0.0
+    assert default_args.moe_z_loss_normalization == "routed_tokens"
     assert build_from_args(default_args).moe.z_loss_coeff == 0.0
     assert remaining == []
 
     args, remaining = parse_torchturbo_args(
-        ["--tt_moe_z_loss_coeff", "0.001"]
+        ["--tt_moe_z_loss_coeff", "0.001", "--tt_moe_z_loss_normalization", "supervised_tokens"]
     )
 
     assert args.moe_z_loss_coeff == 0.001
@@ -163,6 +164,10 @@ def test_parse_torchturbo_args_moe_z_loss():
 
     config = build_from_args(args)
     assert config.moe.z_loss_coeff == 0.001
+    assert config.moe.z_loss_normalization == "supervised_tokens"
+    assert config.moe.requires_global_token_count
+    with pytest.raises(SystemExit):
+        parse_torchturbo_args(["--tt_moe_z_loss_normalization", "unknown"])
 
 
 def test_parse_torchturbo_args_gradient_checkpointing():

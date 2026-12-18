@@ -22,6 +22,7 @@ from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
 from .config import EngineConfig, FreezePolicy, ParameterGroup
+from .distributed import compute_loss_normalizer
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
@@ -1075,6 +1076,7 @@ class TorchTurboEngine:
         model: nn.Module,
         inputs: Any,
         gradient_accumulation_steps: int,
+        num_items_in_batch: int | torch.Tensor | None = None,
     ) -> None:
         """Inject MoE runtime inputs and update the training aux-loss scale."""
         from ..models.modules.moe.moe_layer import BaseMoELayer
@@ -1088,12 +1090,23 @@ class TorchTurboEngine:
         from ..models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 
         if model.training:
-            aux_loss_scale = 1.0 / gradient_accumulation_steps
-            MoEAuxLossAutoScaler.set_loss_scale(aux_loss_scale)
+            MoEAuxLossAutoScaler.set_loss_scale(1.0 / gradient_accumulation_steps)
 
-        runtime_inputs = model.get_moe_runtime_inputs(
-            inputs, self._get_parallel_context()
-        )
+        parallel_context = self._get_parallel_context()
+        runtime_inputs = model.get_moe_runtime_inputs(inputs, parallel_context)
+        if model.training and torch.is_grad_enabled() and self.config.moe.requires_global_token_count:
+            if num_items_in_batch is None:
+                raise ValueError(
+                    "moe.z_loss_normalization='supervised_tokens' requires a world-summed "
+                    "num_items_in_batch for the entire optimizer step"
+                )
+            normalizer = compute_loss_normalizer(num_items_in_batch, parallel_context["sp"]["sp_size"])
+            if normalizer <= 0:
+                raise ValueError("The global optimizer step has no supervised tokens")
+            # The step denominator already includes all microbatches. Cancel
+            # the shared autoscaler's 1/GA for z-loss alone.
+            runtime_inputs.z_loss_grad_scale = gradient_accumulation_steps / normalizer
+
         for module in moe_layers:
             module.set_runtime_inputs(runtime_inputs)
 
@@ -1102,7 +1115,7 @@ class TorchTurboEngine:
         model: nn.Module,
         inputs: Any,
         return_outputs: bool = False,
-        num_items_in_batch: int | None = None,
+        num_items_in_batch: int | torch.Tensor | None = None,
         gradient_accumulation_steps: int = 1,
         **kwargs,
     ):
@@ -1111,6 +1124,8 @@ class TorchTurboEngine:
         Packed SFT batches contain one token row and validated cu/max metadata.
         Sequence boundaries reach the models only as ``cu_seq_lens_q/k``;
         batches carrying ``attention_mask`` are rejected.
+        For ``supervised_tokens`` z-loss, pass the same world-summed supervised
+        token count (including SP replicas) to every microbatch in a step.
         """
         dataset_name = inputs.pop("dataset_name", None)
         collect_loss_stats = (
@@ -1127,7 +1142,7 @@ class TorchTurboEngine:
         if model.training:
             self._record_micro(inputs)
         self._prepare_moe_runtime(
-            model, inputs, gradient_accumulation_steps
+            model, inputs, gradient_accumulation_steps, num_items_in_batch
         )
         result = self.backend.compute_loss(
             model,

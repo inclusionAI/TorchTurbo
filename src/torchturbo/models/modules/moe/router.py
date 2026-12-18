@@ -248,6 +248,7 @@ class TopKRouter(Router):
         self,
         logits: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply router z-loss through the MoE loss autoscaler."""
         z_loss_coeff = self.config.moe_z_loss_coeff
@@ -289,6 +290,10 @@ class TopKRouter(Router):
             "z_loss": (z_loss / z_loss_coeff).detach(),
             "z_loss_scaled": z_loss.detach(),
         }
+        if z_loss_grad_scale is not None:
+            # Convert the SP mean back to a sum only for backward. Metrics
+            # keep the routed-token mean even for an empty local shard.
+            z_loss = z_loss * (total_num_tokens * z_loss_grad_scale)
         return MoEAuxLossAutoScaler.apply(logits, z_loss)
 
     def pop_metrics(self) -> dict[str, torch.Tensor]:
@@ -302,6 +307,7 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Top-k routing function
 
@@ -322,7 +328,7 @@ class TopKRouter(Router):
         if self.use_hash_routing and input_ids is None:
             raise ValueError("Hash routing requires input_ids.")
 
-        logits = self.apply_z_loss(logits, padding_mask=padding_mask)
+        logits = self.apply_z_loss(logits, padding_mask, z_loss_grad_scale)
 
         if self.routing_type == "none":
             # A naive top-k routing without load balancing
@@ -389,6 +395,7 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Forward pass of the router.
@@ -401,7 +408,7 @@ class TopKRouter(Router):
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(
-            logits, input_ids, padding_mask, accumulate_tokens_per_expert
+            logits, input_ids, padding_mask, accumulate_tokens_per_expert, z_loss_grad_scale
         )
 
         return probs, routing_map, expert_indices, logits

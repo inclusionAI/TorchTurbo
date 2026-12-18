@@ -118,6 +118,9 @@ class TorchTurboArgs:
         from gradients.
     mtp_log_loss:
         Log each raw MTP loss at info level. Defaults to ``False``.
+    moe_z_loss_normalization:
+        Normalize router z-loss gradients by routed tokens (default) or
+        supervised tokens across an optimizer step. Ignored at zero coefficient.
     moe_expert_bias_update_rate:
         Non-negative router bias step size per global batch. Zero disables load feedback.
     moe_expert_bias_zero_mean:
@@ -183,6 +186,7 @@ class TorchTurboArgs:
     mtp_loss_scaling_factor: float | None = 0.1
     moe_aux_loss_coeff: float = 0.0
     moe_z_loss_coeff: float = 0.0
+    moe_z_loss_normalization: str = "routed_tokens"
     moe_expert_bias_update_rate: float = 0.0
     moe_expert_bias_zero_mean: bool = False
     moe_token_dispatcher: str | None = None
@@ -567,6 +571,16 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         help="Z-loss coefficient for MoE router logits.",
     ),
     TurboArgSpec(
+        name="moe_z_loss_normalization",
+        args_name="moe_z_loss_normalization",
+        cli_name="--tt_moe_z_loss_normalization",
+        config_path="moe.z_loss_normalization",
+        type=str,
+        choices=("routed_tokens", "supervised_tokens"),
+        help="Normalize z-loss gradients by routed_tokens per microbatch (default) "
+        "or supervised_tokens across the optimizer step.",
+    ),
+    TurboArgSpec(
         name="moe_expert_bias_update_rate",
         args_name="moe_expert_bias_update_rate",
         cli_name="--tt_moe_expert_bias_update_rate",
@@ -882,6 +896,7 @@ def parse_torchturbo_args(argv: list[str]) -> tuple[TorchTurboArgs, list[str]]:
             args.mtp_loss_scaling_factor,
             args.moe_aux_loss_coeff,
             args.moe_z_loss_coeff,
+            args.moe_z_loss_normalization,
             args.moe_expert_bias_update_rate,
             args.moe_expert_bias_zero_mean,
             args.moe_token_dispatcher,

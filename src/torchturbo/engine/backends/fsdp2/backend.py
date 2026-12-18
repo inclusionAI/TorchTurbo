@@ -50,7 +50,7 @@ from torchturbo.utils.torch_utils import torch_version
 from ....logging import get_logger
 from ...backend_registry import register_backend
 from ...config import EngineConfig
-from ...distributed import assert_finite, init_process_group_if_needed
+from ...distributed import assert_finite, init_process_group_if_needed, compute_loss_normalizer
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig
@@ -1754,11 +1754,6 @@ class FSDP2Backend(BaseBackend):
         sp_group = self.get_sp_info()["sp_group"]
         sp_rank = self.get_sp_info()["sp_rank"]
 
-        # assert num_items_in_batch is not None, "'num_items_in_batch' should not be None"
-
-        # # Repeated calculation in SP group
-        # num_items_in_batch = num_items_in_batch // sp_size
-
         use_chunked_loss = self.config.loss_chunk.enabled and model.training
         mtp_loss_scaling_factor = self.config.mtp.loss_scaling_factor
         outputs, chunk_hidden_states = self._forward_for_lm_loss(
@@ -1856,39 +1851,7 @@ class FSDP2Backend(BaseBackend):
         use_num_items = num_items_in_batch is not None
         num_items_normalizer: float | torch.Tensor | None = None
         if use_num_items:
-            world_size = dist.get_world_size()
-            if torch.is_tensor(num_items_in_batch):
-                if num_items_in_batch.numel() != 1:
-                    raise ValueError(
-                        "num_items_in_batch must be a scalar tensor, got shape "
-                        f"{tuple(num_items_in_batch.shape)}"
-                    )
-                # The caller supplies a positive count. Preserve the exact
-                # floor-division and SP/world-size scaling on the device.
-                num_items_local = torch.div(
-                    num_items_in_batch, sp_size, rounding_mode="floor"
-                )
-                num_items_normalizer = num_items_local * sp_size / world_size
-            else:
-                num_items_value = int(num_items_in_batch)
-                # A fully masked microbatch can contribute zero. A zero
-                # step-level count means the whole optimizer step has no
-                # supervision and is invalid.
-                if num_items_value <= 0:
-                    raise ValueError(
-                        "num_items_in_batch must be positive, got "
-                        f"{num_items_value}"
-                    )
-                num_items_local = num_items_value // sp_size
-                if num_items_local <= 0:
-                    raise ValueError(
-                        "num_items_in_batch yields 0 valid tokens per SP rank "
-                        f"(num_items_in_batch={num_items_value}, "
-                        f"sp_size={sp_size}); the loss has no denominator"
-                    )
-                num_items_normalizer = (
-                    float(num_items_local * sp_size) / float(world_size)
-                )
+            num_items_normalizer = compute_loss_normalizer(num_items_in_batch, sp_size)
 
         sequence_ends = None
         if cu_seq_lens is not None:

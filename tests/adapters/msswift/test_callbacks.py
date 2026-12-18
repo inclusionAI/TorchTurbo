@@ -12,6 +12,7 @@ from torchturbo.adapters.msswift import engine_registry
 from torchturbo.adapters.msswift.callbacks import DatasetCheckpointCallback, TorchTurboStepCallback
 from torchturbo.adapters.msswift.trainer import TurboTrainerMixin
 from torchturbo.engine import args as engine_args
+from torchturbo.engine.config import MoEConfig
 from torchturbo.engine.plugins import DatasetPlugin
 
 
@@ -43,6 +44,7 @@ class _Trainer(TurboTrainerMixin, _BaseTrainer):
 @pytest.fixture
 def setup_trainer(monkeypatch, tmp_path):
     engine = Mock(model_name_or_path=str(tmp_path / "source"))
+    engine.config.moe = MoEConfig()
     engine.config.backend_config.cpu_offload.enabled = False
     engine.resolve_gradient_accumulation_steps.return_value = 2
     monkeypatch.setattr(engine_registry, "get_engine_or_none", lambda: engine)
@@ -131,6 +133,15 @@ def test_stream_rejects_incompatible_token_reductions(setup_trainer):
     options["args"].average_tokens_across_devices = True
     options["accelerator"].parallelism_config = SimpleNamespace(non_data_parallel_size=2)
     with pytest.raises(ValueError, match="Accelerate"):
+        _Trainer(**options)
+
+
+def test_supervised_tokens_require_world_count_without_dataset_plugin(setup_trainer):
+    options, engine, _ = setup_trainer
+    options["dataset_plugin"] = None
+    options["args"].average_tokens_across_devices = False
+    engine.config.moe = MoEConfig(z_loss_coeff=0.1, z_loss_normalization="supervised_tokens")
+    with pytest.raises(ValueError, match="average_tokens_across_devices"):
         _Trainer(**options)
 
 
