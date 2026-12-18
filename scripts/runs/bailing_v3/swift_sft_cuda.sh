@@ -8,6 +8,7 @@
 
 set -eo pipefail
 
+unset CDPATH
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd -P)"
 RUN_SWIFT="${REPO_ROOT}/scripts/runs/run_swift.py"
@@ -20,12 +21,41 @@ TT_CONFIG=${TT_CONFIG:-"${SCRIPT_DIR}/sft_cuda.yaml"}
 PYTHON=${PYTHON:-python3}
 
 # GPUS_PER_NODE is the source of truth for the local worker count.
-export NNODES=${NNODES:-1}
+# Default only unset counts so explicitly empty values fail validation.
+export NNODES=${NNODES-1}
+export GPUS_PER_NODE=${GPUS_PER_NODE-2}
+
+# Validate decimal inputs before using them in Bash arithmetic.
+if [[ ! "${GPUS_PER_NODE}" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'GPUS_PER_NODE must be a positive integer without leading zeros, got: %s\n' "${GPUS_PER_NODE}" >&2
+    exit 2
+fi
+
+if [[ ! "${NNODES}" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'NNODES must be a positive integer without leading zeros, got: %s\n' "${NNODES}" >&2
+    exit 2
+fi
+
+if [[ "${NNODES}" != "1" && ( -z "${NODE_RANK:-}" || -z "${MASTER_ADDR:-}" ) ]]; then
+    printf 'Multi-node training (NNODES=%s) requires explicit, non-empty NODE_RANK and MASTER_ADDR.\n' "${NNODES}" >&2
+    exit 2
+fi
+
 export NODE_RANK=${NODE_RANK:-0}
-export GPUS_PER_NODE=${GPUS_PER_NODE:-2}
+export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
+
+if [[ ! "${NODE_RANK}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf 'NODE_RANK must be a non-negative integer without leading zeros, got: %s\n' "${NODE_RANK}" >&2
+    exit 2
+fi
+
+if ! (( NODE_RANK < NNODES )); then
+    printf 'NODE_RANK (%s) must be less than NNODES (%s).\n' "${NODE_RANK}" "${NNODES}" >&2
+    exit 2
+fi
+
 export NPROC_PER_NODE="${GPUS_PER_NODE}"
 export WORLD_SIZE=$((NPROC_PER_NODE * NNODES))
-export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 export MASTER_PORT=${MASTER_PORT:-23556}
 
 # Training configuration.
@@ -106,7 +136,7 @@ export WANDB_DISABLED=${WANDB_DISABLED:-True}
 export TRANSFORMERS_VERBOSITY=${TRANSFORMERS_VERBOSITY:-error}
 export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
-mkdir -p -- "${OUTPUT_DIR}"
+mkdir -p -- "${OUTPUT_DIR}" "$(dirname -- "${LOG_FILE}")"
 if [[ "${NODE_RANK}" -eq 0 ]]; then
     # Refuse to overwrite an existing snapshot if a name collision occurs.
     (
@@ -124,6 +154,11 @@ fi
     echo "tt_config=${TT_CONFIG}"
     echo "world_size=${WORLD_SIZE}"
     echo "seq_len=${SEQ_LEN}"
+    echo "max_steps=${MAX_STEPS}"
+    echo "save_steps=${SAVE_STEPS}"
+    echo "seed=${SEED}"
+    echo "data_seed=${DATA_SEED}"
+    echo "resume_from_checkpoint=${RESUME_FROM_CHECKPOINT}"
     echo "probe_file=${PROBE_FILE}"
 } >> "${LOG_FILE}"
 
@@ -202,4 +237,4 @@ fi
 
 "${PYTHON}" -m torch.distributed.run "${DISTRIBUTED_ARGS[@]}" \
     "${ENTRYPOINT[@]}" "${SWIFT_ARGS[@]}" "$@" \
-    2>&1 | tee -a "${LOG_FILE}"
+    2>&1 | tee -a -- "${LOG_FILE}"
