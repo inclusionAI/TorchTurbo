@@ -31,6 +31,7 @@ from torchturbo.engine.optimizers import (
 )
 from torchturbo.engine.backends.fsdp2.config import CPUOffloadConfig
 from torchturbo.engine.config import (
+    EngineConfig,
     MuonOptimizerConfig,
     OptimizerBucketPolicy,
     QKClipConfig,
@@ -373,6 +374,111 @@ def test_muon_plan_accepts_resolved_recipe_config_and_classifies_parameters():
     assert "adamw_decay_parameters=0" in plan_repr
     assert "adamw_no_decay_parameters=1" in plan_repr
     assert "Parameter containing:" not in plan_repr
+
+
+@pytest.mark.parametrize("decay_norm_weights", [False, True])
+def test_muon_runtime_lrs_cover_matrix_and_fallback_groups(decay_norm_weights):
+    model = nn.Module()
+    model.visual = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
+    model.linear_proj = nn.Linear(4, 4)
+    model.text = nn.Linear(4, 4)
+    rates = {name: 0.01 for name, _ in model.visual.named_parameters(prefix="visual")}
+    rates.update({"linear_proj.weight": 0.03, "linear_proj.bias": 0.03})
+    plan = MuonPlan(
+        model,
+        recipe=MuonRecipe({}, decay_norm_weights=decay_norm_weights),
+        config=MuonOptimizerConfig(lr=0.1, adamw_lr=0.2, weight_decay=0.02),
+        parameter_lrs=rates,
+    )
+    options = {
+        name: (optimizer_name, group.optimizer_kwargs)
+        for optimizer_name, groups in plan.get_param_groups_by_optimizer_name().items()
+        for group in groups for name in group.params_by_fqn
+    }
+    for name, parameter in model.named_parameters():
+        optimizer_name, kwargs = options[name]
+        assert optimizer_name == ("Muon" if parameter.ndim == 2 else "AdamW")
+        default_lr = 0.1 if parameter.ndim == 2 else 0.2
+        assert kwargs["lr"] == rates.get(name, default_lr)
+        decay = not name.endswith(".bias")
+        if parameter.ndim == 1 and not decay_norm_weights:
+            decay = False
+        assert kwargs["weight_decay"] == (0.02 if decay else 0.0)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize("checkpoint_wrapped", [False, True])
+@pytest.mark.parametrize("decay_norm_weights", [False, True])
+def test_muon_resolves_recipe_no_decay_after_fsdp(
+    tmp_path, checkpoint_wrapped, decay_norm_weights
+):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from torchturbo.engine.model_fqn import build_model_fqn_map
+
+    model = nn.Module()
+    attention = nn.Module()
+    attention.A_log = nn.Parameter(torch.ones(4))
+    attention.dt_bias = nn.Parameter(torch.ones(4))
+    attention.projection = nn.Linear(4, 4)
+    attention.norm = nn.LayerNorm(4)
+    model.attention = checkpoint_wrapper(attention) if checkpoint_wrapped else attention
+    model.text = nn.Linear(4, 4)
+    fqn_map = build_model_fqn_map(model)
+    recipe = MuonRecipe(
+        {
+            "attention.A_log": ExcludeFromMuon(no_decay=True),
+            "attention.dt_bias": ExcludeFromMuon(no_decay=True),
+        },
+        decay_norm_weights=decay_norm_weights,
+    )
+    rates = {
+        name: 0.01 for name, _ in model.named_parameters()
+        if name.startswith("attention.")
+    }
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
+    )
+    try:
+        fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+        plan = MuonPlan(
+            model,
+            recipe=recipe,
+            config=MuonOptimizerConfig(lr=0.1, adamw_lr=0.2, weight_decay=0.1),
+            model_fqn_map=fqn_map,
+            parameter_lrs=rates,
+        )
+        options = {
+            name: (optimizer_name, group.optimizer_kwargs)
+            for optimizer_name, groups in plan.get_param_groups_by_optimizer_name().items()
+            for group in groups for name in group.params_by_fqn
+        }
+        for name in ("attention.A_log", "attention.dt_bias"):
+            optimizer_name, kwargs = options[fqn_map.parameters[name]]
+            assert optimizer_name == "AdamW"
+            assert kwargs["weight_decay"] == 0.0
+        matrix_name = fqn_map.parameters["attention.projection.weight"]
+        assert options[matrix_name][0] == "Muon"
+        assert options[matrix_name][1]["weight_decay"] == 0.1
+        norm_name = fqn_map.parameters["attention.norm.weight"]
+        assert options[norm_name][1]["weight_decay"] == (0.1 if decay_norm_weights else 0.0)
+        assert options["text.weight"][1]["weight_decay"] == 0.1
+        for name in rates:
+            assert options[name][1]["lr"] == 0.01
+    finally:
+        dist.destroy_process_group()
+
+
+def test_muon_rejects_unknown_no_decay_parameter():
+    with pytest.raises(ValueError, match="No-decay override.*missing"):
+        MuonPlan(
+            nn.Linear(2, 2),
+            recipe=MuonRecipe({"missing": ExcludeFromMuon(no_decay=True)}),
+            config=MuonOptimizerConfig(lr=0.1, weight_decay=0.1),
+        )
 
 
 def test_muon_plan_validates_its_config_and_recipe():
@@ -3508,6 +3614,7 @@ def test_fsdp2_muon_pure_fallback_builds_fixed_adamw_only():
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = SimpleNamespace(device=torch.device("cpu"))
     backend.fsdp_config = SimpleNamespace(cpu_offload=CPUOffloadConfig())
     backend._sp_size = 1
@@ -3544,6 +3651,7 @@ def test_fsdp2_builds_optimizer_class_plan_and_preserves_parameters():
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = SimpleNamespace(device=torch.device("cpu"))
     backend.fsdp_config = SimpleNamespace(cpu_offload=CPUOffloadConfig())
     backend._mesh = {"edp": object()}
@@ -3589,6 +3697,7 @@ def test_fsdp2_optimizer_class_plan_swaps_in_adamw_swap_for_optimizer_offload(
 
     device_runtime = SimpleNamespace(device=torch.device("cpu"))
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = device_runtime
     backend.fsdp_config = SimpleNamespace(
         cpu_offload=CPUOffloadConfig(
@@ -3619,6 +3728,7 @@ def test_fsdp2_optimizer_class_plan_rejects_non_adamw_for_optimizer_offload():
     from torchturbo.engine.backends.fsdp2.config import CPUOffloadMode
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = SimpleNamespace(device=torch.device("cpu"))
     backend.fsdp_config = SimpleNamespace(
         cpu_offload=CPUOffloadConfig(enabled=True, mode=CPUOffloadMode.OPTIMIZER)
@@ -3641,6 +3751,7 @@ def test_fsdp2_muon_allows_sp_and_returns_final_optimizer(monkeypatch, bias):
     from torchturbo.engine.backends.fsdp2.optimizers import FSDPDistributedMuon
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = SimpleNamespace(device=torch.device("cuda"))
     backend.fsdp_config = SimpleNamespace(cpu_offload=CPUOffloadConfig())
     backend._sp_size = 8
@@ -3680,6 +3791,7 @@ def test_fsdp2_muon_requires_pytorch_2_10(monkeypatch):
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = SimpleNamespace(device=torch.device("cuda"))
     backend.fsdp_config = SimpleNamespace(cpu_offload=CPUOffloadConfig())
     backend._mesh = {"edp": object()}
@@ -3719,6 +3831,7 @@ def test_fsdp2_rejects_unsupported_optimizer_plan():
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 
     backend = object.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
 
     class UnknownPlan(OptimizerPlan):
         def get_param_groups(self):

@@ -1,4 +1,4 @@
-"""Plugin system tests; ``torchturbo.engine.plugins`` loaded with a stubbed logger (no torch).
+"""Plugin system tests with a stubbed logger and no engine initialization.
 """
 
 from __future__ import annotations
@@ -175,3 +175,56 @@ def test_checkpoint_export_plugin_loads_without_platform_sdk(module, tmp_path):
     assert isinstance(plugin, module.CheckpointExportPlugin)
     plugin.on_hf_export(str(tmp_path))
     assert plugin.export_dir == str(tmp_path)
+
+
+def test_dataset_validation_defaults_to_no_op(module):
+    plugin = module.DatasetPlugin()
+    assert plugin.validate_training_config(None, micro_batch_size=1, max_length=128) is None
+    ctx = module.DatasetPrepareContext(encode_fn=dict, preprocess=list, max_length=128)
+    assert "runtime" not in ctx.__dataclass_fields__
+
+
+
+def test_decorator_alone_does_not_inject_plugin(module):
+    @module.register_plugin('explicit_only')
+    class ExplicitOnly(module.Plugin):
+        pass
+
+    assert ExplicitOnly.plugin_name == 'explicit_only'
+    assert module.PluginManager().plugins == []
+
+
+def test_finite_dataset_keeps_native_loader_and_metrics(module):
+    plugin = module.DatasetPlugin()
+    assert plugin.get_dataloader([{'input_ids': [1]}]) is None
+    assert "get_trainer_callbacks" not in vars(module.DatasetPlugin)
+
+
+def test_native_iterable_keeps_framework_loader_without_loader_hook(module):
+    from torch.utils.data import IterableDataset
+
+    class NativeDataset(IterableDataset):
+        def __iter__(self):
+            return iter(({'input_ids': [1]},))
+
+    dataset = NativeDataset()
+    plugin = module.DatasetPlugin()
+    assert plugin.get_dataloader(dataset) is None
+
+
+def test_loss_groups_are_declarative_dataset_metadata(module):
+    class GroupedDataset(module.DatasetPlugin):
+        def dataset_info(self, name):
+            return {"loss_groups": ("text", "multimodal")}
+
+    assert GroupedDataset().dataset_info("mixed")["loss_groups"] == ("text", "multimodal")
+
+
+def test_custom_loader_requires_explicit_state_hooks(module):
+    plugin = module.DatasetPlugin()
+    dataset = object()
+    with pytest.raises(NotImplementedError):
+        plugin.save_state(dataset, '/checkpoint-1', 1)
+    with pytest.raises(NotImplementedError):
+        plugin.load_state(dataset, '/checkpoint-1')
+    assert plugin.close(dataset) is None

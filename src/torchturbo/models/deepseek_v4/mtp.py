@@ -16,7 +16,7 @@ from torchturbo.models.modules.attention.ulysses import (
 )
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
-from ..modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
+from ..modules.moe.moe_layer import BaseMoELayer
 from .configuration_deepseek_v4 import DeepseekV4Config
 from .modeling_deepseek_v4 import (
     DeepseekV4Attention,
@@ -685,10 +685,9 @@ class DeepseekV4MTPForwarder:
             padding_mask = (shifted_segment_ids == 0) | (
                 shifted_segment_ids != local_segment_ids
             )
-            runtime_inputs = MoERuntimeInputs(padding_mask=padding_mask)
             for module in mtp_layer.modules():
                 if isinstance(module, BaseMoELayer):
-                    module.set_runtime_inputs(runtime_inputs)
+                    module.set_padding_mask(padding_mask)
             embedding_hidden_states = model.embed(mtp_input_ids)
             hidden_states, mtp_logits_i = mtp_layer(
                 hidden_states,
@@ -793,10 +792,9 @@ class DeepseekV4MTPForwarder:
         padding_mask = ~block_mask.repeat_interleave(block_size, dim=1)
         # Placeholder blocks still run for collective participation, but are
         # excluded from router losses and expert-bias statistics.
-        draft_runtime_inputs = MoERuntimeInputs(padding_mask=padding_mask)
         for module in model.mtp.modules():
             if isinstance(module, BaseMoELayer):
-                module.set_runtime_inputs(draft_runtime_inputs)
+                module.set_padding_mask(padding_mask)
 
         hidden_states = model.embed(draft_input_ids)
         # Reentrant checkpointing needs a grad input even with frozen embeddings.

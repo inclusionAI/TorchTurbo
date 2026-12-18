@@ -7,7 +7,7 @@
   # Modified by the TorchTurbo contributors.
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Union
 
 import torch
@@ -37,6 +37,8 @@ class MoERuntimeInputs:
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True
+    # Multiplier for the sum over routed tokens when using the LM denominator.
+    z_loss_grad_scale: float | torch.Tensor | None = None
 
 
 class BaseMoELayer(torch.nn.Module, ABC):
@@ -86,6 +88,10 @@ class BaseMoELayer(torch.nn.Module, ABC):
 
     def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
         self._runtime_inputs = inputs
+
+    def set_padding_mask(self, padding_mask: torch.Tensor) -> None:
+        """Override this layer's mask without mutating shared or checkpointed inputs."""
+        self._runtime_inputs = replace(self._runtime_inputs, padding_mask=padding_mask)
 
     @abstractmethod
     def forward(
@@ -180,6 +186,7 @@ class MoELayer(BaseMoELayer):
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
+                z_loss_grad_scale=self._runtime_inputs.z_loss_grad_scale,
             )
             logits = logits.view(-1, logits.shape[-1])
             # Reuse stage variables so completed layouts are not kept alive here.

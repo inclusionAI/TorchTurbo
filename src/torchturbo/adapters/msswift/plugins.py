@@ -46,7 +46,7 @@ class DatasetPluginBridge:
 
     def __init__(self) -> None:
         # name -> plugin for every provided dataset
-        self._provided: dict[str, object] = {}
+        self._provided: dict[str, DatasetPlugin] = {}
 
     def add(self, plugin) -> None:
         names = plugin.dataset_names()
@@ -101,20 +101,31 @@ class DatasetPluginBridge:
         return ``[train, val]``, or ``None`` when no installed plugin provides it."""
         route = self.resolve_dataset(args)
         if route is None:
+            from .engine_registry import get_engine_or_none
+
+            engine = get_engine_or_none()
+            if engine is not None and engine.metric_tracker.loss_groups:
+                engine.metric_tracker.set_loss_groups(())
             return None
         name, plugin = route
+        info = plugin.dataset_info(name)
         ctx = self.make_ctx(
-            plugin.dataset_info(name), args, template,
+            info, args, template,
             cache_path=cache_path, show_dataset=show_dataset,
         )
+        from .engine_registry import get_engine
+
+        engine = get_engine()
+        plugin.validate_training_config(
+            engine.config,
+            micro_batch_size=args.per_device_train_batch_size,
+            max_length=ctx.max_length,
+        )
+        engine.metric_tracker.set_loss_groups(tuple(info.get("loss_groups", ())))
         train_dataset, val_dataset = plugin.build_dataset(name, ctx)
-        # Engage the packing collator iff the dataset is pack-grouped
-        if isinstance(train_dataset[0], list):
-            template.packing = template.padding_free = True
         get_logger(__name__).info_rank0(
-            "Dataset plugin '%s' built '%s' (packed=%s): train=%d, val=%s (max_length=%s).",
-            plugin.plugin_name, name, template.packing, len(train_dataset),
-            "none" if val_dataset is None else len(val_dataset), ctx.max_length,
+            "Dataset plugin '%s' built '%s' (max_length=%s).",
+            plugin.plugin_name, name, ctx.max_length,
         )
         return [train_dataset, val_dataset]
 
@@ -127,7 +138,7 @@ class DatasetPluginBridge:
             return None
         return route[1].get_collate_fn()
 
-    def resolve_dataset(self, args) -> Optional[tuple[str, object]]:
+    def resolve_dataset(self, args) -> Optional[tuple[str, DatasetPlugin]]:
         """Return ``(name, plugin)`` for the dataset to take over; ``None`` keeps the
         native path. ``args.dataset`` naming a provided dataset wins; with no dataset
         or val_dataset named, a lone provided dataset takes over; several are

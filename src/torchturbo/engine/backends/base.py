@@ -173,8 +173,10 @@ class BaseBackend(ABC):
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
+        *,
+        model: nn.Module | None = None,
     ) -> Optimizer:
-        """Return a validated optimizer with all plan-defined step hooks installed."""
+        """Bind step hooks to the training model and its final optimizer."""
 
     def offload_optimizer(self) -> None:
         """Release prepared optimizer device resources at a cleared-gradient boundary."""

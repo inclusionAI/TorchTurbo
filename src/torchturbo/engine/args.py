@@ -118,6 +118,13 @@ class TorchTurboArgs:
         from gradients.
     mtp_log_loss:
         Log each raw MTP loss at info level. Defaults to ``False``.
+    moe_z_loss_normalization:
+        Normalize router z-loss gradients by routed tokens (default) or
+        supervised tokens across an optimizer step. Ignored at zero coefficient.
+    moe_expert_bias_update_rate:
+        Non-negative router bias step size per global batch. Zero disables load feedback.
+    moe_expert_bias_zero_mean:
+        Center each router's bias independently of the update rate.
     enable_dspark:
         Whether to run the DeepSeek-V4 DSpark training branch. Requires MTP
         layers to be enabled and a DSpark model configuration.
@@ -179,6 +186,9 @@ class TorchTurboArgs:
     mtp_loss_scaling_factor: float | None = 0.1
     moe_aux_loss_coeff: float = 0.0
     moe_z_loss_coeff: float = 0.0
+    moe_z_loss_normalization: str = "routed_tokens"
+    moe_expert_bias_update_rate: float = 0.0
+    moe_expert_bias_zero_mean: bool = False
     moe_token_dispatcher: str | None = None
     moe_virtual_expert_load_balance: bool | None = None
     mtp_log_loss: bool = False
@@ -561,6 +571,34 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         help="Z-loss coefficient for MoE router logits.",
     ),
     TurboArgSpec(
+        name="moe_z_loss_normalization",
+        args_name="moe_z_loss_normalization",
+        cli_name="--tt_moe_z_loss_normalization",
+        config_path="moe.z_loss_normalization",
+        type=str,
+        choices=("routed_tokens", "supervised_tokens"),
+        help="Normalize z-loss gradients by routed_tokens per microbatch (default) "
+        "or supervised_tokens across the optimizer step.",
+    ),
+    TurboArgSpec(
+        name="moe_expert_bias_update_rate",
+        args_name="moe_expert_bias_update_rate",
+        cli_name="--tt_moe_expert_bias_update_rate",
+        config_path="moe.expert_bias_update_rate",
+        type=float,
+        metavar="FLOAT",
+        help="Expert bias step size per global batch. Zero (default) disables load feedback.",
+    ),
+    TurboArgSpec(
+        name="moe_expert_bias_zero_mean",
+        args_name="moe_expert_bias_zero_mean",
+        cli_name="--tt_moe_expert_bias_zero_mean",
+        config_path="moe.expert_bias_zero_mean",
+        type=string_to_bool,
+        metavar="BOOL",
+        help="Center each router's expert bias even at zero update rate. Off by default.",
+    ),
+    TurboArgSpec(
         name="mtp_log_loss",
         args_name="mtp_log_loss",
         cli_name="--tt_mtp_log_loss",
@@ -858,6 +896,9 @@ def parse_torchturbo_args(argv: list[str]) -> tuple[TorchTurboArgs, list[str]]:
             args.mtp_loss_scaling_factor,
             args.moe_aux_loss_coeff,
             args.moe_z_loss_coeff,
+            args.moe_z_loss_normalization,
+            args.moe_expert_bias_update_rate,
+            args.moe_expert_bias_zero_mean,
             args.moe_token_dispatcher,
             args.moe_virtual_expert_load_balance,
             args.mtp_log_loss,

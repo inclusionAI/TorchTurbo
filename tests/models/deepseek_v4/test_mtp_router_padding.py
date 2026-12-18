@@ -16,7 +16,7 @@ from torchturbo.models.deepseek_v4 import mtp
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
@@ -93,9 +93,13 @@ def test_checkpoint_preserves_mtp_padding_for_each_forward(
     ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
     outputs, expected = [], []
     for boundaries in ([0, 3, 6], [0, 2, 6]):
+        grad_scale = 1.0 / boundaries[1]
+        for model in (candidate, reference):
+            model.mtp[0].ffn.set_runtime_inputs(MoERuntimeInputs(z_loss_grad_scale=grad_scale))
         cu = torch.tensor(boundaries, dtype=torch.int32)
         outputs += forwarder._mtp_logits(candidate, torch.zeros(1, 6, 4), ids, None, None, cu)
         expected += forwarder._mtp_logits(reference, torch.zeros(1, 6, 4), ids, None, None, cu)
+        assert candidate.mtp[0].ffn._runtime_inputs.z_loss_grad_scale == grad_scale
     latest_inputs = candidate.mtp[0].ffn._runtime_inputs
     for actual, ref in zip(outputs, expected):
         torch.testing.assert_close(actual, ref)

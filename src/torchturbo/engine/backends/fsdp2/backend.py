@@ -50,7 +50,7 @@ from torchturbo.utils.torch_utils import torch_version
 from ....logging import get_logger
 from ...backend_registry import register_backend
 from ...config import EngineConfig
-from ...distributed import assert_finite, init_process_group_if_needed
+from ...distributed import assert_finite, init_process_group_if_needed, compute_loss_normalizer
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig
@@ -1388,6 +1388,8 @@ class FSDP2Backend(BaseBackend):
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
+        *,
+        model: nn.Module | None = None,
     ) -> Optimizer:
         """Build and validate the complete optimizer, including plan-defined hooks."""
         if not isinstance(plan, OptimizerPlan):
@@ -1463,10 +1465,20 @@ class FSDP2Backend(BaseBackend):
                 sp_size=self._sp_size,
                 device=self.device,
             )
+        expert_bias = None
+        if model is not None:
+            from .expert_bias import install_expert_bias_update
+
+            moe = self.config.moe
+            expert_bias = install_expert_bias_update(
+                model, optimizer, config=moe,
+                group=self._world_mesh.get_group() if moe.expert_bias_update_rate else None,
+            )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,
             self.device_runtime,
             qk_clip_controller,
+            expert_bias,
         )
         return optimizer
 
@@ -1735,16 +1747,12 @@ class FSDP2Backend(BaseBackend):
         labels = inputs.pop("labels", None)
         assert labels is not None, "'labels' should not be None in inputs"
         loss_scale = inputs.pop("loss_scale", None)
+        labels_shifted = inputs.pop("labels_shifted", False)
 
         num_items_in_batch = kwargs.get("num_items_in_batch", None)
         sp_size = self.get_sp_info()["sp_size"]
         sp_group = self.get_sp_info()["sp_group"]
         sp_rank = self.get_sp_info()["sp_rank"]
-
-        # assert num_items_in_batch is not None, "'num_items_in_batch' should not be None"
-
-        # # Repeated calculation in SP group
-        # num_items_in_batch = num_items_in_batch // sp_size
 
         use_chunked_loss = self.config.loss_chunk.enabled and model.training
         mtp_loss_scaling_factor = self.config.mtp.loss_scaling_factor
@@ -1767,6 +1775,8 @@ class FSDP2Backend(BaseBackend):
             num_items_in_batch=num_items_in_batch,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             loss_scale=loss_scale,
+            labels_shifted=labels_shifted,
+            collect_loss_stats=kwargs.get("collect_loss_stats", False),
         )
         if dspark_loss_fn is not None:
             outputs.dspark_loss_fn = None
@@ -1789,6 +1799,7 @@ class FSDP2Backend(BaseBackend):
                         sp_group=sp_group,
                         sp_rank=sp_rank,
                         num_items_in_batch=num_items_in_batch,
+                        labels_shifted=labels_shifted,
                         cu_seq_lens=inputs.get("cu_seq_lens_q"),
                     )
                     num_tokens = (shifted_labels[0] != -100).sum()
@@ -1830,6 +1841,7 @@ class FSDP2Backend(BaseBackend):
         cu_seq_lens: torch.Tensor | None = None,
         ignore_index: int = -100,
         loss_scale: torch.Tensor | None = None,
+        labels_shifted: bool = False,
     ) -> tuple[
         list[torch.Tensor],
         list[float | torch.Tensor],
@@ -1839,39 +1851,7 @@ class FSDP2Backend(BaseBackend):
         use_num_items = num_items_in_batch is not None
         num_items_normalizer: float | torch.Tensor | None = None
         if use_num_items:
-            world_size = dist.get_world_size()
-            if torch.is_tensor(num_items_in_batch):
-                if num_items_in_batch.numel() != 1:
-                    raise ValueError(
-                        "num_items_in_batch must be a scalar tensor, got shape "
-                        f"{tuple(num_items_in_batch.shape)}"
-                    )
-                # The caller supplies a positive count. Preserve the exact
-                # floor-division and SP/world-size scaling on the device.
-                num_items_local = torch.div(
-                    num_items_in_batch, sp_size, rounding_mode="floor"
-                )
-                num_items_normalizer = num_items_local * sp_size / world_size
-            else:
-                num_items_value = int(num_items_in_batch)
-                # A fully masked microbatch can contribute zero. A zero
-                # step-level count means the whole optimizer step has no
-                # supervision and is invalid.
-                if num_items_value <= 0:
-                    raise ValueError(
-                        "num_items_in_batch must be positive, got "
-                        f"{num_items_value}"
-                    )
-                num_items_local = num_items_value // sp_size
-                if num_items_local <= 0:
-                    raise ValueError(
-                        "num_items_in_batch yields 0 valid tokens per SP rank "
-                        f"(num_items_in_batch={num_items_value}, "
-                        f"sp_size={sp_size}); the loss has no denominator"
-                    )
-                num_items_normalizer = (
-                    float(num_items_local * sp_size) / float(world_size)
-                )
+            num_items_normalizer = compute_loss_normalizer(num_items_in_batch, sp_size)
 
         sequence_ends = None
         if cu_seq_lens is not None:
@@ -1901,10 +1881,11 @@ class FSDP2Backend(BaseBackend):
             [] if loss_scale is not None else None
         )
         for shift_extra, prediction in enumerate(predictions):
-            shift = 1 + shift_extra
+            shift = shift_extra if labels_shifted else 1 + shift_extra
             labels_i = shift_targets(labels, shift, ignore_index)
             if sequence_ends is not None:
-                # Every prediction stream must target a token in its own sample.
+                # Pre-shifted labels can supervise EOS at the last logit.
+                # Only mask reads that leave the current sample's label range.
                 crosses_boundary = token_positions + shift >= sequence_ends
                 labels_i.masked_fill_(crosses_boundary, ignore_index)
             # Count before SP slicing because the denominator covers the full
@@ -1939,6 +1920,8 @@ class FSDP2Backend(BaseBackend):
         mtp_loss_scaling_factor: float,
         cu_seq_lens: torch.Tensor | None = None,
         loss_scale: torch.Tensor | None = None,
+        labels_shifted: bool = False,
+        collect_loss_stats: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Compute the total and per-stream LM losses with sequence parallelism."""
         if chunk_hidden_states is not None:
@@ -1953,6 +1936,7 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
+                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(hidden_states) - 1)
             (
@@ -1993,6 +1977,7 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
+                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(logits) - 1)
             total_loss, component_losses = logits_loss(
@@ -2003,12 +1988,26 @@ class FSDP2Backend(BaseBackend):
                 loss_scale=shifted_loss_scale,
             )
 
+        if collect_loss_stats:
+            # The count uses the exact targets supplied to CE, including packed
+            # boundaries and any pre-shifted labels. Piggyback on the SP sum.
+            num_tokens = (shifted_labels[0] != -100).sum().to(component_losses.dtype)
+            component_losses = torch.cat((component_losses, num_tokens.reshape(1)))
+
         if sp_size > 1 and sp_group is not None:
             total_loss = torch.distributed.nn.all_reduce(
                 total_loss, op=dist.ReduceOp.SUM, group=sp_group
             )
             component_losses = component_losses.clone()
             dist.all_reduce(component_losses, op=dist.ReduceOp.SUM, group=sp_group)
+
+        if collect_loss_stats:
+            num_tokens = component_losses[-1]
+            component_losses = component_losses[:-1]
+            # Undo only CE's own normalizer, never the adapter's GA/SP scaling.
+            outputs.loss_stats = torch.stack((
+                component_losses[0] * normalizers[0], num_tokens,
+            )).detach()
 
         return total_loss, tuple(component_losses.unbind())
 
