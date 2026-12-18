@@ -1,3 +1,6 @@
+from collections.abc import Iterator
+
+from torch import nn
 from typing_extensions import override
 
 from transformers import AutoModelForCausalLM
@@ -11,6 +14,13 @@ from ..weight_converter import BaseWeightConverter
 from .configuration_bailing_moe_v3 import BailingMoeV3Config
 from .modeling_bailing_moe_v3 import BailingMoeV3ForCausalLM
 
+
+def bailing_mtp_parameters(decoder: nn.Module) -> Iterator[tuple[str, nn.Parameter]]:
+    """Yield the predictor layers appended to the Bailing decoder."""
+    for index in range(decoder.config.num_hidden_layers, len(decoder.layers)):
+        yield from decoder.layers[index].named_parameters(prefix=f"model.layers.{index}")
+
+
 class BailingV3WeightConverter(BaseWeightConverter):
     @override
     def get_hf_gate_bias_name(self):
@@ -23,6 +33,11 @@ class BailingV3WeightConverter(BaseWeightConverter):
 class TurboBailingMoeV3ForCausalLM(TurboModel, BailingMoeV3ForCausalLM):
     config_class = BailingMoeV3Config
     base_model_prefix = "model"
+    supports_mtp_detach_heads = True
+
+    @override
+    def _named_mtp_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        return bailing_mtp_parameters(self.model)
 
     @override
     def get_weight_converter(self, parallel_context, model_path):

@@ -93,7 +93,11 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
                 pad_token_id=int(getattr(self.config, "pad_token_id", 0) or 0),
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(h) for h in mtp_hidden_states]
+            detach_heads = self._mtp_detach_heads and torch.is_grad_enabled()
+            mtp_logits = [
+                self.lm_head(hidden, detach_weight=True) if detach_heads else self.lm_head(hidden)
+                for hidden in mtp_hidden_states
+            ]
 
         loss = None
         if labels is not None:

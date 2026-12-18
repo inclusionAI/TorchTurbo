@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
+
 from transformers import PretrainedConfig
 
 import torch
@@ -12,6 +15,7 @@ from torch.optim import Optimizer
 
 from ...logging import get_logger
 from ...runtime import DeviceRuntime
+from ..config import ParameterGroup
 from ..model_fqn import ModelFQNMap
 from ..checkpoint.format import ComponentStatus
 
@@ -105,6 +109,7 @@ class BaseBackend(ABC):
     """
 
     name: str = ""
+    _detached_mtp_models: WeakSet[nn.Module] | tuple[nn.Module, ...] = ()
 
     def __init__(self, config: EngineConfig, device_runtime: DeviceRuntime) -> None:
         self.config = config
@@ -117,6 +122,7 @@ class BaseBackend(ABC):
             )
         self._device_runtime = device_runtime
         self._model_fqn_map: ModelFQNMap | None = None
+        self._detached_mtp_models: WeakSet[nn.Module] = WeakSet()
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -248,13 +254,43 @@ class BaseBackend(ABC):
             "(compute_diffusion_loss). Use a backend that implements it, e.g. FSDP2."
         )
 
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
-        """Clip the gradient norm of ``parameters`` in place; return the total norm.
+    def clip_grad_norm_(
+        self,
+        parameters: Iterable[nn.Parameter],
+        max_norm: float = 1.0,
+        norm_type: float = 2.0,
+    ) -> torch.Tensor:
+        """Clip gradients in place with a separate norm for detached MTP parameters.
 
-        Default delegates to :func:`torch.nn.utils.clip_grad_norm_`. Distributed
-        backends (e.g. FSDP2 with DTensor / expert-parallel grads) override this
-        with a sharding-aware implementation.
+        Return the main group's pre-clipping norm, or the MTP norm when only
+        the predictor has gradients.
         """
+        # Loading weights with assign=True can replace parameters after preparation.
+        mtp_ids = {
+            id(param)
+            for model in self._detached_mtp_models
+            for _, param in model.get_parameter_groups().get(ParameterGroup.MTP, ())
+        }
+        if not mtp_ids:
+            return self._clip_single_group_grad_norm_(parameters, max_norm, norm_type)
+
+        main_params = []
+        mtp_params = []
+        for param in parameters:
+            if id(param) in mtp_ids:
+                mtp_params.append(param)
+            else:
+                main_params.append(param)
+
+        main_norm = self._clip_single_group_grad_norm_(main_params, max_norm, norm_type)
+        if not mtp_params:
+            return main_norm
+        mtp_norm = self._clip_single_group_grad_norm_(mtp_params, max_norm, norm_type)
+        return main_norm if any(p.grad is not None for p in main_params) else mtp_norm
+
+    def _clip_single_group_grad_norm_(
+        self, parameters: Iterable[nn.Parameter], max_norm: float, norm_type: float
+    ) -> torch.Tensor:
         return nn.utils.clip_grad_norm_(parameters, max_norm, norm_type=norm_type)
 
     def __repr__(self) -> str:

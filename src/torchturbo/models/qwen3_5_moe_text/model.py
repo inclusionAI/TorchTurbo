@@ -24,6 +24,7 @@ from .modeling_qwen3_5_moe_text import Qwen3_5MoeTextForCausalLM
 class TurboQwen3_5MoeTextForCausalLM(TurboModel, Qwen3_5MoeTextForCausalLM):
     config_class = Qwen3_5MoeTextConfig
     base_model_prefix = "model"
+    supports_mtp_detach_heads = True
 
     patch_mtp_for_sp = _qwen3_5_moe_vlm.patch_mtp_for_sp
 

@@ -993,6 +993,7 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
 
 class Qwen3_5MoePreTrainedModel(PreTrainedModel):
     config: Qwen3_5MoeConfig
+    _mtp_detach_heads: bool = False
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Qwen3_5MoeDecoderLayer", "Qwen3_5MoeVisionBlock"]
@@ -1494,6 +1495,8 @@ class Qwen3_5MoeMultiTokenPredictor(nn.Module):
       mtp.layers.0.self_attn.*, mtp.layers.0.mlp.*              — on MTPLayer
     """
 
+    _mtp_detach_heads: bool = False
+
     def __init__(self, config: Qwen3_5MoeTextConfig):
         super().__init__()
         self.num_mtp_layers = int(getattr(config, "mtp_num_hidden_layers", 0) or 0)
@@ -1518,12 +1521,14 @@ class Qwen3_5MoeMultiTokenPredictor(nn.Module):
         pad_token_id: int = 0,
         **kwargs,
     ) -> list[torch.Tensor]:
+        detach_heads = self._mtp_detach_heads and torch.is_grad_enabled()
         mtp_outputs: list[torch.Tensor] = []
         cur_input_ids = input_ids
-        cur_hidden = hidden_states
+        cur_hidden = hidden_states.detach() if detach_heads else hidden_states
         for layer in self.layers:
             cur_input_ids = _roll_left_one(cur_input_ids, fill=pad_token_id)
             nxt_embeds = embed_tokens(cur_input_ids)
+            nxt_embeds = nxt_embeds.detach() if detach_heads else nxt_embeds
 
             normed_embeds = self.pre_fc_norm_embedding(nxt_embeds)
             normed_hidden = self.pre_fc_norm_hidden(cur_hidden)
@@ -2390,7 +2395,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
                 pad_token_id=int(getattr(self.config.text_config, "pad_token_id", 0) or 0),
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(h) for h in mtp_hidden_states]
+            detach_heads = self._mtp_detach_heads and torch.is_grad_enabled()
+            mtp_logits = [
+                self.lm_head(hidden, detach_weight=True) if detach_heads else self.lm_head(hidden)
+                for hidden in mtp_hidden_states
+            ]
 
         loss = None
         if labels is not None:

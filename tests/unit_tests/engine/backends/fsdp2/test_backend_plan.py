@@ -4,6 +4,7 @@ import os
 import sys
 import types
 from contextlib import nullcontext
+from weakref import WeakSet
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
@@ -18,8 +19,10 @@ import torch.nn as nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.config import CPUOffloadMode
+from torchturbo.engine.config import MTPConfig
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
+from torchturbo.models.base import TurboModel
 from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 from torchturbo.parallel import (
     FSDPParallelPlan,
@@ -60,7 +63,7 @@ def module_tags(module):
 def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
-        mtp=types.SimpleNamespace(enabled=mtp_enabled),
+        mtp=MTPConfig(enabled=mtp_enabled),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
     return backend
@@ -209,6 +212,56 @@ def test_grad_norm_matches_pytorch(monkeypatch, full_offload, norm_type, max_nor
     torch.testing.assert_close(norm, expected)
     torch.testing.assert_close(parameter.grad, reference.grad)
     assert backend.clip_grad_norm_([], max_norm, norm_type).item() == 0.0
+
+
+@pytest.mark.parametrize("full_offload", [False, True])
+@pytest.mark.parametrize("predictor_only", [False, True])
+def test_detached_mtp_gradient_clipping(monkeypatch, full_offload, predictor_only):
+    class Model(TurboModel, nn.Module):
+        _mtp_detach_heads = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.main = nn.Parameter(torch.zeros(2))
+            self.mtp = nn.Linear(2, 1)
+
+    backend = make_backend()
+    backend.fsdp_config = fsdp_config(full_offload=full_offload)
+    backend._mesh = None
+    backend._device_runtime = types.SimpleNamespace(device=torch.device("cpu"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **kwargs: None)
+
+    model = Model()
+    backend._detached_mtp_models = WeakSet([model])
+
+    def check_clipping():
+        main = model.main
+        predictor = model.mtp
+        if not predictor_only:
+            main.grad = torch.tensor([3.0, 4.0])
+        predictor.weight.grad = torch.tensor([[6.0, 8.0]])
+        predictor.bias.grad = torch.tensor([12.0])
+
+        norm = backend.clip_grad_norm_(iter([main, predictor.weight]), max_norm=1.0)
+        assert norm.item() == (10.0 if predictor_only else 5.0)
+        if not predictor_only:
+            torch.testing.assert_close(main.grad, torch.tensor([0.6, 0.8]))
+        torch.testing.assert_close(predictor.weight.grad, torch.tensor([[0.6, 0.8]]))
+        torch.testing.assert_close(predictor.bias.grad, torch.tensor([12.0]))
+
+    check_clipping()
+
+    old_main, old_weight = model.main, model.mtp.weight
+    state_dict = model.state_dict()
+    model.load_state_dict(state_dict, assign=True)
+    assert model.main is not old_main
+    assert model.mtp.weight is not old_weight
+
+    other_model = Model()
+    other_model.mtp.weight.grad = torch.tensor([[9.0, 12.0]])
+    backend._detached_mtp_models.add(other_model)
+    check_clipping()
+    torch.testing.assert_close(other_model.mtp.weight.grad, torch.tensor([[9.0, 12.0]]))
 
 
 class CheckpointBlock(TaggedModule):
@@ -887,6 +940,23 @@ def test_chunked_loss_keeps_output_embedding_separate_from_tail_norm(
     assert ("norm", False) in calls
     assert ("lm_head", False) in calls
     assert (["norm", "lm_head"], False) not in calls
+
+
+@pytest.mark.parametrize("mtp", [MTPConfig(), MTPConfig(enabled=True, detach_heads=True)])
+def test_prepare_model_rejects_active_lm_head_lora_with_chunked_loss(mtp):
+    pytest.importorskip("peft")
+    order = []
+    backend = make_preparing_backend(order, {"sp_size": 1})
+    backend.config.mtp = mtp
+    backend.config.loss_chunk.enabled = True
+    model = TaggedModule("root")
+    model.lm_head = nn.Linear(3, 7, bias=False)
+
+    with pytest.raises(
+        ValueError, match="loss_chunk does not support active unmerged PEFT adapters on lm_head"
+    ):
+        backend.prepare_model(model, peft_config={"r": 2, "target_modules": ["lm_head"]})
+    assert order == ["init_mesh", "replace"]
 
 
 @pytest.mark.parametrize("sp_size", [1, 2])
