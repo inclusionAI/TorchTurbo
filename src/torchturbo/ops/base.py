@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar
 
-from torchturbo.runtime import TurboDevice
+from torchturbo.runtime import DeviceRuntime, TurboDevice, get_device_runtime
 
 
 class OpPolicy(StrEnum):
@@ -44,6 +44,14 @@ class OpSpec:
 
 class OpImpl(ABC):
     __op_spec__: ClassVar[OpSpec | None] = None
+    _device_runtime: DeviceRuntime | None = None
+
+    @property
+    def device_runtime(self) -> DeviceRuntime:
+        """Runtime bound by the dispatcher, or the default for direct use."""
+        if self._device_runtime is None:
+            return get_device_runtime()
+        return self._device_runtime
 
     @classmethod
     def op_spec(cls) -> OpSpec:

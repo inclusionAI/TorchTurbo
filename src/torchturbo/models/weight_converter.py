@@ -102,13 +102,13 @@ class BaseWeightConverter:
         return 'up_proj'
 
     def get_experts_weight1_name(self):
-        return 'weight1'
+        return 'fc1_linear.weight'
 
     def get_expert_down_name(self):
         return 'down_proj'
 
     def get_experts_weight2_name(self):
-        return 'weight2'
+        return 'fc2_linear.weight'
 
     def get_moe_expert_mlp_name(self):
         return 'mlp'
@@ -141,10 +141,10 @@ class BaseWeightConverter:
         return self.get_experts_name() in name
 
     def is_expert_weight1(self, name):
-        return self.is_expert(name) and self.get_experts_weight1_name() in name
+        return self.is_expert(name) and name.endswith("." + self.get_experts_weight1_name())
 
     def is_expert_weight2(self, name):
-        return self.is_expert(name) and self.get_experts_weight2_name() in name
+        return self.is_expert(name) and name.endswith("." + self.get_experts_weight2_name())
 
     def is_expert_weight(self, name):
         """Return True if name is either expert weight1 or weight2."""
@@ -161,10 +161,13 @@ class BaseWeightConverter:
             return name.replace(self.get_router_bias_name(), self.get_hf_gate_bias_name())
         return name
 
+    def _expert_prefix(self, name):
+        return name.rsplit('.', 2)[0]
+
     def convert_expert_weight1_to_hf(self, name, only_local_experts = False):
         assert self.is_expert_weight1(name), "must be"
         assert self.moe_config != None, "must be"
-        prefix = name[:-8].replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
+        prefix = self._expert_prefix(name).replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
         gates = []
         ups = []
         for i in range(self.ep_size):
@@ -203,7 +206,7 @@ class BaseWeightConverter:
         num_local_experts = self.moe_config.num_moe_experts // self.ep_size
         experts = torch.split(tensor, self.config.hidden_size)
         start_index = self.ep_rank * num_local_experts
-        prefix = name[:-8].replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
+        prefix = self._expert_prefix(name).replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
         local_ep_sd = {}
         for i in range(num_local_experts):
             index = start_index + i
@@ -219,7 +222,7 @@ class BaseWeightConverter:
     def convert_expert_weight2_to_hf(self, name, only_local_experts = False):
         assert self.is_expert_weight2(name), "must be"
         assert self.moe_config != None, "must be"
-        prefix = name[:-8].replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
+        prefix = self._expert_prefix(name).replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
         downs = []
         for i in range(self.ep_size):
             if only_local_experts and i != self.ep_rank:
@@ -236,7 +239,7 @@ class BaseWeightConverter:
         assert self.moe_config != None, "must be"
         num_local_experts = self.moe_config.num_moe_experts // self.ep_size
         start_index = self.ep_rank * num_local_experts
-        prefix = name[:-8].replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
+        prefix = self._expert_prefix(name).replace(self.get_moe_expert_mlp_name(), self.get_hf_expert_mlp_name())
         experts = torch.split(tensor, self.config.moe_intermediate_size)
         local_ep_sd = {}
         for i in range(num_local_experts):
@@ -556,9 +559,6 @@ class FusedExpertWeightConverter(BaseWeightConverter):
 
     def get_fused_w2_name(self):
         return 'down_proj'
-
-    def _expert_prefix(self, name):
-        return name.rsplit('.', 1)[0]
 
     def convert_expert_weight1_to_hf(self, name, only_local_experts=False):
         # Fallback: per-expert format (e.g. MTP layers in Qwen3.5)

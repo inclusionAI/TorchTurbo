@@ -44,7 +44,7 @@ from torchturbo.parallel import (
     FSDPParallelPlan,
     FSDPPlanSpec,
 )
-from torchturbo.runtime import DeviceRuntime
+from torchturbo.runtime import CommPattern, DeviceRuntime
 from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
@@ -196,19 +196,20 @@ class FSDP2Backend(BaseBackend):
             )
 
         # Create all SP groups (all ranks must call this)
-        sp_group = None
+        sp_start = (rank // sp_size) * sp_size
+        sp_ranks = list(range(sp_start, sp_start + sp_size))
         for start in range(0, world_size, sp_size):
             ranks = list(range(start, start + sp_size))
-            group = dist.new_group(ranks)
+            group = self.device_runtime.new_process_group(ranks)
             if rank in ranks:
                 sp_group = group
         sp_rank = dist.get_rank(sp_group)
 
         logger.info_rank0(
-            "Created SP process group: sp_size=%d, rank=%d, " "group_ranks=%s",
+            "Created SP process group: sp_size=%d, rank=%d, group_ranks=%s (dedicated communicator)",
             sp_size,
             rank,
-            list(range((rank // sp_size) * sp_size, (rank // sp_size + 1) * sp_size)),
+            sp_ranks,
         )
 
         self._sp_size = sp_size
@@ -276,11 +277,6 @@ class FSDP2Backend(BaseBackend):
         if not dist.is_initialized():
             return None
 
-        try:
-            from torch.distributed.device_mesh import init_device_mesh
-        except ImportError:
-            raise ValueError("torch.distributed.device_mesh not available.")
-
         world_size = dist.get_world_size()
 
         ep_size = getattr(plan, "ep_size", 1)
@@ -291,15 +287,18 @@ class FSDP2Backend(BaseBackend):
                 f"sp_size ({sp_size}) for sequence parallelism."
             )
 
-        world_size = world_size
-        device_name = self.device.type
-        self._world_mesh = init_device_mesh(
-            device_name,
+        runtime = self.device_runtime
+        self._world_mesh = runtime.init_device_mesh(
             (world_size,),
             mesh_dim_names=("dp",),
         )
-        self._mesh = init_device_mesh(
-            device_name, (world_size // ep_size, ep_size), mesh_dim_names=("edp", "ep")
+        # MoE dispatch/combine all-to-all runs on the ep dimension; leave a
+        # degenerate dimension (ep_size == 1) unmarked.
+        dim_patterns = {"ep": CommPattern.ALL_TO_ALL} if ep_size > 1 else None
+        self._mesh = runtime.init_device_mesh(
+            (world_size // ep_size, ep_size),
+            mesh_dim_names=("edp", "ep"),
+            dim_patterns=dim_patterns,
         )
 
         logger.info_rank0("Created DeviceMesh")

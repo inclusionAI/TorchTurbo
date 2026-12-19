@@ -37,6 +37,9 @@ def _replace_qwen4_moe(
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
+        moe_virtual_expert_load_balance=(
+            engine_config.moe.virtual_expert_load_balance
+        ),
     )
     moe_layer = MoELayer(
         config=MoEConfig(**moe_config_kwargs),
@@ -62,6 +65,14 @@ def get_parallel_plan() -> FSDPParallelPlan:
                 placement=FSDPPlacementSpec(Shard(0), "edp")
             ),
             "model.language_model.layers.*.mlp": FSDPPlanSpec(
+                replace_module=_replace_qwen4_moe,
+                module_kwargs={"moe_submodules": moe_submodules},
+            ),
+            "mtp.layers.*": FSDPPlanSpec(activation_checkpoint=True),
+            "mtp.layers.*.mlp.experts": FSDPPlanSpec(
+                placement=FSDPPlacementSpec(Shard(0), "edp")
+            ),
+            "mtp.layers.*.mlp": FSDPPlanSpec(
                 replace_module=_replace_qwen4_moe,
                 module_kwargs={"moe_submodules": moe_submodules},
             ),

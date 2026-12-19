@@ -28,6 +28,8 @@ def restore_moe_runtime_inputs(
     """Use each graph's captured inputs and restore the caller's inputs on exit."""
     with ExitStack() as stack:
         for moe, inputs in snapshot:
+            if moe.config.moe_virtual_expert_load_balance:
+                stack.enter_context(moe.token_dispatcher._comm_manager.recompute_context())
             stack.callback(moe.set_runtime_inputs, moe._runtime_inputs)
             moe.set_runtime_inputs(inputs)
         yield

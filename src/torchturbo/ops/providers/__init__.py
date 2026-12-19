@@ -5,7 +5,6 @@ from pkgutil import walk_packages
 
 from torchturbo.runtime import TurboDevice
 
-
 def _iter_package_modules(package_name: str) -> tuple[str, ...]:
     package = import_module(package_name)
     modules: list[str] = []

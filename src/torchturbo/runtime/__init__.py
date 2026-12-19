@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .base import BaseProfiler, DeviceRuntime, TurboDevice
+from .base import BaseProfiler, CommPattern, DeviceRuntime, TurboDevice
 from .runtime import (
     get_device_name,
     get_device_runtime,
@@ -12,6 +12,7 @@ from .runtime import (
 
 __all__ = [
     "BaseProfiler",
+    "CommPattern",
     "DeviceRuntime",
     "get_device_name",
     "get_device_runtime",

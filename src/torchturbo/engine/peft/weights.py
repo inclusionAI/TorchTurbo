@@ -3,6 +3,7 @@
 This module collects all tensor-level operations on LoRA weights:
 
 - **Initialization**: :func:`init_lora_tensor`, :func:`get_peft_init_config`
+- **Forward weight view**: :func:`get_effective_weight`
 - **Delta computation**: :func:`compute_lora_delta_linear`,
   :func:`compute_lora_delta_grouped_mlp_w1`,
   :func:`compute_lora_delta_grouped_mlp_w2`, :func:`compute_dora_magnitude`
@@ -160,8 +161,8 @@ def build_lora_delta_map(model: torch.nn.Module) -> dict[str, tuple]:
         * For standard ``lora.Linear``:
           ``"model.layers.0.q_proj.weight" → (module, "weight")``
         * For ``GroupedMLPLoRA``:
-          ``"model.layers.0.mlp.experts.weight1" → (module, "weight1")``
-          ``"model.layers.0.mlp.experts.weight2" → (module, "weight2")``
+          ``"model.layers.0.mlp.experts.fc1_linear.weight" → (module, "weight1")``
+          ``"model.layers.0.mlp.experts.fc2_linear.weight" → (module, "weight2")``
     """
     delta_map: dict[str, tuple] = {}
 
@@ -174,8 +175,8 @@ def build_lora_delta_map(model: torch.nn.Module) -> dict[str, tuple]:
         # --- GroupedMLPLoRA (MoE expert layer) ---
         if GroupedMLPLoRA is not None and isinstance(module, GroupedMLPLoRA):
             clean_prefix = strip_peft_prefix(module_name)
-            delta_map[f"{clean_prefix}.weight1"] = (module, "weight1")
-            delta_map[f"{clean_prefix}.weight2"] = (module, "weight2")
+            delta_map[f"{clean_prefix}.fc1_linear.weight"] = (module, "weight1")
+            delta_map[f"{clean_prefix}.fc2_linear.weight"] = (module, "weight2")
             continue
 
         # --- Standard lora.Linear (duck-typing) ---
@@ -236,6 +237,21 @@ def compute_lora_delta_linear(lora_module: Any, weight_key: str) -> torch.Tensor
         delta = adapter_delta if delta is None else delta + adapter_delta
 
     return delta
+
+
+def get_effective_weight(module: nn.Module) -> torch.Tensor:
+    """Return the differentiable weight for a projection that reads it directly.
+
+    A PEFT LoRA Linear uses the same weight folding as export. Other
+    projections provide their own weight. The folded weight skips adapter
+    dropout.
+    """
+    from peft.tuners.lora import Linear as LoRALinear
+
+    if isinstance(module, LoRALinear):
+        base_weight = module.get_base_layer().weight
+        return merge_lora_linear(base_weight, module, "weight").to(base_weight.dtype)
+    return module.weight
 
 
 def merge_lora_linear(

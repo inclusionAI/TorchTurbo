@@ -6,8 +6,8 @@ with the PEFT library via ``LoraConfig._register_custom_module``.
 
 Design
 ------
-GroupedMLP stores all expert weights in two fused tensors (``weight1`` and
-``weight2``) and uses the ``grouped_matmul`` op to perform all expert
+GroupedMLP stores all expert weights in two fused tensors (``fc1_linear.weight`` and
+``fc2_linear.weight``) and uses the ``grouped_matmul`` op to perform all expert
 matmuls in a single fused launch when available.  Standard PEFT LoRA
 cannot be applied because:
 
@@ -184,6 +184,10 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
         nn.Module.__init__(self)
 
         # Validate unsupported features early.
+        if base_layer.config.moe_virtual_expert_load_balance:
+            raise ValueError(
+                "Virtual-expert load balancing does not support expert LoRA."
+            )
         if use_dora:
             raise ValueError(
                 "GroupedMLPLoRA does not support DoRA (use_dora=True)."
@@ -560,19 +564,19 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
             base_layer = self.get_base_layer()
 
             if safe_merge:
-                orig_w1 = base_layer.weight1.data.clone()
-                orig_w2 = base_layer.weight2.data.clone()
-                new_w1 = orig_w1 + delta_w1.view_as(base_layer.weight1)
-                new_w2 = orig_w2 + delta_w2.view_as(base_layer.weight2)
+                orig_w1 = base_layer.fc1_linear.weight.data.clone()
+                orig_w2 = base_layer.fc2_linear.weight.data.clone()
+                new_w1 = orig_w1 + delta_w1.view_as(base_layer.fc1_linear.weight)
+                new_w2 = orig_w2 + delta_w2.view_as(base_layer.fc2_linear.weight)
                 if not (torch.isfinite(new_w1).all() and torch.isfinite(new_w2).all()):
                     raise ValueError(
                         f"NaNs detected in merged weights for adapter {adapter_name!r}"
                     )
-                base_layer.weight1.data = new_w1
-                base_layer.weight2.data = new_w2
+                base_layer.fc1_linear.weight.data = new_w1
+                base_layer.fc2_linear.weight.data = new_w2
             else:
-                base_layer.weight1.data += delta_w1.view_as(base_layer.weight1)
-                base_layer.weight2.data += delta_w2.view_as(base_layer.weight2)
+                base_layer.fc1_linear.weight.data += delta_w1.view_as(base_layer.fc1_linear.weight)
+                base_layer.fc2_linear.weight.data += delta_w2.view_as(base_layer.fc2_linear.weight)
 
             self.merged_adapters.append(adapter_name)
 
@@ -593,8 +597,8 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
             self._active_adapter = prev_active
 
             base_layer = self.get_base_layer()
-            base_layer.weight1.data -= delta_w1.view_as(base_layer.weight1)
-            base_layer.weight2.data -= delta_w2.view_as(base_layer.weight2)
+            base_layer.fc1_linear.weight.data -= delta_w1.view_as(base_layer.fc1_linear.weight)
+            base_layer.fc2_linear.weight.data -= delta_w2.view_as(base_layer.fc2_linear.weight)
 
     # ------------------------------------------------------------------
     # Forward
@@ -666,8 +670,8 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
 
         if x.nelement() != 0:
             # Reshape base weights to 3-D for grouped GEMM.
-            w1 = base.weight1.view(E, H, -1)  # (E, H, fc1_out)
-            w2 = base.weight2.view(E, -1, H)  # (E, ffn, H)
+            w1 = base.fc1_linear.weight.view(E, H, -1)  # (E, H, fc1_out)
+            w2 = base.fc2_linear.weight.view(E, -1, H)  # (E, ffn, H)
 
             # ===== FC1: base GEMM + LoRA GEMM =====
             # Base fc1.
