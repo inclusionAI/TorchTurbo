@@ -22,7 +22,7 @@ from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
 from .config import EngineConfig, FreezePolicy, ParameterGroup
-from .distributed import compute_loss_normalizer
+from .loss_normalization import compute_supervised_token_normalizer
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
@@ -1094,13 +1094,15 @@ class TorchTurboEngine:
 
         parallel_context = self._get_parallel_context()
         runtime_inputs = model.get_moe_runtime_inputs(inputs, parallel_context)
-        if model.training and torch.is_grad_enabled() and self.config.moe.requires_global_token_count:
+        if model.training and torch.is_grad_enabled() and self.config.moe.requires_supervised_token_count:
             if num_items_in_batch is None:
                 raise ValueError(
                     "moe.z_loss_normalization='supervised_tokens' requires a world-summed "
                     "num_items_in_batch for the entire optimizer step"
                 )
-            normalizer = compute_loss_normalizer(num_items_in_batch, parallel_context["sp"]["sp_size"])
+            normalizer = compute_supervised_token_normalizer(
+                num_items_in_batch, parallel_context["sp"]["sp_size"]
+            )
             if normalizer <= 0:
                 raise ValueError("The global optimizer step has no supervised tokens")
             # The step denominator already includes all microbatches. Cancel

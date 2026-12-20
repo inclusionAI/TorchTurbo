@@ -1,5 +1,6 @@
 """Exercise Swift plugin checkpoints, step events and native HF token counts."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -9,7 +10,6 @@ from transformers import Trainer, TrainerControl, TrainerState
 from transformers.trainer_callback import CallbackHandler, DefaultFlowCallback
 
 from torchturbo.adapters.msswift import engine_registry
-from torchturbo.adapters.msswift.callbacks import DatasetCheckpointCallback, TorchTurboStepCallback
 from torchturbo.adapters.msswift.trainer import TurboTrainerMixin
 from torchturbo.engine import args as engine_args
 from torchturbo.engine.config import MoEConfig
@@ -61,18 +61,21 @@ def setup_trainer(monkeypatch, tmp_path):
     return options, engine, plugin
 
 
-def test_checkpoint_uses_swift_path_and_skips_model_exports(setup_trainer):
+def test_checkpoint_uses_swift_path_and_skips_model_exports(setup_trainer, monkeypatch):
     options, engine, plugin = setup_trainer
     trainer = _Trainer(**options)
+    monkeypatch.setattr(_BaseTrainer, "_save_checkpoint", lambda self, model, trial: None)
     trainer._load_from_checkpoint("/saved/first")
     plugin.load_state.assert_called_once_with(trainer.train_dataset, "/saved/first")
     engine.load_from_checkpoint.assert_called_once_with(trainer.model, "/saved/first")
-    state = TrainerState(global_step=2)
-    state.last_model_checkpoint = "/saved/second"
-    for model_only in (False, True):
-        trainer.args.save_only_model = model_only
-        trainer.callback_handler.on_save(trainer.args, state, TrainerControl())
-    plugin.save_state.assert_called_once_with(trainer.train_dataset, "/saved/second", 2)
+    trainer.state.global_step = 2
+    trainer._save_checkpoint(trainer.model, None)
+    checkpoint_dir = os.path.join(trainer.args.output_dir, "checkpoint-2")
+    plugin.save_state.assert_called_once_with(trainer.train_dataset, checkpoint_dir, 2)
+    trainer.args.save_only_model = True
+    trainer.state.global_step = 3
+    trainer._save_checkpoint(trainer.model, None)
+    plugin.save_state.assert_called_once_with(trainer.train_dataset, checkpoint_dir, 2)
 
 
 def test_repeated_training_advances_metrics_and_profiler_once_per_step(setup_trainer, monkeypatch):
@@ -83,8 +86,8 @@ def test_repeated_training_advances_metrics_and_profiler_once_per_step(setup_tra
         monkeypatch.setattr(engine_args, "get_torchturbo_args", lambda: config)
         trainer.train()
     callbacks = trainer.callback_handler.callbacks
-    assert sum(isinstance(cb, TorchTurboStepCallback) for cb in callbacks) == 1
-    assert sum(isinstance(cb, DatasetCheckpointCallback) for cb in callbacks) == 1
+    assert sum(type(cb).__name__ == "EngineMetricsCallback" for cb in callbacks) == 1
+    assert sum(type(cb).__name__ == "TorchTurboProfilingCallback" for cb in callbacks) == 1
     assert engine.reset_metrics.call_count == engine.finish_step.call_count == 3
     assert engine.start_profiling.call_args_list == [
         call(trainer.args.output_dir, True, None), call(trainer.args.output_dir, False, 2),
@@ -154,4 +157,3 @@ def test_ordinary_batches_keep_native_policy(setup_trainer):
     _, count = trainer.get_batch_samples(iter(rows), 1, torch.device("cpu"))
     assert count.item() == 0
     trainer.accelerator.gather.assert_not_called()
-    assert not any(isinstance(cb, DatasetCheckpointCallback) for cb in trainer.callback_handler.callbacks)

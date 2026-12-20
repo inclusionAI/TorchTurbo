@@ -165,7 +165,7 @@ def test_parse_torchturbo_args_moe_z_loss():
     config = build_from_args(args)
     assert config.moe.z_loss_coeff == 0.001
     assert config.moe.z_loss_normalization == "supervised_tokens"
-    assert config.moe.requires_global_token_count
+    assert config.moe.requires_supervised_token_count
     with pytest.raises(SystemExit):
         parse_torchturbo_args(["--tt_moe_z_loss_normalization", "unknown"])
 

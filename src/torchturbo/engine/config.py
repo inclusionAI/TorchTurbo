@@ -495,8 +495,8 @@ class MoEConfig:
     """Denominator for z-loss gradients. Metrics always use routed tokens."""
 
     @property
-    def requires_global_token_count(self) -> bool:
-        """Whether the router needs the supervised token count for the step."""
+    def requires_supervised_token_count(self) -> bool:
+        """Whether supervised-token normalization needs a global step count."""
         return self.z_loss_normalization == "supervised_tokens" and self.z_loss_coeff != 0.0
 
     def __post_init__(self) -> None:

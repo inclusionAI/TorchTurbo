@@ -17,34 +17,6 @@ logger = get_logger(__name__)
 DEFAULT_PROCESS_GROUP_TIMEOUT = timedelta(seconds=1800)
 
 
-def compute_loss_normalizer(
-    num_items_in_batch: int | torch.Tensor, sp_size: int
-) -> float | torch.Tensor:
-    """Return the step's supervised token count per data-parallel replica.
-
-    The trainer sums labels over the world before SP slicing. Remove the
-    duplicate rows, then divide by DP size to account for gradient averaging.
-    """
-    if torch.is_tensor(num_items_in_batch):
-        if num_items_in_batch.numel() != 1:
-            raise ValueError(
-                "num_items_in_batch must be a scalar tensor, got shape "
-                f"{tuple(num_items_in_batch.shape)}"
-            )
-        num_tokens = torch.div(num_items_in_batch.reshape(()), sp_size, rounding_mode="floor")
-    else:
-        count = int(num_items_in_batch)
-        if count <= 0:
-            raise ValueError(f"num_items_in_batch must be positive, got {count}")
-        num_tokens = count // sp_size
-        if num_tokens == 0:
-            raise ValueError(
-                "num_items_in_batch yields 0 valid tokens per SP rank "
-                f"(num_items_in_batch={count}, sp_size={sp_size})"
-            )
-    return num_tokens * sp_size / dist.get_world_size()
-
-
 def assert_finite(value: torch.Tensor, name: str) -> None:
     """Raise on all ranks if any local value is non-finite."""
     value = value.detach()

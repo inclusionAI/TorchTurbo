@@ -194,7 +194,7 @@ def test_z_loss_normalization_from_yaml_and_cli(tmp_path):
     args = ["--tt_config", path]
     moe = _build_from_argv(args).moe
     assert moe.z_loss_normalization == "supervised_tokens"
-    assert not moe.requires_global_token_count  # Zero coefficient.
+    assert not moe.requires_supervised_token_count  # Zero coefficient.
     overridden = _build_from_argv([*args, "--tt_moe_z_loss_normalization", "routed_tokens"])
     assert overridden.moe.z_loss_normalization == "routed_tokens"
     with pytest.raises(ValueError, match="moe.z_loss_normalization"):

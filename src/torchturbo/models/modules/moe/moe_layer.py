@@ -7,7 +7,7 @@
   # Modified by the TorchTurbo contributors.
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Optional, Union
 
 import torch
@@ -88,10 +88,6 @@ class BaseMoELayer(torch.nn.Module, ABC):
 
     def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
         self._runtime_inputs = inputs
-
-    def set_padding_mask(self, padding_mask: torch.Tensor) -> None:
-        """Override this layer's mask without mutating shared or checkpointed inputs."""
-        self._runtime_inputs = replace(self._runtime_inputs, padding_mask=padding_mask)
 
     @abstractmethod
     def forward(

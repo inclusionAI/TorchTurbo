@@ -50,7 +50,8 @@ from torchturbo.utils.torch_utils import torch_version
 from ....logging import get_logger
 from ...backend_registry import register_backend
 from ...config import EngineConfig
-from ...distributed import assert_finite, init_process_group_if_needed, compute_loss_normalizer
+from ...distributed import assert_finite, init_process_group_if_needed
+from ...loss_normalization import compute_supervised_token_normalizer
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig
@@ -1866,7 +1867,9 @@ class FSDP2Backend(BaseBackend):
         use_num_items = num_items_in_batch is not None
         num_items_normalizer: float | torch.Tensor | None = None
         if use_num_items:
-            num_items_normalizer = compute_loss_normalizer(num_items_in_batch, sp_size)
+            num_items_normalizer = compute_supervised_token_normalizer(
+                num_items_in_batch, sp_size
+            )
 
         sequence_ends = None
         if cu_seq_lens is not None:
