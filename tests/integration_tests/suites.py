@@ -27,10 +27,14 @@ class TestSuite:
     name: str
     cases: list[TestCase]
 
-    def select_cases(self, platform: str | None) -> list[TestCase]:
-        """Select cases from this suite matching ``platform``, or all cases when it is ``None``."""
+    def select_cases(
+        self, platform: str | None, path: str | None = None
+    ) -> list[TestCase]:
+        """Select cases from this suite matching ``platform`` and optional ``path``."""
         selected: list[TestCase] = []
         for case in self.cases:
+            if path is not None and case.path != path:
+                continue
             if platform is not None and case.platform != platform:
                 print(
                     f"Skip {case.path}: case platform is {case.platform}, "
@@ -73,7 +77,7 @@ class TestCaseCatalog:
         compare=True,
         metrics=Metrics(
             loss=MetricTolerance(atol=1.0e-5, rtol=1.0e-3),
-            grad_norm=MetricTolerance(atol=1.0e-5, rtol=0.1),
+            grad_norm=MetricTolerance(atol=1.0e-5, rtol=1.6e-2),
         ),
     )
 

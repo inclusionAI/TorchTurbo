@@ -41,6 +41,7 @@ from torchturbo.models.base import TurboModel
 from torchturbo.models.modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.runtime.cpu import CpuRuntime
+from tests.support.distributed import destroy_process_group
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +504,7 @@ class TestEngineSetup:
             assert engine.backend.device == torch.device("cpu")
             assert engine.model is None
         finally:
-            dist.destroy_process_group()
+            destroy_process_group()
 
     def test_prepare_model_not_supported_type(self, dummy_engine):
         from transformers import PretrainedConfig
@@ -825,13 +826,6 @@ class TestEngineSetup:
 
             def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
                 return torch.tensor(0.0)
-
-            def get_parallel_context(self):
-                return {
-                    "dp": {"dp_rank": 0, "dp_size": 1, "dp_group": None},
-                    "ep": {"ep_rank": 0, "ep_size": 1, "ep_group": None},
-                    "sp": {"sp_rank": 0, "sp_size": 1, "sp_group": None},
-                }
 
             def get_dp_info(self):
                 return {"dp_rank": 0, "dp_size": 1, "dp_group": None}

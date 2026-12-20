@@ -1,0 +1,4 @@
+-r common.txt
+transformers==5.9.0
+kernels>=0.12.0,<0.13
+peft==0.18.1

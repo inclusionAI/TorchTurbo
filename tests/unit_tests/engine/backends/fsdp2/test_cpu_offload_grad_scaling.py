@@ -77,7 +77,7 @@ def test_cpu_offload_scaling_from_fresh_process(accelerator):
 import sys
 import torch
 from torchturbo.runtime import get_device_runtime
-from unit_tests.engine.backends.fsdp2.test_cpu_offload_grad_scaling import _check_scaling
+from tests.unit_tests.engine.backends.fsdp2.test_cpu_offload_grad_scaling import _check_scaling
 
 torch.set_num_threads(1)
 runtime = get_device_runtime()

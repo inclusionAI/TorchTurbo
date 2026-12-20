@@ -1,0 +1,260 @@
+name: Test Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        required: false
+        default: ""
+        type: string
+      allow_unsafe_pr_checkout:
+        required: false
+        default: false
+        type: boolean
+      ci_type:
+        required: false
+        default: pull_request
+        type: string
+      artifact_prefix:
+        required: true
+        type: string
+      target_filter:
+        required: false
+        default: ""
+        type: string
+      image_filter:
+        required: false
+        default: ""
+        type: string
+      image_exclude:
+        required: false
+        default: ""
+        type: string
+      image_binding:
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-test-${{ inputs.artifact_prefix }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 20
+    outputs:
+      cpu_jobs: ${{ steps.plan.outputs.cpu_jobs || '[]' }}
+      cpu_job_count: ${{ steps.plan.outputs.cpu_job_count || '0' }}
+      container_jobs: ${{ steps.plan.outputs.container_jobs || '[]' }}
+      container_job_count: ${{ steps.plan.outputs.container_job_count || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ inputs.allow_unsafe_pr_checkout }}
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Generate plan
+        id: plan
+        env:
+          CI_TYPE: ${{ inputs.ci_type }}
+          TARGET_FILTER: ${{ inputs.target_filter }}
+          IMAGE_FILTER: ${{ inputs.image_filter }}
+          IMAGE_EXCLUDE: ${{ inputs.image_exclude }}
+          IMAGE_BINDING: ${{ inputs.image_binding }}
+        run: |
+          set -euo pipefail
+          args=(
+            --ci-type "$CI_TYPE"
+            --output "$RUNNER_TEMP/ci-plan/plan.json"
+          )
+          if [ -n "$TARGET_FILTER" ]; then
+            args+=(--target-filter "$TARGET_FILTER")
+          fi
+          if [ -n "$IMAGE_FILTER" ]; then
+            args+=(--image-filter "$IMAGE_FILTER")
+          fi
+          if [ -n "$IMAGE_EXCLUDE" ]; then
+            args+=(--image-exclude "$IMAGE_EXCLUDE")
+          fi
+          if [ -n "$IMAGE_BINDING" ]; then
+            args+=(--image-binding "$IMAGE_BINDING")
+          fi
+          python3 -m cicd plan "${args[@]}"
+
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-plan-${{ inputs.artifact_prefix }}
+          path: ${{ runner.temp }}/ci-plan
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+
+  cpu:
+    name: ${{ matrix.display_name }}
+    needs: plan
+    if: |
+      always() && needs.plan.result == 'success' &&
+      needs.plan.outputs.cpu_job_count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.cpu_jobs) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ inputs.allow_unsafe_pr_checkout }}
+
+      - uses: ./.github/actions/setup-ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-plan-${{ inputs.artifact_prefix }}
+          path: ${{ runner.temp }}/ci-plan
+
+      - name: Execute
+        env:
+          CI_VENV_ROOT: ${{ runner.temp }}/turbo-ci-venv
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-result"
+          python3 -m cicd execute \
+            --plan "$RUNNER_TEMP/ci-plan/plan.json" \
+            --job-id "${{ matrix.job_id }}" \
+            --output "$RUNNER_TEMP/ci-result/job-result.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-result-${{ inputs.artifact_prefix }}-${{ matrix.job_id }}
+          path: ${{ runner.temp }}/ci-result
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  accelerator:
+    name: ${{ matrix.display_name }}
+    needs: plan
+    if: |
+      always() && needs.plan.result == 'success' &&
+      needs.plan.outputs.container_job_count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.container_jobs) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    container:
+      image: ${{ matrix.image_ref }}
+      options: ${{ matrix.container_options }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ inputs.allow_unsafe_pr_checkout }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-plan-${{ inputs.artifact_prefix }}
+          path: ${{ runner.temp }}/ci-plan
+
+      - name: Execute
+        env:
+          CI_VENV_ROOT: /tmp/turbo-ci-venv
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/scripts${PYTHONPATH:+:$PYTHONPATH}"
+          mkdir -p "$RUNNER_TEMP/ci-result"
+          python3 -m cicd execute \
+            --plan "$RUNNER_TEMP/ci-plan/plan.json" \
+            --job-id "${{ matrix.job_id }}" \
+            --output "$RUNNER_TEMP/ci-result/job-result.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-result-${{ inputs.artifact_prefix }}-${{ matrix.job_id }}
+          path: ${{ runner.temp }}/ci-result
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  gate:
+    name: Gate
+    needs: [plan, cpu, accelerator]
+    if: always()
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ inputs.allow_unsafe_pr_checkout }}
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Download plan
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-plan-${{ inputs.artifact_prefix }}
+          path: ${{ runner.temp }}/ci-plan
+
+      - name: Download results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-result-${{ inputs.artifact_prefix }}-*
+          path: ${{ runner.temp }}/ci-results
+
+      - name: Judge
+        env:
+          PLAN: ${{ runner.temp }}/ci-plan/plan.json
+          RESULTS: ${{ runner.temp }}/ci-results
+          DECISION: ${{ runner.temp }}/ci-decision/decision.json
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-results"
+          python3 -m cicd gate \
+            --plan "$PLAN" \
+            --results "$RESULTS" \
+            --output "$DECISION" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-decision-${{ inputs.artifact_prefix }}
+          path: ${{ runner.temp }}/ci-decision
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
