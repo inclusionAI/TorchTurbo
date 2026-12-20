@@ -12,7 +12,6 @@ import torch.nn as nn
 from ...engine.checkpoint import CheckpointFormat
 from ...engine.checkpoint.layout import validate_output_dir
 from ...engine.distributed import assert_finite
-from ...engine.utils import enable_global_token_count
 from ...logging import get_logger
 from ...models.modules.cpu_resident import CPUResidentParameter
 
@@ -65,8 +64,6 @@ class TorchTurboTrainerBase:
             raise ValueError(
                 "TorchTurbo does not support externally supplied optimizers"
             )
-        if self.stage in {"sft", "pt"} and self._engine().config.moe.requires_global_token_count:
-            enable_global_token_count(self)
         self._maybe_upgrade_collator_for_mllm_pt()
         if self.stage == "pt":
             self.data_collator = LlamaFactoryInputCollator(self.data_collator)

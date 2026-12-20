@@ -12,9 +12,9 @@ from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 from transformers import PretrainedConfig
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.backends.fsdp2.expert_bias import install_expert_bias_update
+from torchturbo.engine.optimizers.expert_bias import install_expert_bias_finalizer
 from torchturbo.engine.backends.fsdp2.optimizers.memory import OptimizerMemoryController
-from torchturbo.engine.config import EngineConfig, MoEConfig
+from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.core import TorchTurboEngine
 from torchturbo.engine.optimizers import MuonRecipe, OptimizersContainer
 from torchturbo.models.base import TurboModel
@@ -34,13 +34,34 @@ def _router(experts=4):
     return router
 
 
+class _TorchDistributedCommunication:
+    def all_reduce_max(self, tensor):
+        if dist.is_initialized():
+            dist.all_reduce(tensor, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
+
+    def all_reduce_sum(self, tensor):
+        if dist.is_initialized():
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
+
+
 def _install(model, rate=1e-4, center=True):
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
-    controller = install_expert_bias_update(
-        model, optimizer, group=dist.group.WORLD,
-        config=MoEConfig(expert_bias_update_rate=rate, expert_bias_zero_mean=center),
+    controller = install_expert_bias_finalizer(
+        model, optimizer,
+        update_rate=rate, zero_mean=center,
+        communication=_TorchDistributedCommunication(),
     )
     return optimizer, controller
+
+
+def test_optimizer_finalizer_accepts_backend_neutral_communication():
+    router = _router()
+    optimizer, controller = _install(router)
+    assert controller is not None
+    assert controller._communication is not None
+    router(torch.eye(4)[:1])
+    optimizer.step()
+    assert not router.get_expert_counts().any()
 
 
 @pytest.mark.parametrize("center", [False, True])
@@ -176,7 +197,11 @@ def _distributed_step(rank, path):
             optimizer = engine.prepare_optimizer(**({} if managed else {"lr": 0.001, "weight_decay": 0.1}))
             assert isinstance(optimizer, OptimizersContainer) == managed
             if managed:
-                assert all(not child._optimizer_step_pre_hooks for child in optimizer)
+                children = tuple(optimizer)
+                assert children[0]._optimizer_step_pre_hooks
+                assert all(
+                    not child._optimizer_step_pre_hooks for child in children[1:]
+                )
             inputs = torch.eye(4)[rank].repeat(max(3 - rank, 1), 1) * 8
             for _ in range(2):
                 model(inputs, rank != 3).backward()

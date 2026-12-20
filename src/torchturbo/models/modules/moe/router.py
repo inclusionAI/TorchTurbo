@@ -162,6 +162,17 @@ class TopKRouter(Router):
             if self.expert_bias.dtype != torch.float32:
                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
 
+    def has_expert_counts(self) -> bool:
+        """Return whether this router collected tokens in the current step."""
+        counts = self._buffers.get("local_tokens_per_expert")
+        return counts is not None and bool(counts.any().item())
+
+    def reset_expert_counts(self) -> None:
+        """Discard transient routing counts without changing expert bias."""
+        counts = self._buffers.get("local_tokens_per_expert")
+        if counts is not None:
+            counts.zero_()
+
     def get_expert_counts(self) -> torch.Tensor:
         """Return local counts, including a zero contribution for an unused router."""
         counts = self._buffers.get("local_tokens_per_expert")

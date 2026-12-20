@@ -54,6 +54,7 @@ from ...distributed import assert_finite, init_process_group_if_needed, compute_
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig
+from .expert_bias_communication import FSDP2ExpertBiasCommunication
 from .optimizers.adamw import prepare_fsdp_adamw_optimizer
 from .optimizers.memory import OptimizerMemoryController
 from .prefetch import FSDPPrefetchManager
@@ -1385,6 +1386,14 @@ class FSDP2Backend(BaseBackend):
             "ep": self.get_ep_info(),
         }
 
+    def get_expert_bias_communication(self):
+        moe = self.config.moe
+        if not (moe.expert_bias_update_rate or moe.expert_bias_zero_mean):
+            return None
+        return FSDP2ExpertBiasCommunication(
+            self._world_mesh.get_group() if self._world_mesh is not None else None
+        )
+
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
@@ -1467,12 +1476,18 @@ class FSDP2Backend(BaseBackend):
             )
         expert_bias = None
         if model is not None:
-            from .expert_bias import install_expert_bias_update
+            from torchturbo.engine.optimizers.expert_bias import (
+                install_expert_bias_finalizer,
+            )
 
             moe = self.config.moe
-            expert_bias = install_expert_bias_update(
-                model, optimizer, config=moe,
-                group=self._world_mesh.get_group() if moe.expert_bias_update_rate else None,
+            communication = self.get_expert_bias_communication()
+            expert_bias = install_expert_bias_finalizer(
+                model,
+                optimizer,
+                update_rate=moe.expert_bias_update_rate,
+                zero_mean=moe.expert_bias_zero_mean,
+                communication=communication,
             )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,

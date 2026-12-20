@@ -19,7 +19,7 @@ from torchturbo.models.deepseek_v4.parallel_plan import _replace_moe_only
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.modules.moe.experts import GroupedMLP
 from torchturbo.models.modules.moe.module import ModuleSpec
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
@@ -408,8 +408,6 @@ def test_dspark_placeholder_blocks_do_not_train_router(
             }}),
         )
         moe = model.mtp[0].ffn
-        shared_inputs = MoERuntimeInputs(accumulate_tokens_per_expert=False, z_loss_grad_scale=0.25)
-        moe.set_runtime_inputs(shared_inputs)
         torch.nn.init.normal_(moe.experts.fc1_linear.weight, std=0.02)
         torch.nn.init.normal_(moe.experts.fc2_linear.weight, std=0.02)
         if checkpoint_mode is not None:
@@ -427,10 +425,6 @@ def test_dspark_placeholder_blocks_do_not_train_router(
         loss = outputs.dspark_loss_fn(torch.full_like(input_ids, -100))
         loss.backward()
 
-        assert shared_inputs.padding_mask is None
-        assert moe._runtime_inputs.padding_mask.all()
-        assert not moe._runtime_inputs.accumulate_tokens_per_expert
-        assert moe._runtime_inputs.z_loss_grad_scale == 0.25
         assert loss == 0
         assert moe.router.weight.grad is not None
         torch.testing.assert_close(moe.router.weight.grad, torch.zeros_like(moe.router.weight))

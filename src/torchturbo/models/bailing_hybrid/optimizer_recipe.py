@@ -51,8 +51,6 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
             "f_proj.weight": per_head,
             "g_proj.weight": per_head,
             "b_proj.weight": ExcludeFromMuon(),
-            "A_log": ExcludeFromMuon(no_decay=True),
-            "dt_bias": ExcludeFromMuon(no_decay=True),
         },
     }
     parameter_overrides: dict[str, MuonParameterOverride] = {}

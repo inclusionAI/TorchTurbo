@@ -18,6 +18,7 @@ from ..checkpoint.format import ComponentStatus
 if TYPE_CHECKING:
     from ...models.weight_converter import BaseWeightConverter
     from ..config import EngineConfig
+    from ..optimizers.expert_bias import ExpertBiasCommunication
     from ..optimizers.plan import OptimizerPlan
 
 
@@ -189,6 +190,24 @@ class BaseBackend(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} does not support optimizer restore"
         )
+
+    def get_expert_bias_communication(self) -> ExpertBiasCommunication | None:
+        """Return the backend collective used by expert-bias finalization.
+
+        Expert-bias arithmetic belongs to the optimizer layer. A distributed
+        backend only supplies the group or transport on which global router
+        counts are reduced. Backends without this capability fail explicitly
+        when expert-bias feedback is configured.
+        """
+        moe = getattr(self.config, "moe", None)
+        if moe is not None and (
+            getattr(moe, "expert_bias_update_rate", 0.0)
+            or getattr(moe, "expert_bias_zero_mean", False)
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not provide expert-bias communication"
+            )
+        return None
 
     @abstractmethod
     def get_dp_info(self) -> dict[str, Any]:

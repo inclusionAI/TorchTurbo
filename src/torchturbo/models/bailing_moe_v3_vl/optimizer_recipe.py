@@ -57,8 +57,6 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
             )
         else:
             # Keep weight decay from shifting the KDA time scale and gate offset.
-            parameter_overrides[f"{attention_fqn}.A_log"] = ExcludeFromMuon(no_decay=True)
-            parameter_overrides[f"{attention_fqn}.dt_bias"] = ExcludeFromMuon(no_decay=True)
             projections = [
                 "q_proj",
                 "k_proj",
@@ -72,5 +70,4 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
     return MuonRecipe(
         parameter_overrides=parameter_overrides,
         qk_clip_specs=qk_clip_specs,
-        decay_norm_weights=True,
     )

@@ -18,7 +18,7 @@ from .muon import FSDPDistributedMuon
 from .state import wrap_cpu_state
 
 if TYPE_CHECKING:
-    from ..expert_bias import ExpertBiasController
+    from ....optimizers.expert_bias import ExpertBiasController
     from ..qk_clip import QKClipController
 
 

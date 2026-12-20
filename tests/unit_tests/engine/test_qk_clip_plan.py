@@ -186,7 +186,7 @@ def test_bailing_recipe_selects_only_mla_and_configured_query(q_lora_rank):
     assert f"model.layers.0.attention.{query}.weight" in recipe.parameter_overrides
     assert "model.layers.1.attention.q_proj.weight" in recipe.parameter_overrides
     for suffix in ("A_log", "dt_bias"):
-        assert recipe.match(f"model.layers.1.attention.{suffix}") == ExcludeFromMuon(no_decay=True)
+        assert recipe.match(f"model.layers.1.attention.{suffix}") == ExcludeFromMuon()
     assert recipe.match("model.layers.1.attention.b_proj.weight") == ExcludeFromMuon()
 
 

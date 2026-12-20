@@ -16,6 +16,12 @@ from .muon import (
     Owned,
 )
 from .container import OptimizersContainer
+from .expert_bias import (
+    ExpertBiasCommunication,
+    ExpertBiasController,
+    ExpertBiasRouter,
+    install_expert_bias_finalizer,
+)
 from .qk_clip import MLAQKClipSpec, QKClipPlan, QKClipSpec
 from .plan import (
     OptimizerClassPlan,
@@ -26,6 +32,9 @@ from .plan import (
 
 __all__ = [
     "AttentionPerHeadComputeView",
+    "ExpertBiasCommunication",
+    "ExpertBiasController",
+    "ExpertBiasRouter",
     "BatchedMatrixComputeView",
     "collect_module_muon_specs",
     "ExcludeFromMuon",
@@ -39,6 +48,7 @@ __all__ = [
     "MuonRecipe",
     "MuonSpecProvider",
     "Owned",
+    "install_expert_bias_finalizer",
     "OptimizerClassPlan",
     "OptimizerPlan",
     "OptimizerRecipe",

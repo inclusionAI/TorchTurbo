@@ -31,7 +31,6 @@ def test_native_image_training_keeps_mrope(tmp_path, padding_side, packing):
 
     from torchturbo.adapters.llamafactory_v0.patches import PackedInputCollatorPatch
     from torchturbo.adapters.llamafactory_v0.trainer import make_torchturbo_trainer
-    from torchturbo.engine.config import EngineConfig
     from torchturbo.models.base import TurboModel
     from torchturbo.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
 
@@ -61,10 +60,6 @@ def test_native_image_training_keeps_mrope(tmp_path, padding_side, packing):
             return CausalLMOutputWithPast(loss=self.weight * 0, logits=logits)
 
     class Engine:
-        config = EngineConfig.from_dict({
-            "moe": {"z_loss_coeff": 0.1, "z_loss_normalization": "supervised_tokens"},
-        })
-
         def compute_loss(self, model, inputs, **kwargs):
             outputs = model(**inputs)
             return outputs.loss, outputs
@@ -165,10 +160,8 @@ def test_native_image_training_keeps_mrope(tmp_path, padding_side, packing):
         expected_cu = [0, 8, 11, 19, 22] if packing == "ordinary_batched" else [0, 8, 11]
         assert training_batch["cu_seq_lens_q"].tolist() == expected_cu
         assert training_batch["labels"][0, expected_cu[:-1]].eq(-100).all()
-        _, count = trainer.get_batch_samples(iter([training_batch]), 1, torch.device("cpu"))
-        assert count == training_batch["labels"].ne(-100).sum()
         trainer.current_gradient_accumulation_steps = 1
-        trainer.compute_loss(model, training_batch, num_items_in_batch=count)
+        trainer.compute_loss(model, training_batch)
         torch.testing.assert_close(model.forward_positions[1:], expected_positions)
         assert model.forward_cu.tolist() == expected_cu
     finally:

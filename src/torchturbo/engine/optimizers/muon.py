@@ -316,9 +316,7 @@ class MuonParameterSpec:
 
 @dataclass(frozen=True, slots=True)
 class ExcludeFromMuon:
-    """Use AdamW, optionally exempting this parameter from weight decay."""
-
-    no_decay: bool = False
+    """Keep a parameter out of Muon and leave it to the fallback optimizer."""
 
 
 # A parameter override is either a Muon matrix layout or an explicit exclusion.
@@ -373,7 +371,6 @@ class MuonRecipe(OptimizerRecipe):
 
     parameter_overrides: Mapping[str, MuonParameterOverride]
     qk_clip_specs: Mapping[str, QKClipSpec] = field(default_factory=dict)
-    decay_norm_weights: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameter_overrides, Mapping):
@@ -554,10 +551,6 @@ class MuonPlan(OptimizerPlan):
             for pattern in recipe.parameter_overrides
             if not any(match_fqn(pattern, fqn) for fqn in model_fqns)
         ]
-        for pattern in unmatched_patterns:
-            override = recipe.parameter_overrides[pattern]
-            if isinstance(override, ExcludeFromMuon) and override.no_decay:
-                raise ValueError(f"No-decay override matched no parameter: {pattern!r}")
         if unmatched_patterns:
             # TODO: Raise ValueError when unmatched recipe patterns become errors.
             logger.warning_rank0(
@@ -598,9 +591,7 @@ class MuonPlan(OptimizerPlan):
                 override = full_matrix if use_muon else default_adamw
             if isinstance(override, ExcludeFromMuon):
                 if (
-                    override.no_decay
-                    or fqn.endswith(".bias")
-                    or (parameter.ndim == 1 and not recipe.decay_norm_weights)
+                    fqn.endswith(".bias") or parameter.ndim == 1
                 ):
                     adamw_no_decay.append(fqn)
                 else:
