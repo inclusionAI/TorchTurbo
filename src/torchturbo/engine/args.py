@@ -173,6 +173,7 @@ class TorchTurboArgs:
     gbs: int | None = None
     gradient_checkpointing: bool = True
     ac_use_reentrant: bool = False
+    ac_offload_input_to_cpu: bool = False
     cpu_offload: CPUOffloadConfig = field(default_factory=CPUOffloadConfig)
     cpu_offload_enabled: bool | None = None
     enable_mtp: bool = False
@@ -357,6 +358,16 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         metavar="BOOL",
         help="Enable or disable TorchTurbo-owned activation checkpointing. "
         "Replaces TORCH_TURBO_GRADIENT_CHECKPOINTING.",
+    ),
+    TurboArgSpec(
+        name="ac_offload_input_to_cpu",
+        args_name="ac_offload_input_to_cpu",
+        cli_name="--tt_ac_offload_input_to_cpu",
+        config_path="activation_checkpointing.offload_input_to_cpu",
+        type=string_to_bool,
+        metavar="BOOL",
+        help="Check only the first positional argument of each FSDP2 activation "
+        "checkpoint and offload it to CPU if eligible.",
     ),
     TurboArgSpec(
         name="ac_use_reentrant",

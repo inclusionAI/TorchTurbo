@@ -834,7 +834,11 @@ class FSDP2Backend(BaseBackend):
 
         from torchturbo.models.modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
 
-        from .activation_checkpointing import fsdp_recompute_context, restore_moe_runtime_inputs
+        from .activation_checkpointing import (
+            fsdp_recompute_context,
+            offload_checkpoint_input,
+            restore_moe_runtime_inputs,
+        )
 
         target_modules: list[tuple[str, nn.Module]] = []
         for fqn, submodule in model.named_modules():
@@ -894,6 +898,7 @@ class FSDP2Backend(BaseBackend):
             )
 
             use_reentrant = self.config.activation_checkpointing.use_reentrant
+            offload_input = self.config.activation_checkpointing.offload_input_to_cpu
 
             @functools.wraps(original_forward)
             def checkpointed_forward(*args, **kwargs):
@@ -925,12 +930,14 @@ class FSDP2Backend(BaseBackend):
                     return nullcontext(), recompute_context(module, False, replay_inputs)
 
                 if not use_reentrant:
-                    return checkpoint(
-                        base_fn,
-                        *args,
-                        use_reentrant=False,
-                        context_fn=checkpoint_context_fn,
-                    )
+                    input_context = offload_checkpoint_input(args, checkpoint_kwargs) if offload_input else nullcontext()
+                    with input_context:
+                        return checkpoint(
+                            base_fn,
+                            *args,
+                            use_reentrant=False,
+                            context_fn=checkpoint_context_fn,
+                        )
 
                 def run_fn(*a, **kw):
                     if torch.is_grad_enabled():
