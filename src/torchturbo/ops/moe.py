@@ -26,7 +26,7 @@ class VirtualExpertPlannerWorkspace:
         # Evaluation may initialize a layer before its first training forward.
         with torch.inference_mode(False):
             window, self.histogram_handle = self.runtime.allocate_communication_buffer(
-                ep_size * num_experts, dtype=torch.int64, device=device, group=group,
+                ep_size * num_experts, dtype=torch.int32, device=device, group=group,
                 peer_access=True,
             )
             self.gathered_counts = window.view(ep_size, num_experts)
