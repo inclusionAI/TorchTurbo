@@ -19,7 +19,7 @@ from ...engine.config import EngineConfig
 from ...engine.backends.fsdp2.config import CPUOffloadMode
 from ...engine.metrics.flops import BaseModelFlops
 from ...logging import get_logger
-from ...ops import OpPolicy
+from ...ops import OpPolicy, get_ops
 from ...parallel import FSDPParallelPlan
 from ...runtime import TurboDevice, get_device_runtime
 from ..base import TurboModel
@@ -70,10 +70,11 @@ def validate_indexer_kl_startup(
         if config.indexer_kl_loss_coeff != reference_coefficient:
             raise ValueError("DeepSeek V4.1 requires the same indexer_kl_loss_coeff on all ranks.")
         if reference_coefficient:
-            from .npu import check_indexer_kl_config, load_indexer_kl_kernels
+            from .npu import check_indexer_kl_config
 
             check_indexer_kl_config(config, enabled)
-            load_indexer_kl_kernels()
+            get_ops().get_impl("sli_kl_loss_grad_metadata")
+            get_ops().get_impl("sli_kl_loss")
 
     collective_check(validate)
 

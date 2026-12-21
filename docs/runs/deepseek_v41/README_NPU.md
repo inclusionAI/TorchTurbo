@@ -33,14 +33,17 @@ Use separate environments for ms-swift 4.4.2 and LLaMA-Factory 0.9.5.
 Swift's JSON preprocessor uses `datasets.features.Json` (tested with
 `datasets==4.8.4`). LLaMA-Factory 0.9.5 checks for `datasets<=4.0.0`.
 Install the appropriate framework and TorchTurbo before launching. On
-Ascend, source the CANN environment and check the vendor package on each
-host. The sparse MLA and Lightning Indexer kernels must also be available
-for SP or Indexer KL.
+Ascend, install DSV4.1-compatible CANN operators on every host. SP requires
+Sparse MLA forward, backward and both metadata functions. Indexer KL also
+requires Lightning Indexer and its KL kernels. The provider checks the
+callable interfaces. Run the packed Sparse MLA test on the target image
+to verify kernel compatibility before a multi-node run.
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 python -c 'import acl, cann_ops_transformer, torch, torch_npu; assert torch.npu.is_available(); assert callable(cann_ops_transformer.compressor)'
+python -m pytest -q tests/unit_tests/ops/npu/test_deepseek_v41_sparse_attention.py
 ```
 
 Both launchers use [engine_sft.yaml](../../../scripts/runs/deepseek_v41/engine_sft.yaml)
@@ -159,10 +162,16 @@ parallel topology, or Ascend environment.
 
 ### CSA2 Compressor Selection
 
-CANN CSA2 is preferred under AUTO for supported BF16 packed configurations.
-Check that `DeepSeek V4.1 NPU fusions` includes `csa2_compressor` when
-validating a CANN run. Under BF16 FSDP2, both routes receive the same BF16
-projection weights from the forward pass. The Torch Compressor converts
+For supported BF16 packed inputs, AUTO prefers the built-in CANN provider
+by default. `csa2_compressor` in `DeepSeek V4.1 NPU fusions` indicates
+that the fused path is enabled. Plugins and overrides can select a different
+provider. For a CANN run, also check that the dispatcher's `compressor` row
+lists `cann_compressor` under `Implementation`. Use a packed sample with at
+least one complete compression block to exercise the kernel. An empty
+block set takes the Torch fallback.
+
+Under BF16 FSDP2, both routes receive the same BF16 projection weights
+from the forward pass. The Torch Compressor converts
 those weights and activations to FP32 for its projection and pooling.
 AdamW continues to update the sharded FP32 parameters.
 
@@ -189,10 +198,12 @@ compression and normalization.
 `--tt_op_policy native` skips the DSV4.1 fused plan. Use SP1 and
 `text_config.indexer_kl_loss_coeff: 0` in that mode. DSV4.1 resolves its
 model-local fusions only under AUTO, so CUSTOM also skips that plan.
-Public `ops.overrides` apply to dispatcher-managed ops. They cannot force
-the model-local CANN Compressor. Under AUTO, an alternate RMSNorm, SwiGLU,
-or Sparse MLA provider override can prevent the corresponding DSV4.1 fused
-route from being installed.
+Under AUTO, the dispatcher selects eligible providers by priority or
+`ops.overrides`. The model uses the same RMSNorm provider after CSA2 pooling
+and in the decoder. If RMSNorm resolves to Native, the model keeps its
+native RMSNorm and Compressor to preserve the BF16 output boundary.
+Shape checks, the Compressor disable flag and cross-rank agreement still
+apply to external providers.
 
 ### Indexer KL and Full-Checkpoint Verification
 
@@ -224,15 +235,16 @@ validation.
 
 ## Implementation map
 
-Paths below are relative to [the model directory](../../../src/torchturbo/models/deepseek_v41).
+Model files are in [deepseek_v41](../../../src/torchturbo/models/deepseek_v41).
+NPU providers are in [ops/providers/npu](../../../src/torchturbo/ops/providers/npu).
 
 | Commit | Responsibility | Entry points |
 | --- | --- | --- |
 | M01 | Native model, HF conversion, standard FSDP2 and EP | `modeling_deepseek_v41.py`, `model.py`, `parallel_plan.py`, `mfu.py` |
-| M02–M03 | RMSNorm, SwiGLU and mHC | `npu.py` fusion selection and installation |
-| M04–M05 | CANN CSA2, sparse MLA and Lightning Indexer | `npu.py` adapters |
+| M02–M03 | RMSNorm, SwiGLU and mHC | `npu.py` selection, `mhc_pre_sinkhorn_premix.py`, `mhc_post.py` |
+| M04–M05 | CANN CSA2, sparse MLA and Lightning Indexer | `npu.py` packing, `cann_compressor.py`, `sparse_flash_mla.py`, `lightning_indexer_v2.py`, `sparse_lightning_indexer.py` |
 | M06 | Packed and SP training | `packed_metadata.py`, `install_sequence_parallel()` |
-| M07 | Indexer KL | `model.py` startup, `modeling_deepseek_v41.py` target, `npu.py` backward |
+| M07 | Indexer KL | `model.py` startup, `modeling_deepseek_v41.py` target, `sparse_lightning_indexer_kl_loss_grad.py` backward |
 | M08 | Frozen node-shared Host Engram | `engram.py`, `model.py` |
 | M10–M11 | Swift and LF | `swift_template.py`, `lf_template.py`, [launchers](../../../scripts/runs/deepseek_v41) |
 | M12 | Training and validation guide | This document |

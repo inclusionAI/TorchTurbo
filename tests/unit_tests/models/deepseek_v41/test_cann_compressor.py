@@ -3,7 +3,9 @@
 import pytest
 import torch
 
-from torchturbo.models.deepseek_v41.npu import compress_csa2
+from torchturbo.models.deepseek_v41.npu import select_compressor
+from torchturbo.ops import get_or_create_ops
+from torchturbo.runtime import get_device_runtime
 
 from .reference_csa2 import assert_cann_matches_torch, csa2_case, torch_csa2
 
@@ -12,21 +14,24 @@ from .reference_csa2 import assert_cann_matches_torch, csa2_case, torch_csa2
     ("lengths", "after_adamw"),
     [((1, 17, 130, 257), False), ((1023, 1, 1026), False), ((12, 13), True)],
 )
-def test_cann_csa2_matches_effective_bf16_reference(lengths, after_adamw, record_property):
+def test_cann_csa2_matches_effective_bf16_reference(lengths, after_adamw, record_property, monkeypatch):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("CSA2 CANN test requires an NPU")
     vendor = pytest.importorskip("cann_ops_transformer")
     config, x, dy, master = csa2_case(5120, lengths, seed=8097, after_adamw=after_adamw)
     vendor_calls = []
+    compressor = vendor.compressor
 
     def observe_vendor(activation, wkv, wgate, *args, **kwargs):
         assert activation.dtype is wkv.dtype is wgate.dtype is torch.bfloat16
         vendor_calls.append(True)
-        return vendor.compressor(activation, wkv, wgate, *args, **kwargs)
+        return compressor(activation, wkv, wgate, *args, **kwargs)
 
-    def fused(model, activation, mask, positions):
-        return compress_csa2(model, activation, mask, positions, cann=observe_vendor)
+    monkeypatch.setattr(vendor, "compressor", observe_vendor)
+    get_or_create_ops(device_runtime=get_device_runtime())
+    fused = select_compressor(5120)
+    assert fused is not None
 
     errors = assert_cann_matches_torch(config, x, dy, master, lengths, fused)
     assert len(vendor_calls) == 1

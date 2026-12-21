@@ -5,6 +5,7 @@ import torch
 
 from torchturbo.models.deepseek_v41.npu import indexer_kl_sum, packed_indexer_kl_sum
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
+from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
 
 
@@ -16,6 +17,7 @@ def test_indexer_kl_vendor_gradients(mass, ratio):
         pytest.skip("The Indexer KL gradient kernel requires NPU.")
     import cann_ops_transformer as vendor
 
+    get_or_create_ops(device_runtime=runtime)
     device = runtime.device
     torch.manual_seed(1806)
     tokens, heads, dim, topk = 12, 32, 128, 512

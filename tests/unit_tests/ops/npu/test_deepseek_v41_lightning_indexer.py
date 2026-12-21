@@ -8,6 +8,7 @@ from torchturbo.models.deepseek_v41.npu import check_indexer_kernels, select_ind
 from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Indexer
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import SequenceParallelContext
+from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
 
 
@@ -16,6 +17,7 @@ def test_fused_indexer_selects_only_the_valid_sample_blocks(ratio, candidate):
     runtime = get_device_runtime()
     if runtime.turbo_device is not TurboDevice.NPU:
         pytest.skip("The Lightning Indexer requires NPU.")
+    get_or_create_ops(device_runtime=runtime)
     device = runtime.device
     torch.manual_seed(1806)
     config = DeepseekV41TextConfig(
@@ -58,6 +60,7 @@ def test_candidate_pool_changes_the_consumers_top_512():
     runtime = get_device_runtime()
     if runtime.turbo_device is not TurboDevice.NPU:
         pytest.skip("The Lightning Indexer requires NPU.")
+    get_or_create_ops(device_runtime=runtime)
     device = runtime.device
     width, heads, dim = 640, 32, 128
     geometry = PackedAttentionMetadata.from_boundaries(torch.tensor([0, width], dtype=torch.int32, device=device), width)

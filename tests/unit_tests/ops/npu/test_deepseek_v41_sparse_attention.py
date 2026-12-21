@@ -10,7 +10,7 @@ from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import (
     get_window_topk_idxs,
 )
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
-from torchturbo.models.deepseek_v41.npu import check_mla_kernels, packed_sparse_attention
+from torchturbo.models.deepseek_v41.npu import packed_sparse_attention
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
 
@@ -22,7 +22,6 @@ def test_packed_attention_query_shards(ratio, sp_size):
     if runtime.turbo_device is not TurboDevice.NPU:
         pytest.skip("CANN MLA requires the NPU runtime.")
     get_or_create_ops(device_runtime=runtime)
-    check_mla_kernels()
     device = runtime.device
     torch.manual_seed(77)
     bounds = [0, 9, 16, 18]

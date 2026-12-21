@@ -11,7 +11,10 @@ import torch.distributed as dist
 
 from torchturbo import EngineConfig
 from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
+from torchturbo.ops import OpDispatcher
+from torchturbo.ops.registry import registry
 from torchturbo.runtime import TurboDevice
+from torchturbo.runtime.npu import NpuRuntime
 
 
 def _worker(rank, root):
@@ -20,7 +23,7 @@ def _worker(rank, root):
         timeout=timedelta(seconds=8),
     )
     try:
-        for fault in ("none", "missing", "import", "config", "disabled", "mixed", "coefficient"):
+        for fault in ("none", "missing", "grad", "import", "config", "disabled", "mixed", "coefficient"):
             config = DeepseekV41Config(text_config={
                 "num_hidden_layers": 1, "compress_ratios": [2],
                 "kv_source_layer_ids": [0], "index_source_layer_ids": [0],
@@ -28,7 +31,8 @@ def _worker(rank, root):
                 "indexer_kl_loss_coeff": 0 if fault == "disabled" else 0.001,
             })
             vendor = ModuleType("cann_ops_transformer")
-            vendor.sparse_lightning_indexer_kl_loss_grad = lambda: None
+            if fault != "grad" or rank != 1:
+                vendor.sparse_lightning_indexer_kl_loss_grad = lambda: None
             if fault != "missing" or rank != 1:
                 vendor.sparse_lightning_indexer_kl_loss_grad_metadata = lambda: None
             if (fault == "import" and rank == 1) or fault == "disabled":
@@ -42,6 +46,7 @@ def _worker(rank, root):
             error = None
             with (
                 patch.dict(sys.modules, {"cann_ops_transformer": vendor}),
+                patch("torchturbo.ops.ops._OPS", OpDispatcher(device_runtime=NpuRuntime(), registry=registry)),
                 patch("torchturbo.models.deepseek_v41.model.get_device_runtime",
                       return_value=SimpleNamespace(turbo_device=TurboDevice.NPU)),
                 patch("torchturbo.models.deepseek_v41.npu.resolve_fused_ops",
@@ -59,8 +64,9 @@ def _worker(rank, root):
                 assert error is None, (fault, error)
             else:
                 expected = {
-                    "missing": ("RuntimeError", "grad and metadata kernels"),
-                    "import": ("ModuleNotFoundError", "cann_ops_transformer"),
+                    "missing": ("RuntimeError", "npu_sli_kl_loss_grad_metadata"),
+                    "grad": ("RuntimeError", "op='sli_kl_loss'"),
+                    "import": ("RuntimeError", "npu_sli_kl_loss_grad_metadata"),
                     "config": ("ValueError", "index_head_dim=128"),
                     "mixed": ("ValueError", "same indexer_kl_loss_coeff"),
                     "coefficient": ("ValueError", "must be finite and non-negative"),

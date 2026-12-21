@@ -4,16 +4,14 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from functools import partial
-from importlib.metadata import entry_points
-from inspect import signature
-from types import MethodType, ModuleType
+from types import MethodType
 from typing import Any, NamedTuple
 
 import torch
 from torch import nn
 
 from ...engine.config import EngineConfig, MixedPrecisionPolicy
-from ...ops import get_ops, ops
+from ...ops import OpImplKind, get_ops, ops
 from ...runtime import get_device_runtime
 from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
@@ -30,20 +28,10 @@ from .packed_metadata import PackedAttentionMetadata, metadata_from_segments
 
 
 DISPATCH_FUSIONS = {
-    "rms_norm": ("rms_norm", "npu_rms_norm"),
-    "gated_activation": ("swiglu", "npu_fused_swiglu"),
-    "sparse_attention": ("sparse_flash_mla", "npu_sparse_flash_mla"),
+    "rms_norm": "rms_norm",
+    "gated_activation": "swiglu",
+    "sparse_attention": "sparse_flash_mla",
 }
-
-
-def _mhc_ops(*names: str) -> ModuleType:
-    import cann_ops_transformer
-
-    for name in names:
-        # Vendor wheels register entry points on this module at import time.
-        if not callable(getattr(cann_ops_transformer, name, None)):
-            raise RuntimeError(f"DeepSeek V4.1 requires the CANN {name} operator.")
-    return cann_ops_transformer
 
 
 def check_fused_ops(config: DeepseekV41TextConfig, enabled: Collection[str]) -> None:
@@ -54,20 +42,9 @@ def check_fused_ops(config: DeepseekV41TextConfig, enabled: Collection[str]) -> 
     if "mhc_pre" in enabled:
         if config.hc_sinkhorn_iters != 20:
             raise ValueError("Fused mHC pre-mixing requires hc_sinkhorn_iters=20.")
-        _mhc_ops("mhc_pre_sinkhorn_premix", "mhc_pre_sinkhorn_premix_backward")
+        get_ops().get_impl("mhc_pre_sinkhorn_premix")
     if "mhc_post" in enabled:
-        import cann_ops_transformer  # noqa: F401 -- Registers the torch.ops namespace.
-
-        namespace = torch.ops.cann_ops_transformer
-        if not all(callable(getattr(namespace, name, None)) for name in ("mhc_post", "mhc_post_backward")):
-            raise RuntimeError("DeepSeek V4.1 requires the CANN mhc_post forward and backward operators.")
-    if "rms_norm" in enabled or "gated_activation" in enabled:
-        import torch_npu
-
-        if "rms_norm" in enabled and not callable(torch_npu.npu_rms_norm):
-            raise RuntimeError("DeepSeek V4.1 requires torch_npu.npu_rms_norm.")
-        if "gated_activation" in enabled and not callable(torch_npu.npu_swiglu):
-            raise RuntimeError("DeepSeek V4.1 requires torch_npu.npu_swiglu.")
+        get_ops().get_impl("mhc_post")
 
 
 class NpuFusionPlan(NamedTuple):
@@ -80,6 +57,7 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> Np
     if engine.mixed_precision is not MixedPrecisionPolicy.BF16:
         return NpuFusionPlan(())
 
+    dispatcher = get_ops()
     candidates = (
         "rms_norm", "mhc_pre", "mhc_post", "gated_activation",
         "sparse_attention", "lightning_indexer", "csa2_compressor",
@@ -89,10 +67,9 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> Np
     for name in candidates:
         try:
             if name in DISPATCH_FUSIONS:
-                op, provider = DISPATCH_FUSIONS[name]
-                if engine.ops.overrides.get(op, provider) != provider:
+                provider = dispatcher.get_impl(DISPATCH_FUSIONS[name])
+                if provider.op_spec().kind is OpImplKind.NATIVE:
                     continue
-                get_ops().get_impl(op, impl=provider)
             if name == "sparse_attention":
                 check_mla_config(config, engine.mixed_precision)
             elif name == "lightning_indexer":
@@ -112,7 +89,7 @@ def resolve_fused_ops(config: DeepseekV41TextConfig, engine: EngineConfig) -> Np
                 compressor = select_compressor(config.hidden_size)
                 if compressor is None:
                     continue
-            else:
+            elif name in ("mhc_pre", "mhc_post"):
                 check_fused_ops(config, (name,))
         except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
             continue
@@ -136,39 +113,6 @@ def _check_mhc_input(x: torch.Tensor) -> None:
         raise ValueError("Fused mHC residual streams must use BF16 or FP16.")
 
 
-class _MhcPre(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, phi, alpha, bias, premix, hc_eps, norm_eps):
-        kernels = _mhc_ops("mhc_pre_sinkhorn_premix")
-        hin, post, residual, pre, before_norm, inv_rms, sums, norm = kernels.mhc_pre_sinkhorn_premix(
-            x, phi, alpha, bias, premix, 4, 20, hc_eps, norm_eps, True,
-        )
-        ctx.save_for_backward(x, phi, alpha, bias, pre, before_norm, inv_rms, sums, norm, premix)
-        ctx.hc_eps = hc_eps
-        return hin, post, residual, pre
-
-    @staticmethod
-    def backward(ctx, grad_hin, grad_post, grad_residual, grad_pre):
-        kernels = _mhc_ops("mhc_pre_sinkhorn_premix_backward")
-        *saved, premix = ctx.saved_tensors
-        grads = kernels.mhc_pre_sinkhorn_premix_backward(
-            grad_hin.contiguous(), grad_post.contiguous(), grad_residual.contiguous(),
-            *saved, premix, grad_pre.contiguous(), ctx.hc_eps,
-        )
-        return (*grads, None, None)
-
-
-class _MhcPost(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, residual, comb, x, post):
-        ctx.save_for_backward(residual, comb, x, post)
-        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return torch.ops.cann_ops_transformer.mhc_post_backward(grad_output.contiguous(), *ctx.saved_tensors)
-
-
 def _fused_mhc_pre(self, x, fn, scale, base, premix):
     _check_mhc_input(x)
     b, s, n, d = x.shape
@@ -176,7 +120,7 @@ def _fused_mhc_pre(self, x, fn, scale, base, premix):
         raise ValueError("Fused mHC received incompatible projection, scale or bias shapes.")
     if premix.shape != (b, s, n) or premix.dtype != torch.float32:
         raise ValueError("Fused mHC requires an FP32 delayed mix with shape [B,S,N].")
-    hin, post, residual, pre = _MhcPre.apply(
+    hin, post, residual, pre = ops.mhc_pre_sinkhorn_premix(
         x.contiguous(), fn.float().contiguous(), scale.float().contiguous(),
         base.float().contiguous(), premix.contiguous(), self.hc.hc_split_sinkhorn.hc_eps, self.hc.norm_eps,
     )
@@ -192,11 +136,11 @@ def _fused_mhc_post(self, x, residual, post, comb):
         raise ValueError("Fused mHC post received incompatible mixing coefficient shapes.")
     if post.dtype != torch.float32 or comb.dtype != torch.float32:
         raise ValueError("Fused mHC post requires FP32 mixing coefficients.")
-    return _MhcPost.apply(residual.contiguous(), comb.contiguous(), x.contiguous(), post.contiguous())
+    return ops.mhc_post(residual.contiguous(), comb.contiguous(), x.contiguous(), post.contiguous())
 
 
 def _fused_rms_norm(self, x):
-    return ops.rms_norm(x, self.weight.float(), self.variance_epsilon, impl="npu_rms_norm")
+    return ops.rms_norm(x, self.weight.float(), self.variance_epsilon)
 
 
 def _fused_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
@@ -204,8 +148,8 @@ def _fused_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.T
     if limit > 0:
         gate = gate.clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
-    # The NPU kernel accepts FP32. Keep expert probabilities in FP32 until FC2.
-    return ops.swiglu(torch.cat((gate, up), dim=-1), impl="npu_fused_swiglu")
+    # Keep expert probabilities in FP32 until FC2.
+    return ops.swiglu(torch.cat((gate, up), dim=-1))
 
 
 def _fused_shared_activation(self, gate, up):
@@ -247,23 +191,8 @@ class _AttentionPart(NamedTuple):
     query_slice: slice
 
 
-def check_mla_kernels() -> None:
-    """Require the DeepSeek forward and grad wheels, including metadata."""
-    import cann_ops_transformer
-
-    vendor_entry_points = entry_points(group="cann_ops_transformer.ops")
-    for name, wheel in (
-        ("sparse_flash_mla", "cann_ops_transformer_dsv41_smla"),
-        ("sparse_flash_mla_grad", "cann_ops_transformer_dsv41_smlag"),
-    ):
-        if not any(ep.name == name and ep.value.startswith(wheel) for ep in vendor_entry_points):
-            raise RuntimeError(f"DeepSeek V4.1 requires the {wheel} vendor wheel.")
-        if not all(callable(getattr(cann_ops_transformer, op, None)) for op in (name, f"{name}_metadata")):
-            raise RuntimeError(f"DeepSeek V4.1 requires {name} and its metadata kernel.")
-
-
 def check_mla_config(config: DeepseekV41TextConfig, precision: MixedPrecisionPolicy) -> None:
-    """Validate the existing CANN TND provider's DSV4.1 discrete choices."""
+    """Validate the supported DeepSeek V4.1 fused MLA configurations."""
     if precision is not MixedPrecisionPolicy.BF16:
         raise ValueError("Fused DeepSeek V4.1 MLA requires BF16 Engine mixed precision.")
     if config.head_dim != 512 or config.sliding_window != 128:
@@ -272,7 +201,6 @@ def check_mla_config(config: DeepseekV41TextConfig, precision: MixedPrecisionPol
         raise ValueError("Fused MLA received an unsupported query head count.")
     if set(config.compress_ratios) - {0, 1, 2, 4} or config.index_topk > 8192:
         raise ValueError("Fused MLA requires ratios 0, 1, 2, or 4 and top-k at most 8192.")
-    check_mla_kernels()
 
 
 def _cumulative(parts: list[torch.Tensor]) -> torch.Tensor:
@@ -317,7 +245,7 @@ def packed_sparse_attention(
     has_compressed = compressed is not None and indices is not None and indices.size(-1) > 0
     if has_compressed:
         if ratio not in (1, 2, 4):
-            raise ValueError("CANN compressed MLA requires compression ratio 1, 2, or 4.")
+            raise ValueError("Fused compressed MLA requires compression ratio 1, 2, or 4.")
         metadata.check_compressed_indices(shard, indices, ratio)
         compressed_cu = metadata.compressed_kv(ratio)[0].tolist()
         if compressed.size(1) != compressed_cu[-1]:
@@ -398,7 +326,6 @@ def packed_sparse_attention(
             cu_seq_lens_q=_cumulative(queries),
             cu_seq_lens_ori_kv=_cumulative(originals),
             cu_seq_lens_cmp_kv=_cumulative(blocks) if topk else None,
-            impl="npu_sparse_flash_mla",
         )
         positions.extend(
             torch.arange(part.query_slice.start, part.query_slice.stop, device=q.device)
@@ -412,24 +339,13 @@ def packed_sparse_attention(
 
 # Lightning Indexer
 
-def _load_indexer_ops() -> ModuleType:
-    import cann_ops_transformer
-
-    return cann_ops_transformer
-
-
 def check_indexer_kernels(config: DeepseekV41TextConfig) -> None:
     if config.candidate_source_layer_id >= 0:
         blocks = config.candidate_topk_blocks
         if not 0 < blocks <= 2048 or blocks % 64:
             raise ValueError("Fused Indexer candidate_topk_blocks must be a multiple of 64 in [64, 2048].")
-    master = _load_indexer_ops()
-    vendor = getattr(master, "lightning_indexer_v2", None)
-    entry = getattr(vendor, "lightning_indexer", None)
-    if not callable(entry) or "candidate_topk_blocks" not in signature(entry).parameters:
-        raise RuntimeError("DeepSeek V4.1 requires the vendor lightning_indexer_v2 wrapper.")
-    if config.candidate_source_layer_id >= 0 and not callable(getattr(master, "sparse_lightning_indexer", None)):
-        raise RuntimeError("DeepSeek V4.1 candidate selection requires sparse_lightning_indexer.")
+        get_ops().get_impl("sparse_lightning_indexer")
+    get_ops().get_impl("lightning_indexer_v2")
 
 
 def _cu(lengths: list[int], device: torch.device) -> torch.Tensor:
@@ -487,25 +403,19 @@ def select_indexer_blocks(
         "cmp_residual_k": None if ratio == 1 else torch.tensor(residuals, device=q.device, dtype=torch.int32),
         "max_seqlen_q": -1, "layout_q": "TND", "layout_k": "TND", "mask_mode": 3, "cmp_ratio": ratio,
     }
-    master = _load_indexer_ops()
     pool = None
     if candidates is not None and not self.is_candidate_source:
         if self.candidate_source_ratio != ratio:
             raise ValueError("Fused Indexer candidate source and consumer must use the same compression ratio.")
-        selected, _ = master.sparse_lightning_indexer(
+        selected = ops.sparse_lightning_indexer(
             query, key, weight, self.index_topk, candidates,
             candidate_block_size=self.candidate_block_size, **kwargs,
         )
-    elif self.is_candidate_source:
-        selected, _, pool, _ = master.lightning_indexer_v2.lightning_indexer(
-            query, key, weight, self.index_topk,
-            candidate_topk_blocks=self.candidate_topk_blocks, candidate_block_size=self.candidate_block_size,
-            **kwargs,
-        )
-        pool = pool.contiguous()
     else:
-        selected, _ = master.lightning_indexer_v2.lightning_indexer(
-            query, key, weight, self.index_topk, return_value=0, **kwargs,
+        selected, pool = ops.lightning_indexer_v2(
+            query, key, weight, self.index_topk,
+            candidate_topk_blocks=self.candidate_topk_blocks if self.is_candidate_source else None,
+            candidate_block_size=self.candidate_block_size, **kwargs,
         )
     selected = selected.squeeze(1)
     in_range = (selected >= 0) & (selected < torch.cat(visible))
@@ -515,45 +425,7 @@ def select_indexer_blocks(
     return out[None, span].clone(), pool
 
 
-# CANN CSA2 compressor
-
-_BLOCK_SIZE = 128
-
-
-def _block_table(lengths: list[int], ratio: int) -> tuple[torch.Tensor, int]:
-    # Follow the PR82 CANN prefill layout. The vendor kernel needs scratch
-    # pages around the initial and final complete pooling blocks.
-    width = (max(lengths) + _BLOCK_SIZE - 1) // _BLOCK_SIZE
-    table = torch.zeros(len(lengths), width, dtype=torch.int32)
-    next_page = 1
-    capacity = table.numel()
-    for segment, length in enumerate(lengths):
-        read_end = min(ratio, length)
-        write_start = max(length // ratio * ratio - ratio, 0)
-        write_end = length
-        for start, end in ((0, read_end), (write_start, write_end)):
-            for column in range(start // _BLOCK_SIZE, (end - 1) // _BLOCK_SIZE + 1):
-                if next_page < capacity and table[segment, column] == 0:
-                    table[segment, column] = next_page
-                    next_page += 1
-    return table, next_page
-
-
-def compress_cann(kernel, x, wkv, wgate, norm, boundaries, num_blocks, head_dim, eps):
-    """Return the compact BF16 pre-RoPE latent, using the vendor autograd pair."""
-    from torch_npu import npu_rms_norm
-
-    ratio = 2
-    table, num_pages = _block_table(boundaries.diff().tolist(), ratio)
-    state = x.new_zeros((num_pages, _BLOCK_SIZE, 2 * head_dim), dtype=torch.float32)
-    ape = x.new_zeros((ratio, head_dim), dtype=torch.float32)
-    latent = kernel(
-        x, wkv.to(torch.bfloat16).contiguous(), wgate.to(torch.bfloat16).contiguous(),
-        state, ape, ratio, state_block_table=table.to(x.device),
-        cu_seqlens=boundaries.to(x.device), seqused=None, start_pos=None, coff=1, cache_mode=1,
-    )
-    return npu_rms_norm(latent[:num_blocks], norm.float().contiguous(), eps)[0]
-
+# Fused CSA2 compressor
 
 def _has_csa2_source(config: DeepseekV41TextConfig) -> bool:
     return any(
@@ -563,18 +435,18 @@ def _has_csa2_source(config: DeepseekV41TextConfig) -> bool:
 
 
 def select_compressor(hidden_size: int) -> Callable[..., torch.Tensor] | None:
-    """Return a CANN forward when its training shape and dependency are supported."""
+    """Bind the selected compressor provider for supported training shapes."""
     disabled = os.environ.get("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", "").lower() in ("1", "true", "yes")
     if disabled or not 1024 <= hidden_size <= 10240 or hidden_size % 512:
         return None
+    dispatcher = get_ops()
     try:
-        from cann_ops_transformer import compressor
-        from torch_npu import npu_rms_norm
-    except (ImportError, OSError):
+        compressor = dispatcher.get_impl("compressor")
+        if dispatcher.get_impl("rms_norm").op_spec().kind is OpImplKind.NATIVE:
+            return None
+    except RuntimeError:
         return None
-    if not callable(compressor) or not callable(npu_rms_norm):
-        return None
-    return partial(compress_csa2, cann=compressor)
+    return partial(compress_csa2, provider=compressor)
 
 
 def compress_csa2(
@@ -583,7 +455,7 @@ def compress_csa2(
     attention_mask: torch.Tensor,
     position_ids: torch.Tensor,
     *,
-    cann,
+    provider: Callable[..., torch.Tensor],
 ) -> torch.Tensor:
     """Emit pre-RoPE BF16 complete blocks in global packed order."""
     if self.compress_ratio != 2 or x.dtype != torch.bfloat16 or x.size(0) != 1:
@@ -596,10 +468,8 @@ def compress_csa2(
         return DeepseekV41Compressor.forward(self, x, attention_mask, position_ids)
     valid_tokens = int(boundaries[-1])
     tokens = x[0, :valid_tokens].contiguous()
-    return compress_cann(
-        cann, tokens, self.wkv.weight, self.wgate.weight, self.norm.weight,
-        boundaries, num_blocks, self.head_dim, self.norm.variance_epsilon,
-    ).unsqueeze(0)
+    latent = provider(tokens, self.wkv.weight, self.wgate.weight, boundaries, num_blocks, self.head_dim)
+    return ops.rms_norm(latent, self.norm.weight.float().contiguous(), self.norm.variance_epsilon).unsqueeze(0)
 
 
 def check_indexer_kl_config(
@@ -608,7 +478,7 @@ def check_indexer_kl_config(
     if not {"sparse_attention", "lightning_indexer"}.issubset(enabled):
         raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
     if config.index_head_dim != 128 or config.index_topk not in (512, 1024, 2048, 4096, 8192):
-        raise ValueError("CANN Indexer KL requires index_head_dim=128 and top-k in {512,1024,2048,4096,8192}.")
+        raise ValueError("Fused Indexer KL requires index_head_dim=128 and top-k in {512,1024,2048,4096,8192}.")
     ratios = config.compress_ratios
     index_layers = set(config.index_source_layer_ids)
     if not index_layers or any(not 0 <= layer < len(ratios) for layer in index_layers):
@@ -619,46 +489,6 @@ def check_indexer_kl_config(
             key_ratio = ratio if layer in index_layers else 0
         if layer in index_layers and (ratio <= 0 or ratio != key_ratio):
             raise ValueError(f"Indexer KL layer {layer} requires an Indexer key source with ratio {ratio}.")
-
-
-def load_indexer_kl_kernels() -> ModuleType:
-    import cann_ops_transformer as vendor
-
-    if not all(callable(getattr(vendor, name, None)) for name in (
-        "sparse_lightning_indexer_kl_loss_grad_metadata",
-        "sparse_lightning_indexer_kl_loss_grad",
-    )):
-        raise RuntimeError("DeepSeek V4.1 requires the CANN Indexer KL grad and metadata kernels.")
-    return vendor
-
-
-class _IndexerKLSum(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, query, key, weights, selected, target, options, max_query, max_key):
-        kernels = load_indexer_kl_kernels()
-        # The kernel reads the valid prefix. Keep the target paired with its
-        # selected slot while moving invalid slots to the end.
-        slots = torch.arange(selected.size(-1), device=selected.device, dtype=torch.float32)
-        permutation = (slots + (selected < 0) * selected.size(-1)).argsort(dim=-1)
-        indices = selected.gather(-1, permutation).contiguous()
-        target = target.gather(-1, permutation).float().contiguous()
-        metadata = kernels.sparse_lightning_indexer_kl_loss_grad_metadata(
-            query.size(1), key.size(1), query.size(-1),
-            batch_size=options["cu_seqlens_q"].numel() - 1,
-            max_seqlen_q=max_query, max_seqlen_k=max_key, topk=indices.size(-1), **options,
-        )
-        dq, dk, dw, distribution = kernels.sparse_lightning_indexer_kl_loss_grad(
-            query.contiguous(), key.contiguous(), weights.contiguous(),
-            indices, target, metadata=metadata, **options,
-        )
-        ctx.save_for_backward(dq, dk, dw)
-        predicted = torch.where(target > 0, distribution.float(), 1.0).clamp_min(1e-30)
-        return (torch.xlogy(target, target) - target * predicted.log()).sum()
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        dq, dk, dw = ctx.saved_tensors
-        return dq * grad_output, dk * grad_output, dw * grad_output, None, None, None, None, None
 
 
 def indexer_kl_sum(
@@ -681,9 +511,12 @@ def indexer_kl_sum(
         "cmp_residual_k": key_residual, "layout_q": "TND", "layout_k": "TND",
         "mask_mode": 3, "cmp_ratio": ratio,
     }
-    return _IndexerKLSum.apply(
-        query, key, weights, selected, target.detach(), options, max_query, max_key,
+    metadata = ops.sli_kl_loss_grad_metadata(
+        query.size(1), key.size(1), query.size(-1),
+        batch_size=query_cu.numel() - 1, max_seqlen_q=max_query, max_seqlen_k=max_key,
+        topk=selected.size(-1), **options,
     )
+    return ops.sli_kl_loss(query, key, weights, selected, target, metadata=metadata, **options)
 
 
 def packed_indexer_kl_sum(
