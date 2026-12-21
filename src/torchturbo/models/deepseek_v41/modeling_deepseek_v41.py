@@ -23,10 +23,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
 from ..modules.attention.ulysses import all_gather_sp_with_grad_reduce
-from ..modules.moe.config_converter import get_base_moe_config
 from ..modules.moe.experts import GroupedMLP
-from ..modules.moe.moe_layer import MoEConfig, MoELayer, MoESubmodules
-from ..modules.moe.module import ModuleSpec
+from ..modules.moe.moe_config import MoEConfig
 from ..modules.moe.router import TopKRouter
 from . import packed_metadata as packed
 from .configuration_deepseek_v41 import DeepseekV41Config
@@ -1225,10 +1223,14 @@ class DeepseekV41Router(TopKRouter):
         self.normalize = native.gate.norm_topk_prob
         self.scale = native.gate.route_scale
 
-    def forward(
-        self, input: torch.Tensor,
+    def routing(
+        self,
+        logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        accumulate_tokens_per_expert: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        logits = F.linear(input.flatten(0, -2).float(), self.weight.float())
+        logits = logits.flatten(0, -2)
         selected, indices = select_experts(
             logits, self.expert_bias, self.topk, self.score_function,
             self.temperature, self.normalize, self.scale,
@@ -1249,59 +1251,6 @@ class DeepseekV41GroupedMLP(GroupedMLP):
             gate = gate.clamp(max=self.swiglu_limit)
             up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
         return (F.silu(gate) * up * probs).to(hidden_states.dtype)
-
-
-class DeepseekV41MoELayer(MoELayer):
-    """Preserve FP32 routed-plus-shared accumulation through the standard EP exchange."""
-
-    def forward(self, hidden_states: torch.Tensor, valid_tokens: int | None = None) -> torch.Tensor:
-        tail = 0
-        if valid_tokens is not None:
-            tail = hidden_states.size(1) - valid_tokens
-            hidden_states = hidden_states[:, :valid_tokens]
-        probs, routing_map, indices = self.router(hidden_states)
-        dispatcher = self.token_dispatcher
-        tokens, probs = dispatcher.dispatch_preprocess(
-            hidden_states, routing_map, probs, expert_indices=indices,
-        )
-        tokens, probs = dispatcher.token_dispatch(tokens, probs)
-        tokens, counts, probs = dispatcher.dispatch_postprocess(tokens, probs)
-        tokens, _ = self.experts(tokens, counts, probs)
-        tokens = dispatcher.combine_preprocess(tokens)
-        tokens = dispatcher.token_combine(tokens)
-        routed = dispatcher.combine_postprocess(tokens.float())
-        output = (routed + self.shared_experts(hidden_states)).to(hidden_states.dtype)
-        return F.pad(output, (0, 0, 0, tail)) if tail else output
-
-
-def replace_moe(
-    original_module: DeepseekV41MoE,
-    hf_config: DeepseekV41Config,
-    ep_info: dict,
-    **kwargs,
-) -> DeepseekV41MoELayer:
-    text = hf_config.text_config
-    config = MoEConfig(**get_base_moe_config(
-        text, ep_info["ep_size"],
-        num_moe_experts=text.n_routed_experts,
-        moe_router_topk_scaling_factor=text.routed_scaling_factor,
-        moe_router_score_function=text.scoring_func,
-        moe_router_pre_softmax=True,
-        moe_router_enable_expert_bias=True,
-        moe_swiglu_limit=[text.swiglu_limit] * text.num_hidden_layers,
-        params_dtype=torch.float32,
-    ))
-    moe = DeepseekV41MoELayer(
-        config=config,
-        ep_group=ep_info["ep_group"],
-        submodules=MoESubmodules(experts=ModuleSpec(module=DeepseekV41GroupedMLP)),
-        layer_number=original_module.layer_idx,
-    )
-    moe.router = DeepseekV41Router(config, original_module)
-    if original_module.gate.bias_vl is not None:
-        moe.router.register_buffer("expert_bias_vl", original_module.gate.bias_vl.detach())
-    moe.shared_experts = original_module.shared_experts
-    return moe
 
 
 # ---------------------------------------------------------------------------

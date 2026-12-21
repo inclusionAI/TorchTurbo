@@ -388,19 +388,18 @@ def test_bf16_chunked_loss_preserves_fp32_head(model, model_path, tmp_path, monk
         dist.destroy_process_group()
 
 
-def test_router_correction_bias_changes_selection_only(config):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_router_correction_bias_changes_selection_only(config, monkeypatch, dtype):
     from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41MoE
-    from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Router
-    from torchturbo.models.modules.moe.moe_config import MoEConfig
+    from torchturbo.models.deepseek_v41.parallel_plan import replace_moe
 
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     text = config.text_config
     text.num_experts_per_tok = 1
     text.gate_temp = 2.0
     native = DeepseekV41MoE(text, layer_idx=0, vision_enabled=False)
-    router = DeepseekV41Router(MoEConfig(
-        hidden_size=text.hidden_size, num_moe_experts=2, moe_router_topk=1,
-        moe_router_score_function=text.scoring_func, moe_router_enable_expert_bias=True,
-    ), native)
+    router = replace_moe(native, config, {"ep_size": 1, "ep_group": None}).router
     with torch.no_grad():
         native.gate.weight[0].fill_(0.5)
         native.gate.weight[1].fill_(-0.5)
@@ -408,10 +407,13 @@ def test_router_correction_bias_changes_selection_only(config):
         router.weight.copy_(native.gate.weight)
         router.expert_bias.copy_(native.gate.bias)
 
-    x = torch.ones(1, 2, text.hidden_size, requires_grad=True)
-    probabilities, mask, indices = router(x)
+    x = torch.ones(1, 2, text.hidden_size, dtype=dtype, requires_grad=True)
+    probabilities, mask, indices, raw_logits = router(x)
+    assert probabilities.dtype == raw_logits.dtype == torch.float32
     # Independent raw score for the expert selected by the correction bias.
-    logits = (x.flatten(0, 1) @ native.gate.weight.T) / 2
+    expected_logits = x.float() @ native.gate.weight.T
+    torch.testing.assert_close(raw_logits, expected_logits)
+    logits = expected_logits.flatten(0, 1) / 2
     reference = torch.nn.functional.softplus(logits[:, 1]).sqrt() * text.routed_scaling_factor
     assert indices.tolist() == [[1], [1]]
     assert mask.tolist() == [[False, True], [False, True]]
