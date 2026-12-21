@@ -29,9 +29,6 @@ def _load_liv2():
     devices=(TurboDevice.NPU,),
 )
 class NpuLiv2QsaIndexer(TorchQsaIndexer):
-    # CANN consumes the projection precision even when RoPE promotes Q/K to FP32.
-    requires_projection_dtype = True
-
     def available(self) -> bool:
         try:
             return callable(_load_liv2())
@@ -41,7 +38,12 @@ class NpuLiv2QsaIndexer(TorchQsaIndexer):
     def __call__(
         self, query: torch.Tensor, keys: torch.Tensor, cu_seq_lens: torch.Tensor,
         *, query_offset: int, block_size: int, topk: int,
+        projection_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        # CANN consumes the projection precision even when RoPE promotes Q/K to FP32.
+        if projection_dtype is not None:
+            query = query.to(projection_dtype)
+            keys = keys.to(projection_dtype)
         boundaries = cu_seq_lens.tolist()
         length, heads, width = query.shape
         blocks = query.new_full((1, length, topk), -1, dtype=torch.int32)

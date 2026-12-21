@@ -598,13 +598,9 @@ class OpDispatcher:
         impl: str | None = None,
     ) -> torch.Tensor:
         """Select global packed KV rows with -1 for unused slots."""
-        provider = self.get_impl("qsa_indexer", impl=impl)
-        if projection_dtype is not None and getattr(provider, "requires_projection_dtype", False):
-            query = query.to(projection_dtype)
-            keys = keys.to(projection_dtype)
-        return provider(
-            query, keys, cu_seq_lens, query_offset=query_offset,
-            block_size=block_size, topk=topk,
+        return self._dispatch(
+            "qsa_indexer", query, keys, cu_seq_lens, query_offset=query_offset,
+            block_size=block_size, topk=topk, projection_dtype=projection_dtype, impl=impl,
         )
 
     def qsa_attention(

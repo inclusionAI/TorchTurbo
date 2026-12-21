@@ -35,9 +35,11 @@ class TorchQsaIndexer(OpImpl):
         query_offset: int,
         block_size: int,
         topk: int,
+        projection_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Select global KV rows for local [tokens, heads, width] queries.
 
+        Native scoring retains post-RoPE precision regardless of projection_dtype.
         Compressed keys concatenate the complete blocks of each sample. The
         output is [1, tokens, topk * block_size + block_size - 1]. Complete
         blocks occupy the first slots, followed by the causal tail and padding.

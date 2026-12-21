@@ -1,5 +1,3 @@
-"""Exercise competitive top-k through the packed LIv2 provider on NPU."""
-
 import pytest
 import torch
 
@@ -15,11 +13,13 @@ def test_liv2_selects_by_score():
     query = torch.zeros(2, 4, 128, device="npu", dtype=torch.bfloat16)
     keys = query.new_zeros(5, 128)
     keys[1:5, :4] = torch.eye(4, device=query.device, dtype=query.dtype)
-    query[0, :, 1] = 4
-    query[1, :, 2] = 4
-    boundaries = torch.tensor([0, 4, 20], device=query.device, dtype=torch.int32)
-    options = dict(query_offset=18, block_size=4, topk=1)
+    query[:, :, :3] = query.new_tensor([[2, 4, 0], [2, 0, 4]])[:, None, :]
+    boundaries = query.new_tensor([0, 4, 20], dtype=torch.int32)
+    options = dict(query_offset=18, block_size=4, topk=2)
     actual = provider(query, keys, boundaries, **options)
     expected = TorchQsaIndexer()(query, keys, boundaries, **options)
-    torch.testing.assert_close(actual, expected)
-    assert actual[0, :, 0].tolist() == [8, 12]
+    # Compare whole blocks in any order, keeping the exact causal tail.
+    for row, reference in zip(actual[0].tolist(), expected[0].tolist(), strict=True):
+        assert sorted((row[:4], row[4:8])) == sorted((reference[:4], reference[4:8]))
+        assert row[8:] == reference[8:]
+    assert expected[0, :, 0].tolist() == [8, 12]

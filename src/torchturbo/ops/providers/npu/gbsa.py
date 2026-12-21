@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import itertools
-import math
 from typing import Any, Callable
 
 import torch
@@ -38,7 +37,6 @@ def _selected_blocks(
     segment_start: int,
     block_size: int,
     kv_heads: int,
-    query_start: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build sorted sample-local block IDs. GBSA handles the causal tail separately."""
     budget = token_ids.shape[-1] - block_size + 1
@@ -47,29 +45,6 @@ def _selected_blocks(
     blocks = (grouped[..., 0] - segment_start) // block_size
     sentinel = torch.iinfo(torch.int32).max
     blocks = blocks.masked_fill(~valid, sentinel).sort(dim=-1).values
-    # Every explicit group must encode exactly one complete causal block.
-    positions = torch.arange(query_start, query_start + len(token_ids), device=token_ids.device)
-    prefix = positions - segment_start + 1
-    tail_size = prefix % block_size
-    tail_start = positions + 1 - tail_size
-    starts = grouped[..., 0]
-    offsets = torch.arange(block_size, device=token_ids.device)
-    bad_group = valid & (
-        (starts < segment_start) | ((starts - segment_start) % block_size != 0)
-        | (starts + block_size > tail_start[:, None])
-        | (grouped != starts[..., None] + offsets).any(dim=-1)
-    )
-    repeated = (blocks[:, 1:] == blocks[:, :-1]) & (blocks[:, 1:] != sentinel)
-    # Check the remaining slots against the implicit tail, including compact tails.
-    residual_ids = token_ids.clone()
-    residual_ids[:, :budget].view_as(grouped).masked_fill_(valid[..., None], -1)
-    present = residual_ids >= 0
-    ordinal = present.cumsum(dim=-1, dtype=torch.int32) - 1
-    bad_tail = present & (residual_ids != tail_start[:, None] + ordinal)
-    invalid = (bad_group.any() | repeated.any() | bad_tail.any()
-               | (present.sum(dim=-1) != tail_size).any())
-    if invalid.item():
-        raise ValueError("GBSA requires aligned complete causal blocks and the exact causal tail.")
     counts = valid.sum(dim=-1, dtype=torch.int32)
     blocks = blocks.masked_fill(blocks == sentinel, 0).to(torch.int32)
     return (
@@ -165,27 +140,24 @@ def qsa_gbsa_attention(
     softmax_scale: float | None = None,
     target_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Run GBSA per packed sample. End each KV prefix at the last local query
-    so right-aligned causality preserves global positions across SP ranks.
+    """Run packed GBSA with right-aligned causality across SP ranks.
+
+    Each KV prefix ends at the last local query. On A3, use matching FP16/BF16
+    Q/K/V with head dimension 1-256 and query heads divisible by KV heads.
+    Use a power-of-two block size in [1, 128] and at most 512 complete blocks
+    per query, excluding the implicit causal tail.
     """
     if dropout != 0:
         raise ValueError("GBSA QSA does not support attention dropout.")
-    if query.ndim != 4 or key.ndim != 4 or value.shape != key.shape:
-        raise ValueError("GBSA expects BSND Q/K/V with matching K/V shapes.")
-    if query.shape[0] != 1 or key.shape[0] != 1:
+    if not (query.shape[0] == key.shape[0] == value.shape[0] == token_ids.shape[0] == 1):
         raise ValueError("GBSA QSA requires one flattened packed batch row.")
-    if query.shape[-1] != key.shape[-1] or not 1 <= query.shape[-1] <= 256:
-        raise ValueError("A3 GBSA requires matching head dimensions in [1, 256].")
-    if key.shape[2] == 0 or query.shape[2] % key.shape[2]:
-        raise ValueError("GBSA requires query heads divisible by KV heads.")
-    if not 1 <= block_size <= 128 or block_size & (block_size - 1):
-        raise ValueError("A3 GBSA block_size must be a power of two in [1, 128].")
+    if query.shape[-1] == 0 or key.shape[2] == 0 or block_size <= 0:
+        raise ValueError("GBSA requires positive head dimension, KV head count and block size.")
     budget = token_ids.shape[-1] - block_size + 1
-    if budget <= 0 or budget % block_size or budget // block_size > 512:
-        raise ValueError("GBSA expects at most 512 complete blocks plus causal-tail slots.")
-    if token_ids.shape[:2] != query.shape[:2]:
-        raise ValueError("GBSA token selections must match the local query rows.")
-    if torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled():
+    if budget > 512 * block_size:
+        raise ValueError("GBSA supports at most 512 complete blocks.")
+    if (torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled()
+            and any(t.requires_grad for t in (query, key, value))):
         raise ValueError("The GBSAG kernel does not support deterministic training.")
     if query.dtype == torch.float32 and target_dtype is not None:
         query, key, value = (tensor.to(target_dtype) for tensor in (query, key, value))
@@ -194,8 +166,6 @@ def qsa_gbsa_attention(
     ):
         raise ValueError("GBSA requires matching FP16 or BF16 Q/K/V.")
     scale = softmax_scale if softmax_scale is not None else query.shape[-1] ** -0.5
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("GBSA softmax_scale must be positive and finite.")
     boundaries = cu_seq_lens.tolist()
     if (not boundaries or boundaries[0] != 0 or boundaries[-1] > key.shape[1]
             or any(start > stop for start, stop in itertools.pairwise(boundaries))):
@@ -212,7 +182,7 @@ def qsa_gbsa_attention(
             continue
         local_start, local_stop = query_start - query_offset, query_stop - query_offset
         indices, counts = _selected_blocks(
-            token_ids[0, local_start:local_stop], segment_start, block_size, key.shape[2], query_start,
+            token_ids[0, local_start:local_stop], segment_start, block_size, key.shape[2],
         )
         output = _GBSAAttention.apply(
             query[0, local_start:local_stop].contiguous(),
@@ -223,9 +193,11 @@ def qsa_gbsa_attention(
         outputs.append(output)
         active_rows += local_stop - local_start
     if active_rows < query.shape[1] or not outputs:
-        # A padding-only rank must still take part in the outer KV backward.
-        zero = key[:, :0].sum() + value[:, :0].sum()
-        outputs.append(query[0, active_rows:] * 0 + zero)
+        # Empty sums keep Q/K/V gradient edges without reading non-finite padding.
+        # Padding-only ranks must participate in the outer KV backward.
+        zero = query[:, :0].sum() + key[:, :0].sum() + value[:, :0].sum()
+        padding = zero.expand_as(query[0, active_rows:])
+        outputs.append(padding)
     return torch.cat(outputs, dim=0).unsqueeze(0)
 
 
