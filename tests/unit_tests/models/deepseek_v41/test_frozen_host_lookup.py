@@ -1,4 +1,4 @@
-"""Verify actual EP exchanges between CPU owner shards."""
+"""Verify node-local storage and rank-independent frozen Engram lookups."""
 
 from datetime import timedelta
 import sys
@@ -6,43 +6,64 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
 
-from torchturbo.models.deepseek_v41.engram.host_embedding import lookup_host_rows
+from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
+from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 
 
-def _worker(rank, root, world_size):
+def make_host_table(config: DeepseekV41Config, rows: int, dim: int, device: str = "meta") -> torch.nn.Embedding:
+    text = config.text_config
+    text.engram_host_offload = True
+    text.engram_num_embeddings = [rows]
+    text.engram_head_dim = dim
+    with torch.device(device):
+        model = TurboDeepseekV41ForCausalLM(config)
+    table = model.layers[text.engram_layer_ids[0]].engram.embed
+    assert isinstance(table, torch.nn.Embedding)
+    assert isinstance(table.weight, NodeSharedCPUResidentParameter)
+    return table
+
+
+def _worker(rank, root, world_size, config):
     dist.init_process_group(
         "gloo", init_method=(root / "pg").as_uri(), rank=rank, world_size=world_size,
         timeout=timedelta(seconds=40),
     )
     try:
-        mesh = init_device_mesh("cpu", (world_size // 2, 2), mesh_dim_names=("edp", "ep"))
-        group = mesh["ep"].get_group()
-        owner = dist.get_rank(group)
-        logical = torch.arange(21, dtype=torch.bfloat16).reshape(7, 3)
-        padded = torch.nn.functional.pad(logical, (0, 0, 0, 1))
-        weight = padded[owner * 4:(owner + 1) * 4].clone()
-        requested = torch.tensor([[6, 0, 6, 3]], dtype=torch.long) if owner == 0 else torch.empty(1, 0, dtype=torch.long)
-        got = lookup_host_rows(weight, requested, 7, group)
+        table = make_host_table(config, 7, 3)
+        assert table.weight.is_meta and table.weight.dtype == torch.bfloat16
+        table.weight.directory = root
+        table.weight.materialize_()
+        logical = torch.arange(21, dtype=torch.bfloat16).reshape(7, 3) + 32 * (rank // 2)
+        # Only the first rank on each simulated node writes the shared mapping.
+        if rank % 2 == 0:
+            table.weight.copy_(logical)
+        dist.barrier()
+        torch.testing.assert_close(table.weight, logical, rtol=0, atol=0)
+        if rank % 2:
+            for invalid in (-1, 7):
+                with pytest.raises(IndexError):
+                    table(torch.tensor([invalid]))
+        else:
+            assert table(torch.empty(1, 0, dtype=torch.long)).shape == (1, 0, 3)
+        requested = torch.tensor([[6, 0], [6, 3]]).T
+        got = table(requested)
         torch.testing.assert_close(got, logical[requested], rtol=0, atol=0)
         assert not got.requires_grad
-        invalid = torch.tensor([7]) if owner == 1 else torch.tensor([1])
-        with pytest.raises(IndexError, match="Engram row IDs"):
-            lookup_host_rows(weight, invalid, 7, group)
-        repaired = lookup_host_rows(weight, torch.tensor([6, 1]), 7, group)
-        torch.testing.assert_close(repaired, logical[[6, 1]], rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_frozen_table_routes_to_owners_with_empty_and_invalid_requests(world_size, monkeypatch, tmp_path):
+def test_frozen_table_shared_only_within_node(world_size, monkeypatch, tmp_path, config):
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
-    torch.multiprocessing.spawn(_worker, (tmp_path, world_size), nprocs=world_size)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    torch.multiprocessing.spawn(_worker, (tmp_path, world_size, config), nprocs=world_size)
 
 
-def test_ep1_reads_cpu_storage_without_collectives():
+def test_frozen_lookup_without_collectives(config):
     weight = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
     rows = torch.tensor([3, 0, 3], dtype=torch.long)
-    torch.testing.assert_close(lookup_host_rows(weight, rows, 4, None), weight[rows], rtol=0, atol=0)
+    table = make_host_table(config, 4, 2, device="cpu")
+    table.weight.copy_(weight)
+    torch.testing.assert_close(table(rows), weight[rows], rtol=0, atol=0)

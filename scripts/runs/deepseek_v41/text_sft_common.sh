@@ -48,25 +48,25 @@ metadata = load_metadata(sys.argv[1])
 if metadata is None:
     raise SystemExit("Expected a native TorchTurbo checkpoint with model metadata.")
 text = metadata["model_config"]["text_config"]
-for field in ("engram_host_offload", "train_engram"):
-    key = "DSV41_" + field.upper()
-    if key in os.environ and string_to_bool(os.environ[key]) != text[field]:
-        raise SystemExit(f"{key} conflicts with the checkpoint layout.")
-print(text["engram_host_offload"], text["train_engram"], text["indexer_kl_loss_coeff"])
+if text["train_engram"]:
+    raise SystemExit("Cannot resume a checkpoint with trainable Engram tables.")
+key = "DSV41_ENGRAM_HOST_OFFLOAD"
+if key in os.environ and string_to_bool(os.environ[key]) != text["engram_host_offload"]:
+    raise SystemExit(f"{key} conflicts with the checkpoint layout.")
+print(text["engram_host_offload"], text["indexer_kl_loss_coeff"])
 PY
     )
-    read -r DSV41_ENGRAM_HOST_OFFLOAD DSV41_TRAIN_ENGRAM saved_kl <<< "${saved##*$'\n'}"
+    read -r DSV41_ENGRAM_HOST_OFFLOAD saved_kl <<< "${saved##*$'\n'}"
     export DSV41_INDEXER_KL_LOSS_COEFF=${DSV41_INDEXER_KL_LOSS_COEFF:-$saved_kl}
     SFT_ARGS+=(--resume_from_checkpoint "$RESUME_FROM_CHECKPOINT")
 else
     DSV41_ENGRAM_HOST_OFFLOAD=${DSV41_ENGRAM_HOST_OFFLOAD:-true}
-    DSV41_TRAIN_ENGRAM=${DSV41_TRAIN_ENGRAM:-false}
 fi
-export DSV41_ENGRAM_HOST_OFFLOAD DSV41_TRAIN_ENGRAM
+export DSV41_ENGRAM_HOST_OFFLOAD
 
 launch_sft() {
     local cmd=(python -m torch.distributed.run "${DISTRIBUTED_ARGS[@]}" "$@" "${SFT_ARGS[@]}")
-    printf 'DSV41_ENGRAM_HOST_OFFLOAD=%q DSV41_TRAIN_ENGRAM=%q ' "$DSV41_ENGRAM_HOST_OFFLOAD" "$DSV41_TRAIN_ENGRAM"
+    printf 'DSV41_ENGRAM_HOST_OFFLOAD=%q ' "$DSV41_ENGRAM_HOST_OFFLOAD"
     if [[ -n ${DSV41_INDEXER_KL_LOSS_COEFF:-} ]]; then
         printf 'DSV41_INDEXER_KL_LOSS_COEFF=%q ' "$DSV41_INDEXER_KL_LOSS_COEFF"
     fi

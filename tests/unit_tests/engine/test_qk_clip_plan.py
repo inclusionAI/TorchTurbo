@@ -21,7 +21,6 @@ from torchturbo.engine.optimizers import (
     QKClipSpec,
 )
 from torchturbo.models.modules.attention.qk_clip import get_qk_clip_state
-from torchturbo.models.base import TurboModel
 from torchturbo.runtime.cpu import CpuRuntime
 
 
@@ -40,12 +39,8 @@ class _SingleProjectionSpec(QKClipSpec):
         return {"q_proj": 6}
 
 
-class _Model(TurboModel, nn.Module):
-    pass
-
-
 def _model_and_recipe():
-    model = _Model()
+    model = nn.Module()
     model.attention = _Attention()
     spec = MLAQKClipSpec("q_proj", "kv_b_proj", 2, 2, 1, 2)
     return model, MuonRecipe({}, qk_clip_specs={"attention": spec})

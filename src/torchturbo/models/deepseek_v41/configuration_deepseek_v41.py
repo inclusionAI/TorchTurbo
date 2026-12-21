@@ -158,8 +158,8 @@ class DeepseekV41TextConfig(PretrainedConfig):
         self.indexer_kl_loss_coeff = float(indexer_kl_loss_coeff)
         if not isinstance(engram_host_offload, bool) or not isinstance(train_engram, bool):
             raise ValueError("engram_host_offload and train_engram must be booleans.")
-        if train_engram and not engram_host_offload:
-            raise ValueError("train_engram requires engram_host_offload.")
+        if train_engram:
+            raise ValueError("DeepSeek V4.1 Engram tables are frozen in this training path.")
         self.engram_host_offload = engram_host_offload
         self.train_engram = train_engram
 

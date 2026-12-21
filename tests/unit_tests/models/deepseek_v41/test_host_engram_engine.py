@@ -2,12 +2,14 @@
 
 import argparse
 from datetime import timedelta
+from functools import partial
 import json
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 import pytest
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 import torch
@@ -19,9 +21,9 @@ from torchturbo.engine import TorchTurboEngine
 from torchturbo.engine.checkpoint.format import CheckpointFormat
 from torchturbo.engine.checkpoint.layout import HF_INDEX_FILE, HF_MODEL_DIR
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
-from torchturbo.models.deepseek_v41 import DeepseekV41Config
-from torchturbo.models.deepseek_v41.engram.host_embedding import FrozenHostEmbedding
-from torchturbo.models.deepseek_v41.engram.modeling import NgramHashState
+from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
+from torchturbo.models.deepseek_v41.engram import NgramHashState
+from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 from torchturbo.parallel import FSDPParallelPlan
 
 
@@ -67,15 +69,70 @@ def _tensor(path: Path, key: str) -> torch.Tensor:
     return load_file(path / index["weight_map"][key])[key]
 
 
-def test_engram_fingerprint_tracks_effective_padding(tmp_path):
-    make_fixture(tmp_path)
-    config = DeepseekV41Config.from_pretrained(tmp_path)
-    initial = NgramHashState(config, config.text_config)
-    initial.build(torch.device("cpu"), str(tmp_path))
-    config.text_config.engram_pad_token_id = 3
-    changed = NgramHashState(config, config.text_config)
-    changed.build(torch.device("cpu"), str(tmp_path))
-    assert changed.hash_fingerprint != initial.hash_fingerprint
+def test_engram_rejects_invalid_lookup_config(config):
+    text = config.text_config
+    text.engram_compressed_vocab_size += 1
+    with pytest.raises(RuntimeError, match="compressed vocab size mismatch"):
+        NgramHashState(config, text).build(torch.device("cpu"))
+    text.engram_compressed_vocab_size -= 1
+    text.engram_num_embeddings = [1]
+    with pytest.raises(ValueError, match="do not cover"):
+        NgramHashState(config, text).build(torch.device("cpu"))
+    text.engram_layer_ids = [1, 1]
+    text.engram_num_embeddings = [64, 64]
+    with pytest.raises(ValueError, match="layer ids must be unique"):
+        NgramHashState(config, text).build(torch.device("cpu"))
+
+
+def test_trainable_table_setting_is_rejected(config, monkeypatch):
+    with pytest.raises(ValueError, match="frozen"):
+        DeepseekV41Config(text_config={"train_engram": True})
+    monkeypatch.setenv("DSV41_TRAIN_ENGRAM", "true")
+    with pytest.raises(ValueError, match="frozen"):
+        with TurboDeepseekV41ForCausalLM.init_context(config, EngineConfig()):
+            pytest.fail("Trainable table requests must not silently freeze the table")
+
+
+def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setenv("DSV41_ENGRAM_HOST_OFFLOAD", "true")
+    monkeypatch.setenv("DSV41_INDEXER_KL_LOSS_COEFF", "0")
+    monkeypatch.setattr(
+        "torchturbo.models.deepseek_v41.model.NodeSharedCPUResidentParameter",
+        partial(NodeSharedCPUResidentParameter, directory=tmp_path),
+    )
+    source = tmp_path / "source"
+    make_fixture(source)
+    original = (source / "config.json").read_bytes()
+    dist.init_process_group("gloo", init_method=(tmp_path / "pg").as_uri(), rank=0, world_size=1)
+    try:
+        engine = TorchTurboEngine(EngineConfig())
+        model = engine.prepare_model(str(source))
+        table = model.layers[1].engram.embed
+        assert isinstance(table, torch.nn.Embedding) and not model.config.text_config.train_engram
+        assert isinstance(table.weight, NodeSharedCPUResidentParameter)
+        assert (source / "config.json").read_bytes() == original
+        engine.save_model(model, str(tmp_path / "export"), format=CheckpointFormat.HF)
+        exported = tmp_path / "export" / HF_MODEL_DIR
+        restored = TorchTurboEngine(EngineConfig()).prepare_model(str(exported))
+        actual = restored.layers[1].engram.embed
+        assert isinstance(actual, torch.nn.Embedding)
+        assert isinstance(actual.weight, NodeSharedCPUResidentParameter)
+        torch.testing.assert_close(actual.weight, _tensor(source, TABLE), atol=0, rtol=0)
+
+        path = exported / json.loads((exported / HF_INDEX_FILE).read_text())["weight_map"][TABLE]
+        values = {key: value.clone() for key, value in load_file(path).items()}
+        save_file({**values, TABLE: values[TABLE][:-1]}, path)
+        with pytest.raises(ValueError, match="cover the leading dimension"):
+            TorchTurboEngine(EngineConfig()).prepare_model(str(exported))
+        values[TABLE] = values[TABLE].float()
+        save_file(values, path)
+        with pytest.raises(ValueError, match="BF16 checkpoint"):
+            TorchTurboEngine(EngineConfig()).prepare_model(str(exported))
+    finally:
+        dist.destroy_process_group()
+        NodeSharedCPUResidentParameter._node_group = None
 
 
 def _local(value: torch.Tensor) -> torch.Tensor:
@@ -101,23 +158,23 @@ def exercise_engine(root: Path, mode: str, device: torch.device) -> None:
     engram = model.layers[1].engram
     table = engram.embed
     original = _tensor(source, TABLE)
+    assert isinstance(table, torch.nn.Embedding)
     assert not table.weight.requires_grad
     if mode != "native":
-        assert isinstance(table, FrozenHostEmbedding)
         assert table.weight.device.type == "cpu" and table.weight.dtype == torch.bfloat16
-        assert (table.ep_size, table.weight.shape[0]) == (2, 34)
-        padded = torch.nn.functional.pad(original, (0, 0, 0, 1))
-        expected_rows = padded[table.ep_rank * 34:(table.ep_rank + 1) * 34]
-        torch.testing.assert_close(table.weight, expected_rows, atol=0, rtol=0)
+        assert isinstance(table.weight, NodeSharedCPUResidentParameter)
+        assert table.weight.is_shared() and table.weight.shard_sizes == (67,)
+        torch.testing.assert_close(table.weight, original, atol=0, rtol=0)
     optimizer = engine.prepare_optimizer(torch.optim.AdamW, lr=0.001, weight_decay=0.0)
     scheduler = engine.prepare_lr_scheduler(torch.optim.lr_scheduler.StepLR, step_size=1, gamma=0.9)
     checkpoint = str(root / "checkpoint")
     if mode == "resume":
-        with torch.no_grad():
+        if dist.get_rank(table.weight.group) == 0:
             table.weight.fill_(-1)
+        dist.barrier()
         engine.load_from_checkpoint(model, checkpoint)
         engine.load_optimizer_and_scheduler(model, optimizer, scheduler, checkpoint)
-        torch.testing.assert_close(table.weight, expected_rows, atol=0, rtol=0)
+        torch.testing.assert_close(table.weight, original, atol=0, rtol=0)
         assert scheduler.last_epoch == 2
     step_evidence = {}
     for step in (range(2, 3) if mode == "resume" else range(3)):
@@ -145,8 +202,11 @@ def exercise_engine(root: Path, mode: str, device: torch.device) -> None:
     engine.save_model(model, str(destination), format=CheckpointFormat.HF)
     torch.testing.assert_close(_tensor(destination / HF_MODEL_DIR, TABLE), original, atol=0, rtol=0)
     if mode == "resume":
+        if dist.get_rank(table.weight.group) == 0:
+            table.weight.zero_()
+        dist.barrier()
         engine.load_from_checkpoint(model, str(destination))
-        torch.testing.assert_close(table.weight, expected_rows, atol=0, rtol=0)
+        torch.testing.assert_close(table.weight, original, atol=0, rtol=0)
     torch.save(step_evidence, root / f"{mode}-rank{rank}.pt")
 
 
@@ -173,13 +233,18 @@ def _cpu_worker(rank: int, root: Path, mode: str, size: int) -> None:
         timeout=timedelta(seconds=90),
     )
     try:
-        exercise_engine(root, mode, torch.device("cpu"))
+        with patch(
+            "torchturbo.models.deepseek_v41.model.NodeSharedCPUResidentParameter",
+            partial(NodeSharedCPUResidentParameter, directory=root),
+        ):
+            exercise_engine(root, mode, torch.device("cpu"))
     finally:
         dist.destroy_process_group()
 
 
 def test_engine_ep2_frozen_host_engram_resume_and_hf(tmp_path, monkeypatch):
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     for mode in ("native", "continuous", "resume"):
         torch.multiprocessing.spawn(_cpu_worker, (tmp_path, mode, 2), nprocs=2)
     compare_runs(tmp_path, 2)

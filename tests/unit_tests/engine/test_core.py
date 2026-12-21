@@ -48,7 +48,7 @@ from torchturbo.runtime.cpu import CpuRuntime
 # ---------------------------------------------------------------------------
 
 
-class TinyModel(TurboModel, nn.Module):
+class TinyModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.linear = nn.Linear(4, 1, bias=False)
@@ -511,7 +511,7 @@ class TestEngineSetup:
         with pytest.raises(TypeError, match="requires a TurboModel subclass"):
             dummy_engine.prepare_model(
                 "local_model",
-                model_cls=nn.Linear,
+                model_cls=TinyModel,
                 init_kwargs={"config": PretrainedConfig()},
             )
         assert dummy_engine.model is None
@@ -638,7 +638,7 @@ class TestEngineSetup:
     def test_engine_preserves_backend_optimizer_container(self):
         prepared = []
 
-        class Model(TurboModel, nn.Linear):
+        class Model(nn.Linear):
             def __init__(self):
                 super().__init__(4, 1)
 

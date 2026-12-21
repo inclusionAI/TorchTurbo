@@ -14,10 +14,13 @@ export MODEL=/models/DeepSeek-V4.1-Flash-6layer
 
 For a frozen Host Engram run, use `text_config.engram_host_offload=true`
 and `text_config.train_engram=false` in the runtime model configuration.
-The BF16 embedding tables stay on the host while the Engram projections
-remain trainable. With activation checkpointing enabled, each Engram is
-checkpointed independently of its decoder and repeats the host lookup
-during backward.
+Each node shares one copy of the frozen BF16 tables across its local ranks.
+Reserve enough free space in `/dev/shm` for all tables on each node,
+independent of EP size. For example, two tables with 768,022,850 rows in
+total and 256 BF16 values per row require 366.22 GiB before overhead.
+The Engram projections remain trainable. With activation checkpointing
+enabled, each Engram is checkpointed independently of its decoder and
+repeats the host lookup during backward.
 
 The original 40-layer checkpoint can be loaded with `--tt_enable_mtp false`.
 Its three MTP layers and their weights are skipped. TorchTurbo keeps the
@@ -74,12 +77,10 @@ export, so reserve space before starting.
 | Variable | Runtime text field | Fresh run |
 | --- | --- | --- |
 | `DSV41_ENGRAM_HOST_OFFLOAD` | `engram_host_offload` | `true` |
-| `DSV41_TRAIN_ENGRAM` | `train_engram` | `false` |
 | `DSV41_INDEXER_KL_LOSS_COEFF` | `indexer_kl_loss_coeff` | Model config |
 
 The model applies only explicitly supplied variables in memory. The
-launchers supply the fresh-run defaults above. For trainable host tables,
-keep host offload on, set `DSV41_TRAIN_ENGRAM=true`, and use BF16 and AdamW.
+launchers supply the fresh-run defaults above. Only frozen tables are supported.
 For a model without Engram layers set `DSV41_ENGRAM_HOST_OFFLOAD=false`.
 
 ### Text SFT with ms-swift
@@ -134,9 +135,9 @@ Keep `MODEL` pointing to the source HF checkpoint. To resume, set
 `RESUME_FROM_CHECKPOINT` to a complete native Trainer checkpoint such as
 `/output/v41-swift/checkpoint-1` and run the **same** launcher with
 `MAX_STEPS` set to the total target. The launcher reads the saved Host
-layout, table training flag and KL coefficient before model construction.
-Conflicting table settings fail before launch. An explicit KL coefficient
-overrides the saved value. Unset the resume variable for a new run.
+layout and KL coefficient before model construction. Trainable table
+checkpoints and conflicting host settings fail before launch. An explicit
+KL coefficient overrides the saved value. Unset the resume variable for a new run.
 
 Periodic saves include model and optimizer DCP plus scheduler state. The
 example exports HF weights at the final Swift checkpoint under
@@ -155,15 +156,6 @@ retains its default mixed-precision policy.
 Use `--tt_enable_chunk_loss true` to select chunked CE. Qualify regular
 and chunked CE separately when changing the sequence length,
 parallel topology, or Ascend environment.
-
-### Trainable Host Engram Recovery
-
-If a joint AdamW update fails after writes begin, restart with a fresh
-Engine, model, optimizer, and scheduler. Restore model weights, optimizer
-state including sparse Engram moments, and scheduler from the last
-complete checkpoint before resuming. The failed training instance keeps
-the failure state across `zero_grad()` and rejects further updates and
-checkpoint saves.
 
 ### CSA2 Compressor Selection
 
@@ -217,9 +209,10 @@ candidate.
 
 ## Validation scope
 
-The two launchers were exercised on a synthetic three-layer CPU/Gloo
-fixture with frozen Host Engram. Each finished two updates and resumed
-from step one with identical final model and optimizer tensors, scheduler
+Before the node-shared table migration, both launchers were exercised on
+a synthetic three-layer CPU/Gloo fixture with frozen Host Engram. Each
+finished two updates and resumed from step one with identical final
+model and optimizer tensors, scheduler
 state and HF exports within that framework. The checkpoint tokenizer and
 reference chat encoder were checked separately on one- and two-turn
 examples with and without a system message. These checks do not establish
@@ -240,6 +233,6 @@ Paths below are relative to [the model directory](../../../src/torchturbo/models
 | M04–M05 | CANN CSA2, sparse MLA and Lightning Indexer | `npu.py` adapters |
 | M06 | Packed and SP training | `packed_metadata.py`, `install_sequence_parallel()` |
 | M07 | Indexer KL | `model.py` startup, `modeling_deepseek_v41.py` target, `npu.py` backward |
-| M08–M09 | Frozen and trainable Host Engram | `engram/host_embedding.py`, `engram/optimizer.py` |
+| M08 | Frozen node-shared Host Engram | `engram.py`, `model.py` |
 | M10–M11 | Swift and LF | `swift_template.py`, `lf_template.py`, [launchers](../../../scripts/runs/deepseek_v41) |
 | M12 | Training and validation guide | This document |

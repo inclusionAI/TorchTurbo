@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -15,7 +15,7 @@ from transformers import AutoModelForCausalLM
 
 from ...engine.args import string_to_bool
 from ...engine.checkpoint.distributed import collective_check, rank_zero_call
-from ...engine.config import EngineConfig, MixedPrecisionPolicy
+from ...engine.config import EngineConfig
 from ...engine.backends.fsdp2.config import CPUOffloadMode
 from ...engine.metrics.flops import BaseModelFlops
 from ...logging import get_logger
@@ -23,11 +23,10 @@ from ...ops import OpPolicy
 from ...parallel import FSDPParallelPlan
 from ...runtime import TurboDevice, get_device_runtime
 from ..base import TurboModel
+from ..modules.cpu_resident import NodeSharedCPUResidentParameter
 from ..registry import register_model
-from ..weight_converter import BaseWeightConverter, StreamedHFParameter
+from ..weight_converter import BaseWeightConverter
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
-from .engram.optimizer import HostEngramAdamW, HostEngramOptimizer
-from .engram.host_embedding import FrozenHostEmbedding, TrainableHostEmbedding, engine_trainable_host_engram
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from .packed_metadata import PackedAttentionMetadata
 from .parallel_plan import get_parallel_plan
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from .npu import NpuFusionPlan
 
 
-_host_engram_plan = ContextVar("deepseek_v41_host_engram_plan", default=False)
 _npu_fusion_plan: ContextVar[NpuFusionPlan | None] = ContextVar("deepseek_v41_npu_fusion_plan", default=None)
 logger = get_logger(__name__)
 
@@ -46,8 +44,6 @@ def _apply_sft_overrides(text: DeepseekV41TextConfig) -> None:
     """Apply explicit text settings before either framework builds the parallel plan."""
     if "DSV41_ENGRAM_HOST_OFFLOAD" in os.environ:
         text.engram_host_offload = string_to_bool(os.environ["DSV41_ENGRAM_HOST_OFFLOAD"])
-    if "DSV41_TRAIN_ENGRAM" in os.environ:
-        text.train_engram = string_to_bool(os.environ["DSV41_TRAIN_ENGRAM"])
     if "DSV41_INDEXER_KL_LOSS_COEFF" in os.environ:
         text.indexer_kl_loss_coeff = float(os.environ["DSV41_INDEXER_KL_LOSS_COEFF"])
     logger.info_rank0(
@@ -90,22 +86,12 @@ class DeepseekV41WeightConverter(BaseWeightConverter):
     ) -> None:
         super().__init__(model, parallel_context, model_path)
         self.config = model.config.text_config
-        self._streamed_engram = {}
         if self.config.engram_host_offload:
             model.engram_hash.build(get_device_runtime().device, model_path)
-            for name, module in model.named_modules():
-                if isinstance(module, FrozenHostEmbedding):
-                    module.hash_fingerprint = model.engram_hash.hash_fingerprint
-                    fqn = f"{name}.weight"
-                    self._streamed_engram[fqn] = StreamedHFParameter(
-                        self.to_hf_name(fqn), module.num_embeddings * module.weight.size(1) * module.weight.element_size(),
-                        module.load_hf_rows, module.save_hf_rows,
-                    )
-            if len(self._streamed_engram) != len(self.config.engram_layer_ids):
-                raise RuntimeError("The FSDP plan must replace every configured host Engram table.")
-
-    def get_streamed_hf_parameters(self) -> dict[str, StreamedHFParameter]:
-        return self._streamed_engram
+            for layer_id in self.config.engram_layer_ids:
+                name = f"layers.{layer_id}.engram.embed.weight"
+                if self.get_default_hf_dtype(name) != torch.bfloat16:
+                    raise ValueError(f"Frozen Engram {name} requires a BF16 checkpoint tensor.")
 
     def get_expert_gate_name(self) -> str:
         return "w1"
@@ -127,7 +113,14 @@ class DeepseekV41WeightConverter(BaseWeightConverter):
     "deepseek_v41", config_cls=DeepseekV41Config, auto_class=AutoModelForCausalLM
 )
 class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
-    _host_engram_optimizer: HostEngramOptimizer | None = None
+    def __init__(self, config: DeepseekV41Config) -> None:
+        super().__init__(config)
+        if config.text_config.engram_host_offload:
+            for layer_id in config.text_config.engram_layer_ids:
+                engram = self.layers[layer_id].engram
+                engram.embed.weight = NodeSharedCPUResidentParameter(
+                    engram.embed.weight.detach().bfloat16(), requires_grad=False,
+                )
 
     @classmethod
     @contextmanager
@@ -149,13 +142,8 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             text.compress_ratios = text.compress_ratios[:num_decoder_layers]
 
         _apply_sft_overrides(text)
-        if text.train_engram:
-            if not text.engram_host_offload:
-                raise ValueError("train_engram requires engram_host_offload.")
-            if engine_config.optimizer.name is not None:
-                raise ValueError("Trainable Host Engram requires an AdamW optimizer.")
-            if engine_config.mixed_precision is not MixedPrecisionPolicy.BF16:
-                raise ValueError("Trainable Host Engram requires BF16 Engine mixed precision.")
+        if text.train_engram or string_to_bool(os.environ.get("DSV41_TRAIN_ENGRAM", "false")):
+            raise ValueError("DeepSeek V4.1 supports only frozen Engram tables.")
         if text.engram_host_offload:
             if not text.engram_layer_ids:
                 raise ValueError("engram_host_offload requires configured Engram layers.")
@@ -179,25 +167,19 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
-            plan_token = _host_engram_plan.set(text.engram_host_offload)
             fusion_token = _npu_fusion_plan.set(fusion_plan)
-            train_token = engine_trainable_host_engram.set(text.train_engram)
             try:
                 yield
             finally:
-                engine_trainable_host_engram.reset(train_token)
                 _npu_fusion_plan.reset(fusion_token)
-                _host_engram_plan.reset(plan_token)
                 cls._restore_config_dtype(config.text_config, state)
 
     @classmethod
     def get_default_parallel_plan(cls, **kwargs: Any) -> FSDPParallelPlan:
-        return get_parallel_plan(engram_host_offload=_host_engram_plan.get())
+        return get_parallel_plan()
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
         from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
-
-        self._host_engram_optimizer = None
 
         # Shared KV is published before the layer's checkpointed forward.
         for layer in self.layers:
@@ -212,54 +194,12 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 install_sequence_parallel(self, parallel_context["sp"], fusion_plan)
 
     def on_materialized(self) -> None:
-        for module in self.modules():
-            if isinstance(module, FrozenHostEmbedding) and not module.hf_rows_loaded:
-                raise RuntimeError("Host Engram requires its BF16 source checkpoint rows.")
+        text = self.config.text_config
+        if text.engram_host_offload:
+            for layer_id in text.engram_layer_ids:
+                if self.layers[layer_id].engram.embed.weight.shard_sizes is None:
+                    raise RuntimeError("Host Engram requires its BF16 source checkpoint rows.")
         self._freeze_fixed_parameters()
-
-    def _trainable_host_tables(self) -> dict[str, TrainableHostEmbedding]:
-        if not self.config.text_config.train_engram:
-            return {}
-        return {
-            f"{name}.weight": module for name, module in self.named_modules()
-            if isinstance(module, TrainableHostEmbedding) and module.weight.requires_grad
-        }
-
-    def get_externally_optimized_parameters(self) -> tuple[nn.Parameter, ...]:
-        return tuple(table.weight for table in self._trainable_host_tables().values())
-
-    def get_external_gradient_controller(self) -> HostEngramOptimizer | None:
-        tables = self._trainable_host_tables()
-        if not tables:
-            return None
-        if self._host_engram_optimizer is None:
-            # The FSDP plan puts routed experts on the replica mesh for the
-            # same EP coordinate that owns each Host Engram slice.
-            edp = self.layers[0].ffn.experts.fc1_linear.weight.device_mesh.get_group("edp")
-            self._host_engram_optimizer = HostEngramOptimizer(tables, edp, get_device_runtime().device)
-        return self._host_engram_optimizer
-
-    def wrap_external_optimizer(
-        self, optimizer: torch.optim.Optimizer, validate_gradients: Callable[[], torch.Tensor],
-    ) -> torch.optim.Optimizer:
-        controller = self.get_external_gradient_controller()
-        if controller is None:
-            raise RuntimeError("Trainable Host Engram tables are required to wrap the optimizer.")
-        return HostEngramAdamW(optimizer, controller, validate_gradients)
-
-    def validate_checkpoint_save(self) -> None:
-        if self._host_engram_optimizer is not None:
-            self._host_engram_optimizer.require_usable()
-
-    def validate_optimizer_checkpoint_save(self) -> None:
-        super().validate_optimizer_checkpoint_save()
-        if self._host_engram_optimizer is not None:
-            self._host_engram_optimizer.require_clean()
-
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        super().zero_grad(set_to_none=set_to_none)
-        if self._host_engram_optimizer is not None:
-            self._host_engram_optimizer.zero_grad()
 
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str,

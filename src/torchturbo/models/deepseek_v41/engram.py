@@ -1,4 +1,4 @@
-"""DeepSeek V4.1 n-gram hashing and Engram projections."""
+"""DeepSeek V4.1 n-gram hashing, frozen host lookup and Engram projections."""
 
 import math
 from typing import Optional
@@ -134,7 +134,6 @@ class NgramHashState(nn.Module):
         self.vocab_size = text_config.vocab_size
         self._num_embeddings = list(text_config.engram_num_embeddings)
         self._top_config = top_config
-        self.hash_fingerprint: Optional[str] = None
 
         self.register_buffer("token_map", None, persistent=False)
         self.register_buffer("multipliers", None, persistent=False)
@@ -144,8 +143,6 @@ class NgramHashState(nn.Module):
     def build(self, device: torch.device, model_path: Optional[str] = None):
         if self.token_map is not None:
             return
-        import hashlib
-
         from transformers import AutoTokenizer
 
         path = model_path or self._top_config._name_or_path
@@ -189,16 +186,6 @@ class NgramHashState(nn.Module):
             for size in flat_sizes[:-1]:
                 starts.append(starts[-1] + size)
             offsets.append(starts)
-
-        # Integrity fingerprint over the token map, effective pad ID, bucket
-        # layout, and multipliers. A tokenizer revision change can rehash
-        # row id while keeping shapes valid, so shape checks cannot catch it.
-        self.hash_fingerprint = hashlib.sha256(
-            torch.tensor(token_map, dtype=torch.int64).numpy().tobytes()
-            + torch.tensor(token_map[self.pad_token_id], dtype=torch.int64).numpy().tobytes()
-            + primes.numpy().tobytes()
-            + multipliers.numpy().tobytes()
-        ).hexdigest()
 
         self.token_map = torch.tensor(token_map, dtype=torch.int64).to(device)
         self.multipliers = multipliers.to(device)
@@ -244,7 +231,7 @@ class NgramHashState(nn.Module):
 
 
 class DeepseekV41Engram(nn.Module):
-    """Gated n-gram lookup with trainable projections and an opt-in trainable table."""
+    """Gated n-gram lookup with a frozen table and trainable projections."""
 
     def __init__(self, text_config, layer_hash_index: int):
         super().__init__()
@@ -256,7 +243,7 @@ class DeepseekV41Engram(nn.Module):
         num_rows = text_config.engram_num_embeddings[layer_hash_index]
         n_hash_cols = (text_config.engram_max_ngram_size - 1) * text_config.engram_n_heads
         self.embed = nn.Embedding(num_rows, text_config.engram_head_dim)
-        self.embed.weight.requires_grad_(text_config.train_engram)
+        self.embed.weight.requires_grad_(False)
         self.wkv = nn.Linear(
             n_hash_cols * text_config.engram_head_dim,
             text_config.hidden_size * (text_config.hc_mult + 1),
@@ -267,7 +254,8 @@ class DeepseekV41Engram(nn.Module):
 
     def forward(self, x: torch.Tensor, hash_ids: torch.Tensor) -> torch.Tensor:
         """x: [b, s, hc, dim]; hash_ids: [b, s, n_hash_cols]."""
-        memory = self.embed(hash_ids).flatten(-2).to(x.dtype)
+        rows = self.embed(hash_ids.to(self.embed.weight.device))
+        memory = rows.to(hash_ids.device).flatten(-2).to(x.dtype)
         # Host offload keeps FP32 master parameters. Match the inference
         # GEMM dtype instead of using the NPU's mixed BF16/FP32 linear path.
         kv = F.linear(memory, self.wkv.weight.to(memory.dtype))

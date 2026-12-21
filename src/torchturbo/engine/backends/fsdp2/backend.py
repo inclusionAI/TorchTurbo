@@ -28,7 +28,6 @@ from torchturbo.engine.optimizers import (
     OptimizerPlan,
     OptimizersContainer,
 )
-from torchturbo.engine.optimizers.plan import ExternalGradientController
 from torchturbo.engine.utils import match_fqn
 from torchturbo.models.modules.attention.ulysses import (
     patch_forward_for_sp_input_slicing,
@@ -50,7 +49,6 @@ from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
 from ...backend_registry import register_backend
-from ...checkpoint.distributed import collective_check
 from ...config import EngineConfig
 from ...distributed import assert_finite, init_process_group_if_needed
 from ..base import BaseBackend
@@ -129,7 +127,6 @@ class FSDP2Backend(BaseBackend):
     """
 
     name = "fsdp2"
-    _external_gradients: ExternalGradientController | None = None
 
     def __init__(self, config: EngineConfig, device_runtime: DeviceRuntime) -> None:
         super().__init__(config, device_runtime)
@@ -1466,9 +1463,6 @@ class FSDP2Backend(BaseBackend):
                 sp_size=self._sp_size,
                 device=self.device,
             )
-        self._external_gradients = (
-            plan.external_gradients if isinstance(plan, OptimizerClassPlan) else None
-        )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,
             self.device_runtime,
@@ -1478,8 +1472,6 @@ class FSDP2Backend(BaseBackend):
 
     def offload_optimizer(self) -> None:
         """Suspend optimizer use and release device resources for inference."""
-        if self._external_gradients is not None:
-            collective_check(self._external_gradients.require_clean)
         self._optimizer_memory.offload()
 
     def restore_optimizer(self) -> None:
@@ -1632,12 +1624,6 @@ class FSDP2Backend(BaseBackend):
     @torch.no_grad()
     def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
         offload = self.fsdp_config.cpu_offload
-        external_gradients = self._external_gradients
-        if external_gradients is not None:
-            if norm_type != 2:
-                raise ValueError("External optimizer gradients require L2 clipping.")
-            if offload.enabled and offload.mode is CPUOffloadMode.FULL:
-                raise ValueError("External optimizer gradients do not support full CPU offload.")
         params = []
         grads = []
         moe_params = []
@@ -1670,8 +1656,7 @@ class FSDP2Backend(BaseBackend):
 
         edp_total_norm_list = []
         if moe_params:
-            if external_gradients is None or not external_gradients.clipped:
-                self._scale_moe_gradient(moe_params)
+            self._scale_moe_gradient(moe_params)
             edp_total_norm = get_total_norm(moe_grads, norm_type=norm_type)
             edp_total_norm = edp_total_norm.full_tensor().unsqueeze(0)
             edp_total_norm = all_gather_tensor(
@@ -1679,9 +1664,6 @@ class FSDP2Backend(BaseBackend):
             )
             edp_total_norm_list.append(edp_total_norm)
 
-        if external_gradients is not None:
-            external_gradients.synchronize()
-            edp_total_norm_list.append(external_gradients.grad_norm().reshape(1))
         all_norms = edp_total_norm_list
         if grads:
             dp_total_norm = get_total_norm(grads, norm_type=norm_type)
@@ -1700,26 +1682,16 @@ class FSDP2Backend(BaseBackend):
         total_norm = torch.zeros((), device=self.device)
         if all_norms:
             ref_device = all_norms[0].device
-            norms = torch.cat([norm.to(ref_device) for norm in all_norms])
-            if external_gradients is not None:
-                scale = norms.abs().amax().clamp_min(torch.finfo(norms.dtype).tiny)
-                total_norm = torch.linalg.vector_norm(norms / scale, 2) * scale
-            else:
-                total_norm = torch.linalg.vector_norm(norms, norm_type)
+            total_norm = torch.linalg.vector_norm(
+                torch.cat([norm.to(ref_device) for norm in all_norms]), norm_type
+            )
         norm_values = [total_norm.to(self.device)]
         if norm_type == float("inf") and (grads or moe_grads):
             # DTensor can hide NaNs in MAX reductions inside get_total_norm.
             local_grads = [grad.to_local() for grad in grads + moe_grads]
             local_norm = get_total_norm(local_grads, norm_type=norm_type)
             norm_values.append(local_norm.to(self.device))
-        try:
-            assert_finite(torch.stack(norm_values), "gradient norm")
-        except RuntimeError:
-            if external_gradients is not None:
-                external_gradients.zero_grad()
-                for parameter in (*moe_params, *params, *ignored_params):
-                    parameter.grad = None
-            raise
+        assert_finite(torch.stack(norm_values), "gradient norm")
 
         if moe_params:
             clip_grads_with_norm_(moe_params, max_norm, total_norm)
@@ -1727,9 +1699,6 @@ class FSDP2Backend(BaseBackend):
             clip_grads_with_norm_(params, max_norm, total_norm)
         if ignored_params:
             clip_grads_with_norm_(ignored_params, max_norm, total_norm)
-        if external_gradients is not None:
-            coefficient = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1).item()
-            external_gradients.scale_gradients(coefficient)
 
         return total_norm
 

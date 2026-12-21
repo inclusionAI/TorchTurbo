@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import torch.nn as nn
 
 from torchturbo.logging import get_logger
-from torchturbo.models.base import TurboModel
 
 from ..optimizers import OptimizersContainer
 from ..plugins import CheckpointExportPlugin, Plugin, PluginConsumer
@@ -117,12 +116,9 @@ class CheckpointCoordinator:
         else:
             formats = (CheckpointFormat.NATIVE,)
 
-        def prepare_metadata():
-            if isinstance(model, TurboModel):
-                model.validate_checkpoint_save()
-            return build_metadata(model, self._config, source_path)
-
-        metadata = collective_check(prepare_metadata)
+        metadata = collective_check(
+            lambda: build_metadata(model, self._config, source_path)
+        )
 
         # A model save starts a new checkpoint generation. Reset once before
         # writing any component, including when the new save is model-only.
@@ -194,12 +190,7 @@ class CheckpointCoordinator:
         output_dir: str,
     ) -> None:
         """Save optimizer and scheduler state."""
-        def validate():
-            if isinstance(model, TurboModel):
-                model.validate_optimizer_checkpoint_save()
-            self._manager.validate_optimizer_checkpoint()
-
-        collective_check(validate)
+        collective_check(self._manager.validate_optimizer_checkpoint)
         rank_zero_call(lambda: self._reset_optimizer_checkpoint(output_dir))
         self._manager.save_optimizer(
             model, optimizer, self._manager.optimizer_dir(output_dir)

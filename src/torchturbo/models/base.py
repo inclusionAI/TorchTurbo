@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
@@ -15,11 +14,8 @@ from .weight_converter import BaseWeightConverter
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from torch.optim import Optimizer
-
     from ..engine.metrics.flops import BaseModelFlops
     from ..engine.optimizers import OptimizerRecipe
-    from ..engine.optimizers.plan import ExternalGradientController
     from .modules.attention.ulysses import SequenceParallelInputSlicingSpec
     from .modules.moe.moe_layer import MoERuntimeInputs
 
@@ -28,13 +24,6 @@ class TurboModel:
     """Base contract between TorchTurboEngine and TorchTurbo models."""
 
     is_diffusion_model = False  # Set to True for subclasses to indicate a diffusion model (uses block-diffusion loss).
-
-    def validate_checkpoint_save(self) -> None:
-        """Validate model-owned training state before any checkpoint files are changed."""
-
-    def validate_optimizer_checkpoint_save(self) -> None:
-        """Validate model-owned state before resetting the optimizer checkpoint."""
-        self.validate_checkpoint_save()
 
     def get_norm(self) -> Optional[nn.Module]:
         """Final normalization layer of the model.
@@ -233,20 +222,6 @@ class TurboModel:
             ParameterGroup.ALL: self.named_parameters(),
             ParameterGroup.LANGUAGE_MODEL: self.named_parameters(),
         }
-
-    def wrap_external_optimizer(
-        self, optimizer: Optimizer, validate_gradients: Callable[[], torch.Tensor],
-    ) -> Optimizer:
-        """Join the external optimizer to the Engine training loop."""
-        raise NotImplementedError("The model must provide step and zero_grad for its external optimizer.")
-
-    def get_externally_optimized_parameters(self) -> tuple[nn.Parameter, ...]:
-        """Return trainable parameters owned by a separate optimizer."""
-        return ()
-
-    def get_external_gradient_controller(self) -> ExternalGradientController | None:
-        """Return the gradient controller for the externally optimized parameters."""
-        return None
 
     def get_optimizer_recipe(self, optimizer_name: str) -> OptimizerRecipe:
         """Return model semantics for an engine-managed optimizer.
