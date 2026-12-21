@@ -1,0 +1,18 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
+index 6091836573a4a2c46fcb2548ad095af657c835d5..0e323e70739558d17b6f9e0353e819fe31e66824 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
+@@ -334,9 +334,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+         auto factor=work_,values=work_[8192];auto rhs=q_[8192],qg=k_[8192];
+         Brcb(blocks_,beta_,8,{1,8});VBarrier();
+         Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
+-        Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
+-        Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
+-        RowMultiply(values,values,blocks_,w_.rows,128);
++        // Match the unmodified FLA wheel: (K * beta) * exp(g), then pack the matrix operand.
++        Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();
++        RowMultiply(values,values,blocks_,w_.rows,128);VBarrier();
++        Mul(values,values,factor,count);VBarrier();
+         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
+         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
+         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);

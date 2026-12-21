@@ -1,0 +1,53 @@
+diff --git a/fla/ops/kda/backends/triton_ascend/chunk_bwd.py b/fla/ops/kda/backends/triton_ascend/chunk_bwd.py
+index 0f0401f0..34cf61e5 100644
+--- a/fla/ops/kda/backends/triton_ascend/chunk_bwd.py
++++ b/fla/ops/kda/backends/triton_ascend/chunk_bwd.py
+@@ -817,6 +817,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
+         BV=BV,
+         STATE_V_FIRST=state_v_first,
+         IS_VARLEN=is_varlen,
++        set_workspace_multibuffer=0,
+     )
+     for k_off in range(NK):
+         k_part_kwargs['K_OFFSET'] = k_off
+@@ -853,6 +854,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
+         IS_VARLEN=is_varlen,
+         K_T_CONTIG=k_t_contig,
+         G_T_CONTIG=g_t_contig,
++        set_workspace_multibuffer=0,
+     )
+     for k_off in range(NK):
+         dw_kwargs['K_OFFSET'] = k_off
+diff --git a/fla/utils/ascend_ub_manager.py b/fla/utils/ascend_ub_manager.py
+index db6756c3..6e64920b 100644
+--- a/fla/utils/ascend_ub_manager.py
++++ b/fla/utils/ascend_ub_manager.py
+@@ -231,7 +231,7 @@ class UBManager:
+         # Try to get from get_soc_spec (returns bytes, convert to bits)
+         if is_npu_available():
+             try:
+-                from tbe.common.platform import get_soc_spec, set_current_compile_soc_info
++                from asc_op_compile_base.common.platform import get_soc_spec, set_current_compile_soc_info
+ 
+                 # Set current SOC info for get_soc_spec to work correctly
+                 device = torch.npu
+@@ -241,7 +241,7 @@ class UBManager:
+                 # Query UB size (get_soc_spec returns size in bytes)
+                 ub_size_bytes = get_soc_spec("UB_SIZE")
+ 
+-                if ub_size_bytes is None or ub_size_bytes <= 0:
++                if not isinstance(ub_size_bytes, int) or isinstance(ub_size_bytes, bool) or ub_size_bytes <= 0:
+                     raise ValueError(f"Invalid UB_SIZE from get_soc_spec: {ub_size_bytes}")
+ 
+                 # Convert bytes to bits
+@@ -250,7 +250,7 @@ class UBManager:
+ 
+             except ImportError:
+                 return _fallback_ub_capacity(
+-                    "Cannot import tbe.common.platform.get_soc_spec. "
++                    "Cannot import asc_op_compile_base.common.platform.get_soc_spec. "
+                     "Source CANN set_env.sh or set ASCEND_UB_CAPACITY_BITS."
+                 )
+             except Exception as e:
+
+
