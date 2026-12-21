@@ -853,8 +853,9 @@ class OpDispatcher:
         ep_group: dist.ProcessGroup,
         num_local_experts: int,
         router_topk: int,
-        expert_indices: torch.Tensor | None = None,
+        dtoh_stream: object,
         *,
+        expert_indices: torch.Tensor | None = None,
         impl: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, HybridEPHandle]:
         """Permute tokens, exchange across EP, and sort by local expert.
@@ -865,13 +866,16 @@ class OpDispatcher:
             hidden_states: Source token features of shape [num_tokens, hidden_size].
             routing_map: Boolean mask [num_tokens, num_experts], compact integer
                 expert IDs [num_tokens, router_topk], or None when expert_indices
-                supplies the routes. Integer IDs use -1 for padded assignments.
+                supplies the routes. Routes are clean top-k by contract: every
+                row holds exactly router_topk valid expert IDs.
             probs: Full [num_tokens, num_experts] weights for a boolean mask or
                 separate expert_indices. An integer routing_map takes matching
                 [num_tokens, router_topk] weights in route-slot order.
             ep_group: Expert-parallel communication group.
             num_local_experts: Number of local expert slots on each EP rank.
             router_topk: Number of experts selected per token.
+            dtoh_stream: Caller-owned side stream for async device-to-host
+                metadata copies before the dispatch communication.
             expert_indices: Top-k expert IDs for full-width probabilities.
                 May also supply cached IDs for a boolean routing mask.
             impl: Optional explicit implementation name.
@@ -888,6 +892,7 @@ class OpDispatcher:
             num_local_experts,
             router_topk,
             expert_indices=expert_indices,
+            dtoh_stream=dtoh_stream,
             impl=impl,
         )
 
@@ -919,32 +924,32 @@ class OpDispatcher:
 
     def virtual_expert_weight_exchange(
         self,
-        fc1_ptrs: torch.Tensor,
-        fc2_ptrs: torch.Tensor,
+        fc1_bank: torch.Tensor,
+        fc2_bank: torch.Tensor,
         context: torch.Tensor,
         *,
         ep_group: dist.ProcessGroup | None = None,
         out: tuple[torch.Tensor, torch.Tensor],
         buffer_handle: object,
-        ptr_dtype: torch.dtype,
+        dtype: torch.dtype,
         impl: str | None = None,
     ) -> None:
         """Push the FC1 and FC2 matrices selected by the copy plan into peer slots.
 
-        Each FC supplies one contiguous int64 address row in local expert order.
-        The addressed matrices have dtype ptr_dtype and the per-expert shape of
-        their corresponding slots in out. The caller keeps them alive on the
-        push stream. buffer_handle maps the shared arena backing both FCs' slots.
+        Each FC supplies one contiguous weight bank in local expert order, with
+        element dtype ``dtype`` and the per-expert shape of their corresponding
+        slots in out. The caller keeps them alive on the push stream.
+        buffer_handle maps the shared arena backing both FCs' slots.
         context has shape [ep_size, num_local_experts], with one row per destination.
         """
         self._dispatch(
-            "virtual_expert_weight_exchange", fc1_ptrs, fc2_ptrs, context,
-            ep_group=ep_group, out=out, buffer_handle=buffer_handle, ptr_dtype=ptr_dtype, impl=impl,
+            "virtual_expert_weight_exchange", fc1_bank, fc2_bank, context,
+            ep_group=ep_group, out=out, buffer_handle=buffer_handle, dtype=dtype, impl=impl,
         )
 
     def virtual_expert_grad_reduce(
         self,
-        grad_ptrs: torch.Tensor,
+        grad_bank: torch.Tensor,
         replica_grad: torch.Tensor,
         context: torch.Tensor,
         *,
@@ -952,21 +957,21 @@ class OpDispatcher:
         grad_buffer: torch.Tensor,
         arena_offset: int = 0,
         buffer_handle: object,
-        ptr_dtype: torch.dtype,
+        dtype: torch.dtype,
         impl: str | None = None,
     ) -> None:
         """Add replica gradients to one FC's owner gradients in place.
 
-        grad_ptrs is a contiguous int64 address row in local expert order. Each
-        target has dtype ptr_dtype and replica_grad's per-expert shape. The
-        caller keeps the targets alive on the reduction stream. replica_grad
-        holds this rank's contributions in copy-plan order and may omit unused
-        trailing slots. arena_offset locates the FC in grad_buffer, in elements.
+        grad_bank is a contiguous owner gradient bank in local expert order,
+        with element dtype ``dtype`` and replica_grad's per-expert shape. The
+        caller keeps it alive on the reduction stream. replica_grad holds this
+        rank's contributions in copy-plan order and may omit unused trailing
+        slots. arena_offset locates the FC in grad_buffer, in elements.
         """
         self._dispatch(
-            "virtual_expert_grad_reduce", grad_ptrs, replica_grad, context, ep_group=ep_group,
+            "virtual_expert_grad_reduce", grad_bank, replica_grad, context, ep_group=ep_group,
             grad_buffer=grad_buffer, arena_offset=arena_offset,
-            buffer_handle=buffer_handle, ptr_dtype=ptr_dtype, impl=impl,
+            buffer_handle=buffer_handle, dtype=dtype, impl=impl,
         )
 
     def __getattr__(self, name: str):

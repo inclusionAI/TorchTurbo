@@ -198,49 +198,23 @@ class FSDP2Backend(BaseBackend):
         # Create all SP groups (all ranks must call this)
         sp_start = (rank // sp_size) * sp_size
         sp_ranks = list(range(sp_start, sp_start + sp_size))
-        sp_group = self._find_mesh_group_for_ranks(sp_ranks)
-        if sp_group is not None:
-            reuse_note = "reused an existing mesh communicator"
-        else:
-            for start in range(0, world_size, sp_size):
-                ranks = list(range(start, start + sp_size))
-                group = self.device_runtime.new_process_group(ranks)
-                if rank in ranks:
-                    sp_group = group
-            reuse_note = "created a dedicated communicator"
+        for start in range(0, world_size, sp_size):
+            ranks = list(range(start, start + sp_size))
+            group = self.device_runtime.new_process_group(ranks)
+            if rank in ranks:
+                sp_group = group
         sp_rank = dist.get_rank(sp_group)
 
         logger.info_rank0(
-            "Created SP process group: sp_size=%d, rank=%d, group_ranks=%s (%s)",
+            "Created SP process group: sp_size=%d, rank=%d, group_ranks=%s (dedicated communicator)",
             sp_size,
             rank,
             sp_ranks,
-            reuse_note,
         )
 
         self._sp_size = sp_size
         self._sp_group = sp_group
         self._sp_rank = sp_rank
-
-    def _find_mesh_group_for_ranks(
-        self, sp_ranks: list[int]
-    ) -> dist.ProcessGroup | None:
-        """Return a mesh process group whose rank set equals ``sp_ranks``.
-
-        Both partitions slice the world into contiguous equal-size blocks,
-        so this per-rank match is consistent across ranks; reusing the mesh
-        communicator avoids a duplicate and inherits its specialization.
-        """
-        if self._mesh is None or self._mesh.mesh_dim_names is None:
-            return None
-        for dim in self._mesh.mesh_dim_names:
-            sub_mesh = self._mesh[dim]
-            if (
-                sub_mesh.mesh.numel() == len(sp_ranks)
-                and sub_mesh.mesh.tolist() == sp_ranks
-            ):
-                return sub_mesh.get_group()
-        return None
 
     def _create_dp_group(self) -> dist.ProcessGroup | None:
         """Create data parallel process group for Ulysses SP.

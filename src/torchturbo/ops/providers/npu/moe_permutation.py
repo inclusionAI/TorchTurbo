@@ -97,7 +97,7 @@ class NpuMoEMaskPermutation(OpImpl):
             selected_probs = probs.flatten()
             # Each token/top-k slot maps to its row in the packed tensor.
             permuted_probs = torch.empty_like(selected_probs).index_put(
-                (inverse.long(),), selected_probs,
+                (inverse,), selected_probs,
             )
             if output.shape[0] < selected_probs.numel():
                 permuted_probs = permuted_probs[:output.shape[0]]
@@ -206,5 +206,5 @@ class NpuMoESortChunks(OpImpl):
         output, inverse = _TokenPermutation.apply(input, indices, input.shape[0])
         permuted_probs = None
         if probs is not None:
-            permuted_probs = torch.empty_like(probs).index_put((inverse.long(),), probs)
+            permuted_probs = torch.empty_like(probs).index_put((inverse,), probs)
         return output, permuted_probs

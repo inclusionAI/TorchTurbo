@@ -1,0 +1,69 @@
+# Use the NVIDIA CUDA 12.8 cuDNN development runtime on Ubuntu 22.04 (x86_64) with Python 3.11.
+FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+
+# Install Python 3.11, build tools, tmux, NFS utilities, ossutil, and installation dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        cmake \
+        curl \
+        g++ \
+        gcc \
+        git \
+        libnuma-dev \
+        libopenblas-dev \
+        make \
+        nfs-common \
+        ninja-build \
+        patch \
+        software-properties-common \
+        tmux \
+        unzip \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 \
+        python3.11-dev \
+        python3.11-venv \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
+    && python3.11 /tmp/get-pip.py \
+    && rm -f /tmp/get-pip.py \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://gosspublic.alicdn.com/ossutil/install.sh \
+        -o /tmp/install-ossutil.sh \
+    && bash /tmp/install-ossutil.sh \
+    && rm -f /tmp/install-ossutil.sh
+
+# Use a public PyPI mirror (override via --build-arg PIP_INDEX_URL=...) and PyTorch cu128 wheels.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PYTORCH_CUDA_INDEX_URL=https://download.pytorch.org/whl/cu128
+ENV PIP_INDEX_URL=${PIP_INDEX_URL}
+
+RUN pip install --no-cache-dir \
+        torch==2.10.0 \
+        --index-url ${PYTORCH_CUDA_INDEX_URL} \
+        --extra-index-url ${PIP_INDEX_URL}
+
+# flash-linear-attention: pinned to the exact same fla-org/flash-linear-attention commit (954438d1)
+# as docker/npu/Dockerfile_aarch64 so CUDA and NPU share identical FLA module APIs.
+# Pin transformers below 5.25 because transformers 5.25+ installs kernels 0.19.1 as a hard
+# dependency, which conflicts with swift_deps.sh's dependencies.
+RUN git clone https://github.com/fla-org/flash-linear-attention.git /tmp/flash-linear-attention \
+    && git -C /tmp/flash-linear-attention checkout 954438d1 \
+    && sed -i 's/^__version__ = "0.6.0"$/__version__ = "0.6.0+main.954438d1"/' /tmp/flash-linear-attention/fla/__init__.py \
+    && pip install --no-cache-dir "transformers==5.23.0" einops /tmp/flash-linear-attention \
+    && rm -rf /tmp/flash-linear-attention
+
+# Install profiling utilities matching docker/npu/Dockerfile_aarch64.
+RUN pip install --no-cache-dir py-spy==0.4.2
+
+# Configure shell startup and SSH access.
+RUN rm -f /etc/profile.d/system-info.sh /etc/motd
+RUN if [ -f /etc/ssh/sshd_config ]; then \
+        sed -i '/^[[:space:]#]*PasswordAuthentication[[:space:]]/d' /etc/ssh/sshd_config && \
+        echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config; \
+    fi
