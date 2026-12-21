@@ -857,6 +857,18 @@ def test_lora_config_explicit_targets():
     assert lora.target_modules == {"k_proj", "q_proj"}
 
 
+def test_lora_config_explicit_targets_from_swift_list():
+    pytest.importorskip("peft")
+    _set_tt()
+    lora = build_lora_config_from_swift_args(
+        _base_args(
+            tuner_type="lora",
+            target_modules=["q_proj,k_proj", "v_proj"],
+        )
+    )
+    assert lora.target_modules == {"k_proj", "q_proj", "v_proj"}
+
+
 def test_lora_config_dora_rslora_flags():
     pytest.importorskip("peft")
     _set_tt()

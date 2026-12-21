@@ -13,7 +13,14 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from torchturbo.scripts.dequant.dequantize import DequantizationFormat, Dequantizer, TensorSource
+try:
+    from torchturbo.scripts.dequant.dequantize import (
+        DequantizationFormat,
+        Dequantizer,
+        TensorSource,
+    )
+except ModuleNotFoundError:
+    from dequantize import DequantizationFormat, Dequantizer, TensorSource
 
 
 @dataclass(frozen=True)

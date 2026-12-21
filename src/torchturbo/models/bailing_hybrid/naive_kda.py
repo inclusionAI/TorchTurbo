@@ -349,6 +349,89 @@ def naive_chunk_kda(
     return rearrange(o, 'b h n c d -> b (n c) h d').to(dtype), S
 
 
+def _naive_chunk_kda_fast(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    chunk_size: int = 64,
+):
+    """Chunk-parallel KDA for targets without fused Triton/AscendC kernels.
+
+    The original naive implementation materializes per-token recurrences in
+    Python. This version computes the causal intra-chunk DPLR transforms in
+    parallel over chunks; only the inter-chunk state update stays sequential.
+    """
+    dtype = v.dtype
+    B, T, H, K, HV, V = *q.shape, v.shape[2], v.shape[-1]
+    G = HV // H
+    BT = chunk_size
+    if T % BT != 0:
+        raise ValueError("T must be divisible by chunk_size")
+    NT = T // BT
+    if scale is None:
+        scale = K ** -0.5
+
+    def split(x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 3:
+            return x.reshape(B, NT, BT, H).permute(0, 3, 1, 2).float()
+        y = x.reshape(B, NT, BT, *x.shape[2:]).permute(0, 3, 1, 2, 4).float()
+        if y.shape[1] == H and HV != H:
+            y = y.repeat_interleave(G, dim=1)
+        return y
+
+    q = split(q) * scale
+    k = split(k)
+    v = split(v)
+    g = split(g).cumsum(-2)
+    beta = split(beta)
+    lower_mask = torch.tril(torch.ones(BT, BT, dtype=torch.bool, device=q.device), diagonal=-1)
+    causal_mask = torch.tril(torch.ones(BT, BT, dtype=torch.bool, device=q.device), diagonal=0)
+    raw_cols, qk_cols = [], []
+    for j in range(BT):
+        g_j = g[..., j:j + 1, :]
+        decay = (g - g_j).clamp(max=0).exp()
+        raw_cols.append(torch.einsum("... c d, ... d -> ... c", k * decay, k[..., j, :]))
+        qk_cols.append(torch.einsum("... c d, ... d -> ... c", q * decay, k[..., j, :]))
+    raw = torch.stack(raw_cols, dim=-1)
+    Aqk = torch.stack(qk_cols, dim=-1).masked_fill(~causal_mask, 0)
+
+    # Solve (I + L) [w, u] = beta * [exp(g) * k, v] by forward substitution.
+    # This avoids forming a possibly ill-conditioned inverse under the strong
+    # KDA gates observed on Ling-3.2-air.
+    L = (raw * beta[..., :, None]).masked_fill(~lower_mask, 0)
+    rhs = torch.cat([beta.unsqueeze(-1) * (g.exp() * k), beta.unsqueeze(-1) * v], dim=-1)
+    rows = []
+    for i in range(BT):
+        rhs_i = rhs[..., i, :]
+        if i:
+            prev = torch.stack(rows, dim=-2)
+            rhs_i = rhs_i - (L[..., i, :i].unsqueeze(-1) * prev).sum(-2)
+        rows.append(rhs_i)
+    solved = torch.stack(rows, dim=-2)
+    w, u = solved.split([K, V], dim=-1)
+
+    S = k.new_zeros(B, HV, K, V)
+    if initial_state is not None:
+        S = S + initial_state
+    out_chunks = []
+    for i in range(NT):
+        q_i, k_i, v_i, g_i = q[:, :, i], k[:, :, i], v[:, :, i], g[:, :, i]
+        v_i = u[:, :, i] - w[:, :, i] @ S
+        out_chunks.append((q_i * g_i.exp()) @ S + Aqk[:, :, i] @ v_i)
+        S = S * g_i[:, :, -1].exp().unsqueeze(-1)
+        term2 = ((g_i[:, :, -1:] - g_i).exp() * k_i).transpose(-1, -2) @ v_i
+        S = S + term2
+    o = torch.stack(out_chunks, dim=2).permute(0, 2, 3, 1, 4).reshape(B, T, HV, V)
+    if not output_final_state:
+        S = None
+    return o.to(dtype), S
+
+
 def naive_kda_lowerbound_gate(
     g: torch.Tensor,
     A_log: torch.Tensor,
@@ -443,18 +526,24 @@ def naive_chunk_kda_wrapper(
         g = naive_kda_lowerbound_gate(g, A_log, dt_bias, lower_bound=lower_bound)
 
     if cu_seqlens is not None:
-        # Variable-length: loop over sequences (naive functions don't support cu_seqlens)
         N = cu_seqlens.shape[0] - 1
         o_list, ht_list = [], []
         for i in range(N):
             s, e = cu_seqlens[i].item(), cu_seqlens[i + 1].item()
             h0_i = initial_state[i].unsqueeze(0) if initial_state is not None else None
             q_i, k_i, v_i, g_i, b_i = q[:, s:e], k[:, s:e], v[:, s:e], g[:, s:e], beta[:, s:e]
-            o_i, ht_i = naive_recurrent_kda(
-                q=q_i, k=k_i, v=v_i,
-                g=g_i, beta=b_i,
-                initial_state=h0_i, output_final_state=True,
+            length = e - s
+            padding = (-length) % chunk_size
+            if padding:
+                def pad_right(x):
+                    return torch.cat([x, x.new_zeros((x.shape[0], padding, *x.shape[2:]))], dim=1)
+                q_i, k_i, v_i, g_i, b_i = map(pad_right, (q_i, k_i, v_i, g_i, b_i))
+            o_i, ht_i = _naive_chunk_kda_fast(
+                q=q_i, k=k_i, v=v_i, g=g_i, beta=b_i, scale=scale,
+                initial_state=h0_i, output_final_state=True, chunk_size=chunk_size,
             )
+            if padding:
+                o_i = o_i[:, :length]
             o_list.append(o_i)
             ht_list.append(ht_i.squeeze(0))
         o = torch.cat(o_list, dim=1)
@@ -464,9 +553,15 @@ def naive_chunk_kda_wrapper(
             o = torch.cat([o, o.new_zeros(o.shape[0], seq_len - o.shape[1], *o.shape[2:])], dim=1)
         initial_state = torch.stack(ht_list, dim=0)
     else:
-        o, initial_state = naive_recurrent_kda(
-            q=q, k=k, v=v, g=g, beta=beta,
-            initial_state=initial_state, output_final_state=True,
+        padding = (-q.shape[1]) % chunk_size
+        if padding:
+            def pad_right(x):
+                return torch.cat([x, x.new_zeros((x.shape[0], padding, *x.shape[2:]))], dim=1)
+            q, k, v, g, beta = map(pad_right, (q, k, v, g, beta))
+        o, initial_state = _naive_chunk_kda_fast(
+            q=q, k=k, v=v, g=g, beta=beta, scale=scale,
+            initial_state=initial_state, output_final_state=True, chunk_size=chunk_size,
         )
+        o = o[:, :q.shape[1] - padding]
 
     return o, initial_state

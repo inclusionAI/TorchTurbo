@@ -1,5 +1,6 @@
 """TorchTurbo lifecycle and parallel input contract for Bailing V3 VL."""
 
+import os
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -10,6 +11,7 @@ from transformers import AutoModelForCausalLM
 
 from torchturbo.engine.config import EngineConfig, ParameterGroup
 from torchturbo.engine.optimizers import OptimizerRecipe
+from torchturbo.logging import get_logger
 from torchturbo.parallel import FSDPParallelPlan
 from torchturbo.runtime import get_device_runtime
 
@@ -29,6 +31,8 @@ from .modeling_bailing_moe_v3_vl import (
     BailingMoeV3VLModel,
     Qwen3VLMoeVisionRotaryEmbedding,
 )
+
+logger = get_logger(__name__)
 
 
 class BailingVLWeightConverter(BailingV3WeightConverter):
@@ -133,9 +137,26 @@ class TurboBailingMoeV3VLForConditionalGeneration(
         sp_rank = sp_info["sp_rank"]
         text_config = self.config.text_config
         patch_rms_norm(BailingMoeV3RMSNorm)
-        patch_kda_forward(
-            BailingMoeV3KimiDeltaAttention, sp_group, sp_size, sp_rank
-        )
+        if os.environ.get("TORCHTURBO_FORCE_TORCH_KDA", "0") == "1":
+            logger.warning_rank0(
+                "TORCHTURBO_FORCE_TORCH_KDA=1; using the pure-PyTorch KDA fallback."
+            )
+        else:
+            try:
+                patch_kda_forward(
+                    BailingMoeV3KimiDeltaAttention, sp_group, sp_size, sp_rank
+                )
+            except ModuleNotFoundError as exc:
+                missing = exc.name or ""
+                if missing != "fla" and not missing.startswith("fla."):
+                    raise
+                if sp_size > 1:
+                    raise NotImplementedError(
+                        "Bailing VL KDA sequence parallelism requires flash-linear-attention."
+                    ) from exc
+                logger.warning_rank0(
+                    "flash-linear-attention unavailable; using the pure-PyTorch KDA fallback."
+                )
         # The shared interface records QK-clip observations at any SP size;
         # the vision tower keeps its own subconfig attention implementation.
         self.register_sp_attention_interface(sp_info)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -341,6 +343,17 @@ class TurboTrainerMixin:
         if engine is not None:
             assert_finite(result, "loss")
             engine.collect_metrics(model)
+        stop_after = os.environ.get("TORCHTURBO_STOP_AT_STEP")
+        if stop_after and self.state.global_step + 1 >= int(stop_after):
+            self.control.should_training_stop = True
+        if os.environ.get("TORCHTURBO_TRIM_CPU_MEMORY", "0") == "1":
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except (OSError, AttributeError):
+                pass
+            if hasattr(torch, "npu") and hasattr(torch.npu, "host_empty_cache"):
+                torch.npu.host_empty_cache()
         return result
 
     def log(self, logs, *args, **kwargs):

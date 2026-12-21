@@ -616,7 +616,10 @@ class FSDP2Backend(BaseBackend):
         if offload.enabled and offload.mode is CPUOffloadMode.FULL:
             from torch.distributed.fsdp import CPUOffloadPolicy
 
-            fsdp_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=True)
+            # NPU host-memory pinning cannot hold the full sharded checkpoint
+            # during assign=True loading of 100B+ models.
+            pin_memory = self.device.type != "npu"
+            fsdp_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=pin_memory)
 
         return fsdp_kwargs
 

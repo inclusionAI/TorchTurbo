@@ -5,6 +5,7 @@ from typing import Any
 import torch
 from torch import nn
 from torch.distributed import ProcessGroup
+from torch.nn import functional as F
 
 from torchturbo.runtime import get_device_runtime
 
@@ -18,6 +19,31 @@ def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
         return ops.rms_norm(hidden_states, module.weight, module.variance_epsilon)
 
     norm_cls.forward = rms_norm_forward
+
+
+def _torch_rms_norm_gated(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    activation: str = "swish",
+    residual: torch.Tensor | None = None,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Pure-PyTorch gated RMSNorm used when FLA's Triton kernels are unavailable."""
+    if bias is not None or residual is not None or prenorm or residual_in_fp32:
+        raise NotImplementedError("Gated RMSNorm fallback supports no bias or residual.")
+    if activation in ("swish", "silu"):
+        gate = F.silu(g.float())
+    elif activation == "sigmoid":
+        gate = torch.sigmoid(g.float())
+    else:
+        raise ValueError(f"Unsupported activation: {activation}")
+    x_float = x.float()
+    normed = x_float * torch.rsqrt(x_float.square().mean(dim=-1, keepdim=True) + eps)
+    return (normed * weight.float() * gate).to(x.dtype)
 
 
 def patch_kda_forward(
@@ -36,7 +62,10 @@ def patch_kda_forward(
     stream, so its convolution waits only on that gather and overlaps the
     exchanges still in flight.
     """
-    from fla.modules.fused_norm_gate import rms_norm_gated
+    if get_device_runtime().device.type == "npu":
+        rms_norm_gated = _torch_rms_norm_gated
+    else:
+        from fla.modules.fused_norm_gate import rms_norm_gated
 
     from torchturbo.models.modules.attention.ulysses.ulysses import (
         gather_heads_scatter_seq,

@@ -78,13 +78,17 @@ def build_lora_config_from_swift_args(args: Any) -> Any | None:
     alpha = int(getattr(args, "lora_alpha", None) or rank * 2)
     target = getattr(args, "target_modules", None) or "all-linear"
 
-    if isinstance(target, str):
-        target_modules = "all-linear" if target in ("all", "all-linear") else [
-            m.strip() for m in target.split(",") if m.strip()
-        ]
-    else:
-        names = {str(m).strip().lower() for m in target}
-        target_modules = "all-linear" if names & {"all", "all-linear"} else list(target)
+    target_items = [target] if isinstance(target, str) else list(target)
+    names = [
+        item.strip()
+        for entry in target_items
+        for item in str(entry).split(",")
+        if item.strip()
+    ]
+    lowered = {name.lower() for name in names}
+    target_modules = (
+        "all-linear" if lowered & {"all", "all-linear"} else names
+    )
 
     return LoraConfig(
         r=rank,
