@@ -163,8 +163,8 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             if engine_config.parallel_plan.sp_size != 1 and "sparse_attention" not in fused_ops:
                 raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
         ac_config = engine_config.activation_checkpointing
-        if ac_config.enabled and ac_config.use_reentrant:
-            raise NotImplementedError("DeepSeek V4.1 requires non-reentrant activation checkpointing.")
+        if ac_config.enabled:
+            cls._validate_checkpointing(ac_config.use_reentrant)
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
@@ -180,12 +180,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         return get_parallel_plan()
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
-        from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
-
-        # Shared KV is published before the layer's checkpointed forward.
-        for layer in self.layers:
-            if layer.is_kv_source and isinstance(layer, FSDPModule):
-                register_fsdp_forward_method(layer, "publish_shared")
         fusion_plan = _npu_fusion_plan.get()
         if fusion_plan is not None and fusion_plan.enabled:
             from .npu import install_fused_ops, install_sequence_parallel

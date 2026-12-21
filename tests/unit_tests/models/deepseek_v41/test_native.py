@@ -1,11 +1,13 @@
 """CPU contracts for the small DeepSeek V4.1 text model."""
 
 import copy
+from contextlib import ExitStack
 
 import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.models import get_model
 from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
 
@@ -185,3 +187,66 @@ def test_kv_source_without_own_indexer(config):
     output = model(input_ids=sample, labels=sample)
     assert torch.isfinite(output.loss)
     assert torch.isfinite(output.logits).all()
+
+
+def test_reentrant_checkpointing_rejected_before_training(model, config):
+    with pytest.raises(NotImplementedError, match="non-reentrant"):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    assert not model.is_gradient_checkpointing
+
+    engine = EngineConfig(activation_checkpointing=ActivationCheckpointingConfig(use_reentrant=True))
+    with pytest.raises(NotImplementedError, match="non-reentrant"):
+        with TurboDeepseekV41ForCausalLM.init_context(config, engine):
+            pass
+
+
+@pytest.mark.parametrize("kwargs", [None, {}, {"preserve_rng_state": False}, {"use_reentrant": False}])
+def test_shared_kv_replay_and_consumer_gradients(config, kwargs):
+    text = config.text_config
+    text.num_hidden_layers = 6
+    text.compress_ratios = [0, 2, 2, 2, 2, 2]
+    text.kv_source_layer_ids = [1, 4]
+    text.index_source_layer_ids = [1, 2, 4]
+    text.candidate_source_layer_id = 1
+    text.candidate_block_size = 1
+    text.candidate_topk_blocks = 2
+    text.index_topk = 1
+    torch.manual_seed(1806)
+    model = AutoModelForCausalLM.from_config(config).train()
+    inputs = model.on_prepare_inputs(packed_batch(tail=True))
+
+    def isolate_consumer(_layer, args):
+        # Only shared KV can carry gradients back across this boundary.
+        return args[0].detach(), args[1].detach(), *args[2:]
+
+    def run():
+        model.zero_grad(set_to_none=True)
+        states = []
+
+        def observe(_layer, _args, output):
+            states.append(output[2])
+
+        with model.layers[3].register_forward_pre_hook(isolate_consumer):
+            with ExitStack() as hooks:
+                for layer in model.layers:
+                    hooks.enter_context(layer.register_forward_hook(observe))
+                output = model(**inputs)
+            output.loss.backward()
+
+        source, reindex, consumer, next_source = states[1:5]
+        assert source.candidates is not None and source.index_k is not None
+        assert source.compress_kv is reindex.compress_kv
+        assert source.index_k is reindex.index_k
+        assert source.topk_idxs is not reindex.topk_idxs
+        assert consumer is reindex
+        assert next_source.compress_kv is not source.compress_kv
+        assert next_source.candidates is source.candidates
+        compressor = model.layers[1].attn.compressor
+        for weight in (compressor.wkv.weight, compressor.wgate.weight):
+            assert weight.grad is not None and torch.count_nonzero(weight.grad)
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        return output.logits.detach(), output.loss.detach(), grads
+
+    expected = run()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
+    torch.testing.assert_close(run(), expected, rtol=0, atol=0)

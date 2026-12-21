@@ -26,13 +26,13 @@ def _observe(model, trace):
         trace[name] = tensor.detach().clone()
 
     def observe_shared(_module, args):
-        save("shared.kv", args[9])
-        save("shared.index_k", args[10])
-        save("shared.topk", args[11])
+        save("shared.kv", args[1])
+        save("shared.index_k", args[2])
+        save("shared.topk", args[3])
 
     model.engram_hash.register_forward_hook(lambda _, args, value: save("engram.rows", value[:, :, 0, 0]))
     model.layers[1].engram.register_forward_hook(lambda _, args, value: save("engram.output", value))
-    model.layers[2].attn.pre_attention_ops.register_forward_pre_hook(observe_shared)
+    model.layers[2].attn.register_forward_pre_hook(observe_shared)
     for index, layer in enumerate(model.layers):
         prefix = f"layers.{index}."
 

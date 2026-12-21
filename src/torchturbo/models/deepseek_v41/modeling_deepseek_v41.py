@@ -3,15 +3,14 @@
 
 """DeepSeek V4.1 text training with packed attention and delayed hyper-connections.
 
-The model applies Engram and publishes shared KV before entering each
-non-reentrant decoder checkpoint. Consumers retain the source graph for
-backward. Packed masks use positive sample IDs and zero for padding.
+Each decoder receives and returns the shared attention state after Engram.
+Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, NoReturn, Optional, Self
+from typing import Any, NamedTuple, NoReturn, Optional, Self
 
 import torch
 import torch.nn as nn
@@ -336,20 +335,6 @@ def select_candidate_blocks_packed(
             )
             keep[batch, :, start:end] = selected.repeat_interleave(block_size, dim=-1)[:, :end-start]
     return keep
-
-
-# ---------------------------------------------------------------------------
-# CSA2 shared slots.
-#
-# The four slot tensors (compressed KV, index K, top-k indices, candidate
-# blocks) flow between layers EXPLICITLY: the model loop resolves them at
-# forward time and passes them as arguments to every layer, so a
-# checkpointed layer recompute replays against the exact same tensors.
-# A mutable shared object would break under reverse-order recomputation
-# (later index sources overwrite slots that earlier layers' recomputes
-# would then misread). kv-source production runs in publish_shared,
-# OUTSIDE the checkpointed region, keeping its autograd graph alive.
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -688,16 +673,13 @@ class DeepseekV41PreAttentionOps(nn.Module):
         indexer,
         compress_kv: Optional[torch.Tensor],
         index_k: Optional[torch.Tensor],
-        topk_idxs: Optional[torch.Tensor],
         candidates: Optional[torch.Tensor],
         attention_mask: torch.Tensor,
         position_ids: torch.LongTensor,
     ):
         """Returns (q, window kv, window topk, kv_compress, new_topk).
 
-        ``new_topk`` is set only by Reindex layers (index sources without
-        their own compressor): they run the indexer inside this call. All
-        other compressed-KV layers consume the ``topk_idxs`` argument.
+        Only Reindex layers score shared keys and return new indices.
         """
         bsz, seqlen, _ = x.size()
         # Layers with compressed KV rope everything with the compress table
@@ -723,15 +705,10 @@ class DeepseekV41PreAttentionOps(nn.Module):
         )
 
         new_topk = None
-        if self.compress_ratio > 0:
-            if indexer is not None:
-                # Reindex layer: score the shared index keys here so the
-                # recomputation is self-contained.
-                new_topk, _ = indexer.score(
-                    x, qr, index_k, inv_freq, candidates, attention_mask, position_ids
-                )
-            else:
-                new_topk = topk_idxs
+        if self.compress_ratio > 0 and indexer is not None:
+            new_topk, _ = indexer.score(
+                x, qr, index_k, inv_freq, candidates, attention_mask, position_ids
+            )
 
         return q, kv, window_topk, compress_kv, new_topk
 
@@ -1007,9 +984,8 @@ class DeepseekV41Attention(nn.Module):
         bsz, seqlen, _ = hidden_states.size()
         self._ensure_inv_freq(hidden_states.device)
 
-        # Only Reindex layers (index source without their own compressor)
-        # run the indexer inside the layer; kv sources got their top-k from
-        # publish_shared.
+        # KV sources already scored their new keys. Only Reindex layers
+        # score keys from a preceding layer here.
         indexer = (
             self.indexer
             if self.is_index_source and not self.is_kv_source
@@ -1028,7 +1004,6 @@ class DeepseekV41Attention(nn.Module):
             indexer,
             compress_kv,
             index_k,
-            topk_idxs,
             candidates,
             attention_mask,
             position_ids,
@@ -1258,6 +1233,15 @@ class DeepseekV41GroupedMLP(GroupedMLP):
 # ---------------------------------------------------------------------------
 
 
+class SharedAttentionState(NamedTuple):
+    """Immutable layer inputs so checkpoint replay sees the original shared tensors."""
+
+    compress_kv: torch.Tensor | None = None
+    index_k: torch.Tensor | None = None
+    topk_idxs: torch.Tensor | None = None
+    candidates: torch.Tensor | None = None
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     def __init__(self, text_config, layer_idx: int, vision_enabled: bool):
         super().__init__()
@@ -1293,28 +1277,16 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         self.hc_post = HcPost()
 
-    def publish_shared(
+    def _compute_shared_kv(
         self,
         hidden_states: torch.Tensor,
         pre_mix: torch.Tensor,
-        compress_kv: Optional[torch.Tensor],
-        index_k: Optional[torch.Tensor],
-        topk_idxs: Optional[torch.Tensor],
-        candidates: Optional[torch.Tensor],
+        shared: SharedAttentionState,
         attention_mask: torch.Tensor,
         position_ids: torch.LongTensor,
-    ):
-        """Produce this kv source's shared slots OUTSIDE activation
-        checkpointing.
-
-        Returns the updated (compress_kv, index_k, topk_idxs, candidates)
-        tuple; the caller threads it into the layer call as explicit
-        arguments, so checkpointed recomputes replay against exactly these
-        tensors and the cross-layer autograd graph stays alive. The caller
-        must apply this layer's Engram before passing hidden_states here.
-        """
-        if not self.is_kv_source:
-            return compress_kv, index_k, topk_idxs, candidates
+    ) -> SharedAttentionState:
+        """Build the source state from the incoming delayed mix."""
+        index_k, topk_idxs, candidates = shared.index_k, shared.topk_idxs, shared.candidates
         attn = self.attn
         attn._ensure_inv_freq(hidden_states.device)
         x = self.attn_norm(collapse_hc(hidden_states, pre_mix))
@@ -1325,7 +1297,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         latent = attn.compressor(global_x, attention_mask, global_positions)
 
         if latent.size(1) == 0:
-            return latent, None, None, candidates
+            return SharedAttentionState(latent, candidates=candidates)
         inv_freq = attn.inv_freq_yarn
         _, block_positions = packed.packed_compress_kv_ids_and_positions(
             attention_mask, attn.compress_ratio, global_positions
@@ -1342,7 +1314,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 topk_idxs = topk
             if new_candidates is not None:
                 candidates = new_candidates
-        return compress_kv, index_k, topk_idxs, candidates
+        return SharedAttentionState(compress_kv, index_k, topk_idxs, candidates)
 
     def _hc_pre(self, hidden_states, fn, scale, base, pre_mix):
         """Compute the next mixes and collapse using the incoming delayed mix."""
@@ -1353,16 +1325,16 @@ class DeepseekV41DecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         pre_mix: torch.Tensor,
-        compress_kv: Optional[torch.Tensor],
-        index_k: Optional[torch.Tensor],
-        topk_idxs: Optional[torch.Tensor],
-        candidates: Optional[torch.Tensor],
+        shared: SharedAttentionState,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         sft_kl_supervised: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         """Run the sublayers on the stream after this layer's Engram."""
+        if self.is_kv_source:
+            shared = self._compute_shared_kv(hidden_states, pre_mix, shared, attention_mask, position_ids)
+
         # Attention sublayer: mixes from the attention-entry stream, applied
         # to the ffn input; the attention input uses the incoming pre-mix
         # (the previous layer's ffn pre).
@@ -1374,15 +1346,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         hidden_states = self.attn_norm(hidden_states)
         attention = self.attn(
             hidden_states,
-            compress_kv,
-            index_k,
-            topk_idxs,
-            candidates,
+            *shared,
             attention_mask,
             position_ids,
             sft_kl_supervised,
         )
         attn_output, new_topk = attention[:2]
+        if new_topk is not None:
+            shared = shared._replace(topk_idxs=new_topk)
         hidden_states = self.hc_post(attn_output, residual, attn_post, attn_comb)
 
         # FFN sublayer: the ffn pre-mix becomes the next layer's attention
@@ -1400,8 +1371,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hidden_states = self.ffn(hidden_states, valid_tokens=int(valid.sum()))
         hidden_states = self.hc_post(hidden_states, residual, ffn_post, ffn_comb)
         if sft_kl_supervised is not None:
-            return hidden_states, ffn_pre, new_topk, attention[2]
-        return hidden_states, ffn_pre, new_topk
+            return hidden_states, ffn_pre, shared, attention[2]
+        return hidden_states, ffn_pre, shared
 
     def init_weights(self, init_std: float):
         for norm in [self.attn_norm, self.ffn_norm]:
@@ -1501,6 +1472,17 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekV41DecoderLayer"]
     _skip_keys_device_placement = "past_key_values"
+
+    @staticmethod
+    def _validate_checkpointing(use_reentrant: bool) -> None:
+        # Reentrant checkpointing ignores tensors nested in SharedAttentionState.
+        if use_reentrant is not False:
+            raise NotImplementedError("DeepSeek V4.1 requires non-reentrant activation checkpointing.")
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs: dict[str, Any] | None = None) -> None:
+        kwargs = {"use_reentrant": False, **(gradient_checkpointing_kwargs or {})}
+        self._validate_checkpointing(kwargs["use_reentrant"])
+        super().gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
 
     def _init_weights(self, module):
         std = self.config.text_config.initializer_range
@@ -1701,34 +1683,23 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         pre_mix = make_identity_pre_mix(hidden_states, hc_mult)
 
         all_hidden_states = () if output_hidden_states else None
-        # CSA2 slots threaded explicitly: (compress_kv, index_k, topk,
-        # candidates). kv sources refresh them in publish_shared (outside
-        # any checkpoint); Reindex layers refresh topk via their return
-        # value. Checkpointed layers receive the slots as arguments, so
-        # recomputes replay against identical tensors.
-        slots = (None, None, None, None)
+        shared = SharedAttentionState()
         auxiliary_terms = []
 
-        for idx, decoder_layer in enumerate(self.layers):
+        for decoder_layer in self.layers:
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            # Engram precedes every attention branch, including shared KV
-            # production outside the decoder checkpoint.
             if decoder_layer.engram is not None:
                 hash_ids = engram_hashes[:, :, decoder_layer.engram_hash_index, :]
                 hidden_states = decoder_layer.engram(hidden_states, hash_ids)
 
-            if decoder_layer.is_kv_source:
-                slots = decoder_layer.publish_shared(
-                    hidden_states, pre_mix, *slots, attention_mask, position_ids
-                )
             if self.gradient_checkpointing and self.training:
                 layer_outputs = self._gradient_checkpointing_func(
                     decoder_layer.__call__,
                     hidden_states,
                     pre_mix,
-                    *slots,
+                    shared,
                     attention_mask,
                     position_ids,
                     sft_kl_supervised,
@@ -1737,16 +1708,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 layer_outputs = decoder_layer(
                     hidden_states,
                     pre_mix,
-                    *slots,
+                    shared,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     sft_kl_supervised=sft_kl_supervised,
                 )
-            hidden_states, pre_mix, new_topk = layer_outputs[:3]
+            hidden_states, pre_mix, shared = layer_outputs[:3]
             if sft_kl_supervised is not None and layer_outputs[3] is not None:
                 auxiliary_terms.append(layer_outputs[3])
-            if new_topk is not None:
-                slots = (slots[0], slots[1], new_topk, slots[3])
 
         # Final collapse with the last layer's ffn pre-mix (delayed HC), then
         # norm + fp32 projection.

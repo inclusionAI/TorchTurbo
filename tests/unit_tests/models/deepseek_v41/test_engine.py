@@ -122,7 +122,13 @@ def _training_worker(rank, world_size, mode, ep_size, model_path, workspace):
             optimizer.zero_grad(set_to_none=True)
             loss = engine.compute_loss(model, batch, num_items_in_batch=6)
             assert torch.isfinite(loss)
+            if mode == "ep-empty-compression":
+                assert block_counts == [0 if rank == 0 else 3]
             loss.backward()
+            if mode == "ep-empty-compression":
+                # The source compressor also runs during decoder recomputation.
+                assert block_counts == ([0, 0] if rank == 0 else [3, 3])
+                block_counts.clear()
             # The SFT adapters call this path before step; it also normalizes EP gradients.
             norm = engine.backend.clip_grad_norm_(model.parameters(), max_norm=1.0)
             assert torch.isfinite(norm)
@@ -149,8 +155,6 @@ def _training_worker(rank, world_size, mode, ep_size, model_path, workspace):
             step()
             assert scheduler.last_epoch == 3
 
-        if mode == "ep-empty-compression":
-            assert block_counts == ([0, 0] if rank == 0 else [3, 3])
         engine.save_model(model, str(run_root / f"{mode}-hf"), format=CheckpointFormat.HF)
     finally:
         dist.destroy_process_group()
@@ -234,11 +238,10 @@ def test_bf16_engine_preserves_decoder_side_input(model, model_path, tmp_path, m
         dist.destroy_process_group()
 
 
-def _bf16_compressor_worker(rank, model_path, rendezvous):
+def _bf16_compressor_worker(rank, model_path, rendezvous, checkpointed):
     from datetime import timedelta
     import os
     import sys
-    from unittest.mock import patch
 
     import torch.distributed as dist
     from torch.distributed.tensor import DTensor, Shard
@@ -254,7 +257,7 @@ def _bf16_compressor_worker(rank, model_path, rendezvous):
         torch.set_num_threads(1)
         engine = TorchTurboEngine(EngineConfig(
             mixed_precision=MixedPrecisionPolicy.BF16,
-            activation_checkpointing=ActivationCheckpointingConfig(enabled=True),
+            activation_checkpointing=ActivationCheckpointingConfig(enabled=checkpointed),
         ))
         model = engine.prepare_model(model_path)
         layer = model.layers[1]
@@ -274,31 +277,26 @@ def _bf16_compressor_worker(rank, model_path, rendezvous):
         reference_master = [p.full_tensor().detach().clone().requires_grad_() for p in parameters]
         adamw_reference = torch.optim.AdamW(reference_master, lr=1e-4, weight_decay=0.0, foreach=False)
         observations, upstream = [], []
-        publishing = False
-        publish_shared = layer.publish_shared
-
-        def track_publish(*args, **kwargs):
-            nonlocal publishing
-            publishing = True
-            try:
-                return publish_shared(*args, **kwargs)
-            finally:
-                publishing = False
 
         def trace(module, args, output):
-            assert publishing
             assert args[0].dtype is module.norm.weight.dtype is torch.bfloat16
             for expected, actual in zip(reference_master, (module.wkv.weight, module.wgate.weight), strict=True):
                 assert actual.dtype is torch.bfloat16 and not isinstance(actual, DTensor)
                 torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+            if not observations:
+                output.register_hook(lambda gradient: upstream.append(gradient.detach()))
             observations.append((args[0].detach(), module.norm.weight.detach().clone(), output.detach()))
-            output.register_hook(lambda gradient: upstream.append(gradient.detach()))
 
         batch = packed_batch()
         batch["input_ids"][0, 0] += rank
-        with patch.object(layer, "publish_shared", track_publish), compressor.register_forward_hook(trace):
-            engine.compute_loss(model, batch).backward()
-        (x, norm, actual), = observations
+        with compressor.register_forward_hook(trace):
+            loss = engine.compute_loss(model, batch)
+            assert len(observations) == 1
+            loss.backward()
+        assert len(observations) == 1 + int(checkpointed)
+        if checkpointed:
+            torch.testing.assert_close(observations[1], observations[0], rtol=0, atol=0)
+        x, norm, actual = observations[0]
         (dy,) = upstream
         expected, _ = torch_csa2(x, *(p.bfloat16() for p in reference_master), norm, (5, 3),
                                  compressor.norm.variance_epsilon)
@@ -325,7 +323,10 @@ def _bf16_compressor_worker(rank, model_path, rendezvous):
         dist.destroy_process_group()
 
 
-def test_bf16_fsdp_compressor_uses_effective_weights_and_sharded_adamw(model, model_path, tmp_path):
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_bf16_fsdp_compressor_uses_effective_weights_and_sharded_adamw(
+    model, model_path, tmp_path, checkpointed,
+):
     import torch.distributed as dist
     import torch.multiprocessing as mp
 
@@ -333,7 +334,9 @@ def test_bf16_fsdp_compressor_uses_effective_weights_and_sharded_adamw(model, mo
         pytest.skip("BF16 Compressor sharding requires two Gloo ranks.")
     model.save_pretrained(model_path, max_shard_size="8KB")
     mp.spawn(
-        _bf16_compressor_worker, args=(str(model_path), (tmp_path / "compressor-fsdp").as_uri()), nprocs=2,
+        _bf16_compressor_worker,
+        args=(str(model_path), (tmp_path / "compressor-fsdp").as_uri(), checkpointed),
+        nprocs=2,
     )
 
 
