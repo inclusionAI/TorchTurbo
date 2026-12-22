@@ -8,6 +8,7 @@ import os
 import socket
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing_extensions import override
 
 import math
 import torch
@@ -60,6 +61,7 @@ class DPBlockDistributedSampler(DistributedSampler):
     DP blocks.
     """
 
+    @override
     def __init__(
         self,
         dataset: Dataset,
@@ -120,6 +122,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         if self.step_planner is not None:
             self._prepare_epoch()
 
+    @override
     def set_epoch(self, epoch: int) -> None:
         """Set the epoch and precompute planned streams before dataloader fork."""
         super().set_epoch(epoch)
@@ -171,6 +174,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         self._prepared_rank_indices = rank_indices
         self._prepared_epoch = self.epoch
 
+    @override
     def __iter__(self) -> Iterator[int]:
         if (
             self._prepared_rank_indices is None
@@ -194,6 +198,7 @@ class DPBlockDistributedSampler(DistributedSampler):
 
         return stream
 
+    @override
     def __len__(self) -> int:
         return self.num_samples
 
