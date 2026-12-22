@@ -233,13 +233,10 @@ class RecordingProfiler:
 
 
 @pytest.fixture(autouse=True)
-def _clean_engine_state(monkeypatch):
+def _clean_engine_state(monkeypatch, isolated_plugin_manager):
     saved = dict(_BACKENDS)
     ops_module = importlib.import_module("torchturbo.ops.ops")
-    from torchturbo.engine.plugins import PluginManager
-
     monkeypatch.setattr(ops_module, "_OPS", None)
-    PluginManager.clear()
     monkeypatch.setattr(engine_core, "get_device_runtime", CpuRuntime)
     yield
     _BACKENDS.clear()
@@ -253,7 +250,25 @@ def dummy_engine():
     return TorchTurboEngine()
 
 
-def test_engine_enables_configured_operator_plugin(tmp_path):
+def test_engine_leaves_model_registration_to_adapters(tmp_path):
+    path = tmp_path / "adapter_model.py"
+    path.write_text(
+        "from torchturbo.engine.plugins import ModelPlugin, register_plugin\n"
+        "@register_plugin('adapter_model')\n"
+        "class AdapterModel(ModelPlugin):\n"
+        "    def get_model_specs(self):\n"
+        "        raise AssertionError('Engine consumed a model plugin')\n"
+    )
+    register_backend("fsdp2", DummyBackend)
+    engine = TorchTurboEngine(config=EngineConfig(plugin_paths=[str(path)]))
+    assert len(engine.plugin_manager.plugins) == 1
+
+
+def test_engine_enables_configured_operator_plugin(tmp_path, monkeypatch):
+    from torchturbo.ops.registry import registry
+
+    monkeypatch.setattr(registry, "_specs", registry._specs.copy())
+    monkeypatch.setattr(registry, "_specs_by_impl", registry._specs_by_impl.copy())
     path = tmp_path / "engine_ops_plugin.py"
     path.write_text(
         "from torchturbo.engine.plugins import OpPlugin, register_plugin\n"

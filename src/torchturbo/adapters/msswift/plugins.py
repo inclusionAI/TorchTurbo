@@ -26,6 +26,7 @@ class SwiftPluginHost(PluginConsumer):
     def consume(self, plugin) -> None:
         self.dataset_bridge.add(plugin)
 
+
 class DatasetPluginBridge:
     """Routes each ``DatasetPlugin`` name per ``provides_dataset``: provided (pack-grouped)
     datasets take over preparation via :meth:`try_takeover`; raw rows register as a swift

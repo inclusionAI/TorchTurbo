@@ -891,7 +891,7 @@ def test_export_plugins_run_only_after_successful_hf_save(
 
     plugins = PluginManager()
     plugins._plugins.append(ExportPlugin())
-    plugins.consume(export_plugin_consumer)
+    plugins.try_consume(export_plugin_consumer)
 
     def save_hf(model, export_dir, **kwargs):
         events.append("save")

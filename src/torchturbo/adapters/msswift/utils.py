@@ -2,8 +2,8 @@
 
 Pure helpers, no swift import — usable with swift absent (the args object is
 duck-typed).  Driven by the parsed :class:`TurboSftArguments` (swift-native
-fields) plus the shared :class:`TorchTurboArgs` (``--tt_*`` flags, stashed by
-the launcher via :func:`set_torchturbo_args`).
+fields) plus the shared :class:`TorchTurboArgs` (``--tt_*`` flags stored by
+:func:`torchturbo.activate`).
 """
 
 from __future__ import annotations
@@ -36,9 +36,8 @@ def build_config_from_swift_args(args: Any) -> EngineConfig:
     tt = get_torchturbo_args()
     if tt is None:
         logger.warning_rank0(
-            "No TorchTurboArgs stashed (set_torchturbo_args not called); using "
-            "all-turbo defaults. The launcher (run_swift.py) must parse --tt_* "
-            "before sft_main()."
+            "Using TorchTurbo defaults. Pass tt_args to torchturbo.activate() "
+            "before calling sft_main()."
         )
         tt = TorchTurboArgs()
 
@@ -78,21 +77,13 @@ def build_lora_config_from_swift_args(args: Any) -> Any | None:
     alpha = int(getattr(args, "lora_alpha", None) or rank * 2)
     target = getattr(args, "target_modules", None) or "all-linear"
 
-    # swift declares ``target_modules`` as ``List[str]`` but its CLI keeps a
-    # comma-separated value as one element (``--target_modules a,b`` →
-    # ``["a,b"]``), while config files may supply either a plain string or an
-    # already-split list. Normalize every form before handing it to PEFT.
-    raw_modules = target.split(",") if isinstance(target, str) else list(target)
-    modules = [
-        part.strip()
-        for raw in raw_modules
-        for part in str(raw).split(",")
-        if part.strip()
-    ]
-    if {module.lower() for module in modules} & {"all", "all-linear"}:
-        target_modules = "all-linear"
+    if isinstance(target, str):
+        target_modules = "all-linear" if target in ("all", "all-linear") else [
+            m.strip() for m in target.split(",") if m.strip()
+        ]
     else:
-        target_modules = modules
+        names = {str(m).strip().lower() for m in target}
+        target_modules = "all-linear" if names & {"all", "all-linear"} else list(target)
 
     return LoraConfig(
         r=rank,

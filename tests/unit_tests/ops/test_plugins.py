@@ -620,7 +620,7 @@ def test_consumer_errors_propagate_in_strict_mode():
     manager = PluginManager()
     manager._plugins = [BrokenOps()]
     with pytest.raises(RuntimeError, match="bad operator configuration"):
-        manager.consume(OpPluginConsumer(), strict=True)
+        manager.try_consume(OpPluginConsumer(), strict=True)
 
 
 def test_non_operator_plugins_are_ignored():
@@ -629,7 +629,7 @@ def test_non_operator_plugins_are_ignored():
     manager = PluginManager()
     manager._plugins = [Plugin()]
     consumer = OpPluginConsumer()
-    manager.consume(consumer, strict=True)
+    manager.try_consume(consumer, strict=True)
     assert consumer.specs == []
 
 
@@ -656,7 +656,7 @@ def test_shared_loader_supports_multiple_plugins_and_bound_config(tmp_path):
         paths.append(f"{path}:{config}")
     manager = PluginManager(paths)
     consumer = OpPluginConsumer()
-    manager.consume(consumer, strict=True)
+    manager.try_consume(consumer, strict=True)
     assert [spec.name for spec in consumer.specs] == ["first_ops", "second_ops"]
     ops = plugin_dispatcher(consumer.specs, device_runtime=CpuRuntime(), registry=OpRegistry())
     x = torch.tensor([3.0], requires_grad=True)

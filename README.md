@@ -182,7 +182,9 @@ Muon supports `full` and `optimizer` CPU offload, and
 `optimizer_memory_fraction=0` selects CPU Newton-Schulz and CPU exchange. These
 paths are experimental until they are fully validated.
 
-To register a LlamaFactory template for a model, add an `lf_template.py` file to the model directory. When an adapter is activated, it scans registered models and automatically calls the corresponding `register()` function.
+For built-in models, place optional framework hooks beside `model.py`. For plugins, set `template_package="acme_model"` on `TurboModelSpec` to select an importable Python package. Omit this field if the plugin needs no hooks.
+
+ms-swift looks for `swift_template.py` and LlamaFactory looks for `lf_template.py`. Each adapter skips an absent module and calls its optional `register()` hook when present. LlamaFactory also collects patches from `get_patches()` before calling `register()`.
 
 ## Quick Start
 
@@ -203,8 +205,9 @@ Platform dependency scripts are available in `scripts/runs/deps/`, while model-s
 
 When training is launched through an entry point provided by TorchTurbo, the training framework is invoked as a dependency.
 
-The LlamaFactory entry point, `scripts/runs/run_lf.py`, explicitly activates `llamafactory_v0` and then calls LlamaFactory's `run_exp()`.    
-The ms-swift entry point, `scripts/runs/run_swift.py`, parses TorchTurbo arguments and activates the `msswift` plugin before dispatching the selected stage.
+Both `scripts/runs/run_lf.py` and `scripts/runs/run_swift.py` call `torchturbo.activate(name, tt_args=tt_args)` with the `TorchTurboArgs` object returned by `parse_torchturbo_args()`. Activation stores the arguments and registers models from `--tt_plugin` before starting the selected adapter. Custom launchers must pass `tt_args` on the first call to `activate()` to load model plugins. Calling `set_torchturbo_args()` alone does not load them.
+
+The LlamaFactory launcher activates `llamafactory_v0` before importing `run_exp()`. The ms-swift launcher activates `msswift` before Swift parses `--model_type`.
 
 See the [training guide](docs/runs/README_NPU.md) for common preparation steps and model-specific examples.
 
@@ -396,7 +399,7 @@ DeepSeek-V4 MTP and DSpark do not yet support `mtp.detach_heads`.
 2. In `model.py`, inherit from `TurboModel` for language models or `TurboVLMModel` for multimodal models, and register the class with `@register_model()`.
 3. Define the default parallel strategy in `parallel_plan.py` and return it from the class method `get_default_parallel_plan()`.
 4. Add `configuration_*.py` and `modeling_*.py` if needed.
-5. Add `lf_template.py` or `swift_template.py` when the corresponding framework requires model-specific registration.
+5. Add `lf_template.py` or `swift_template.py` to the model package for each framework that needs custom hooks.
 6. Override hooks such as `on_parallelized()` or `on_materialized()` only when the model needs setup at those lifecycle points.
 7. Add launch scripts under `scripts/runs/<model>/` and a run guide under `docs/runs/<model>/`.
 

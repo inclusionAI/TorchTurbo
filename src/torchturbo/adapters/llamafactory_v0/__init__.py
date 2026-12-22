@@ -1,21 +1,8 @@
 """LlamaFactory v0 adapter for torchturbo.
 
-Two usage paths:
-
-**One-line import** (zero changes to LlamaFactory code)::
-
-    import torchturbo  # auto-detects LF v0, patches run_sft
-
-**Explicit API** (full control)::
-
-    from torchturbo.adapters.llamafactory_v0 import (
-        build_config_from_lf_args,
-        compute_sft_loss,
-    )
-    from torchturbo.engine import TorchTurboEngine
-
-    The adapter creates the engine and patches LlamaFactory's native trainer;
-    call that trainer's ``train()`` method to start the run.
+Activation registers model templates and collects patches before intercepting
+run_exp. For supported stages, RunExpPatch builds the engine and applies the
+collected patches.
 """
 
 from __future__ import annotations
@@ -54,7 +41,7 @@ __all__ = [
 
 @register_adapter("llamafactory_v0", priority=10)
 class LlamaFactoryV0Adapter(BaseAdapter):
-    """Adapter for one-line import: auto-patches LlamaFactory v0.
+    """Install the TorchTurbo hooks for LlamaFactory v0.
 
     Patches are registered as ``BasePatch`` subclasses and managed
     by the ``BaseAdapter`` lifecycle.
@@ -62,7 +49,6 @@ class LlamaFactoryV0Adapter(BaseAdapter):
 
     def __init__(self) -> None:
         super().__init__()
-        self._active = False
         self.engine: TorchTurboEngine | None = None
         self.stage: str | None = None
         self.peft_config: Any | None = None
@@ -92,6 +78,9 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         if self._active:
             return
 
+        # Auto register LF templates/plugins for all torchturbo models
+        self._register_lf_templates()
+
         # Register patches — inner patches applied by RunExpPatch
         self.add_patch(PackedInputCollatorPatch())
         self.add_patch(LoadModelPatch(adapter=self))
@@ -107,7 +96,7 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         # before get_train_args is ever called.
         self.add_patch(DictFieldPatch())
 
-        # RunExpPatch is special: it intercepts run_sft, builds the
+        # RunExpPatch is special: it intercepts run_exp, builds the
         # engine, then calls self.apply_patches(engine) for the rest
         run_exp_patch = RunExpPatch(adapter=self)
         run_exp_patch.patch()  # apply immediately (no engine needed yet)
@@ -129,28 +118,23 @@ class LlamaFactoryV0Adapter(BaseAdapter):
     def _register_lf_templates(self) -> None:
         """Auto-register LF templates/plugins and patches for all models.
 
-        Every model, builtin or plugin, exposes integration modules through the
-        unified ``TurboModelSpec.integrations`` mapping.
-        Either callback can supply ``register()`` and ``get_patches()``.
+        Looks for ``lf_template.py`` in each model's ``template_package``.
+        Each model that wants LF integration provides its own
+        ``lf_template.py`` with ``register()``, ``get_patches()``, or both.
         """
-        import importlib
-        from ...models.registry import get_all_model_specs
+        import importlib.util
 
-        for model_name, spec in get_all_model_specs().items():
-            module_path = spec.integrations.get("llamafactory_v0")
-            if module_path is None:
+        from ...models.registry import iter_model_module_paths
+
+        for model_name, module_path in iter_model_module_paths("lf_template"):
+            if importlib.util.find_spec(module_path) is None:
                 continue
-            try:
-                mod = importlib.import_module(module_path)
-                if hasattr(mod, "get_patches"):
-                    for patch in mod.get_patches():
-                        self.add_patch(patch)
-                if hasattr(mod, "register"):
-                    mod.register()
-                    logger.debug("Registered LF template for model %r", model_name)
-            except ImportError:
-                pass  # model doesn't provide LF integration
-            except Exception:
-                logger.debug(
-                    "Failed to register LF template for %r", model_name, exc_info=True
-                )
+            mod = importlib.import_module(module_path)
+            get_patches = vars(mod).get("get_patches")
+            if get_patches is not None:
+                for patch in get_patches():
+                    self.add_patch(patch)
+            register = vars(mod).get("register")
+            if register is not None:
+                register()
+                logger.debug("Registered LF template for model %r", model_name)

@@ -4,31 +4,20 @@ from __future__ import annotations
 
 import sys
 import textwrap
+from unittest.mock import Mock
 
 import pytest
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from torchturbo.engine.plugins import ModelPlugin, Plugin, PluginConsumer, PluginManager
-from torchturbo.models import ImportRef, TurboModelSpec
-from torchturbo.models import registry as model_registry
-from torchturbo.models.registry import ModelPluginConsumer, get_model_spec
+from torchturbo.models import get_model, get_model_spec
+from torchturbo.models.plugins import ModelPluginConsumer, load_model_plugins
 
 
 @pytest.fixture(autouse=True)
-def _clear_manager_and_test_model_specs():
-    PluginManager.clear()
-    before = set(model_registry._MODELS)
-    yield
-    # PluginManager no longer owns consumers, so test callers must undo their own
-    # model registrations.  Drop any spec this test leaked.
-    for name in list(model_registry._MODELS):
-        if name in before:
-            continue
-        entry = model_registry._MODELS[name]
-        model_registry.unregister_model_spec(entry.spec, entry.origin)
-    PluginManager.clear()
-    for name in list(sys.modules):
-        if name.startswith("torchturbo_plugin."):
-            del sys.modules[name]
+def _isolate_plugins(monkeypatch, isolated_plugin_manager, isolated_model_registry):
+    monkeypatch.setattr(AutoConfig, "register", Mock())
+    monkeypatch.setattr(AutoModelForCausalLM, "register", Mock())
 
 
 def _write_model_plugin(path, name: str) -> str:
@@ -36,7 +25,17 @@ def _write_model_plugin(path, name: str) -> str:
         textwrap.dedent(
             f"""
             from torchturbo.engine.plugins import ModelPlugin, register_plugin
-            from torchturbo.models import ImportRef, TurboModelSpec
+            from torchturbo.models import ImportRef, TurboModel, TurboModelSpec
+            from transformers import PretrainedConfig, PreTrainedModel
+
+
+            class Config(PretrainedConfig):
+                model_type = {name!r}
+
+
+            class Model(TurboModel, PreTrainedModel):
+                config_class = Config
+                is_diffusion_model = True
 
 
             @register_plugin({name!r})
@@ -46,7 +45,8 @@ def _write_model_plugin(path, name: str) -> str:
                         TurboModelSpec(
                             name={name!r},
                             model_type={name!r},
-                            model_cls=ImportRef("missing_test_module", "Model"),
+                            model_cls=ImportRef(__name__, "Model"),
+                            config_cls=ImportRef(__name__, "Config"),
                         )
                     ]
             """
@@ -55,52 +55,106 @@ def _write_model_plugin(path, name: str) -> str:
     return str(path)
 
 
-def test_model_consumer_registers_lazy_metadata_without_importing_model(tmp_path):
-    path = _write_model_plugin(tmp_path / "plugin.py", "lazy_model")
+def test_model_consumer_registers_hf_classes_before_lookup(tmp_path):
+    path = _write_model_plugin(tmp_path / "plugin.py", "plugin_model")
     manager = PluginManager.get_or_create([path])
     assert isinstance(manager.plugins[0], ModelPlugin)
 
-    manager.consume(ModelPluginConsumer(), strict=True)
+    manager.try_consume(ModelPluginConsumer(), strict=True)
 
-    spec = get_model_spec("lazy_model")
+    spec = get_model_spec("plugin_model")
     assert spec is not None
-    assert spec.model_cls.module == "missing_test_module"
-    assert "missing_test_module" not in sys.modules
+    config_cls = spec.config_cls
+    model_cls = spec.model_cls
+    AutoConfig.register.assert_called_once_with("plugin_model", config_cls, exist_ok=True)
+    AutoModelForCausalLM.register.assert_called_once_with(config_cls, model_cls, exist_ok=True)
+    assert model_cls.is_diffusion_model is True
+    assert get_model(spec.name) is model_cls
 
 
-def test_manager_rejects_incompatible_binding_after_consumption(tmp_path):
+def test_lf_launcher_registers_plugin_before_adapter_activation(monkeypatch):
+    import runpy
+    from pathlib import Path
+    from types import ModuleType
+
+    import torchturbo
+    from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter, RunExpPatch
+    from torchturbo.engine import args
+    from torchturbo.models import registry
+
+    root = Path(__file__).resolve().parents[3]
+    path = str(root / "tests" / "unit_tests" / "fixtures" / "model_plugin" / "plugin.py")
+    launcher = root / "scripts" / "runs" / "run_lf.py"
+    lf_args = ["--stage", "sft", "--dataset_dir", "data"]
+    monkeypatch.setattr(sys, "argv", [str(launcher), "--tt_plugin", path, *lf_args])
+    monkeypatch.setattr(args, "_current_torchturbo_args", None)
+    monkeypatch.setattr(registry, "_MODELS", {})
+    adapter = LlamaFactoryV0Adapter()
+    monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
+    tuner = ModuleType("llamafactory.train.tuner")
+    monkeypatch.setitem(sys.modules, tuner.__name__, tuner)
+    run_exp = Mock()
+
+    def patch_run_exp(self):
+        assert args.get_torchturbo_args().plugins == [path]
+        assert get_model_spec("example_vlm") is not None
+        assert sys.modules["example_vlm.lf_template"].calls == 1
+        tuner.run_exp = run_exp
+
+    monkeypatch.setattr(RunExpPatch, "patch", patch_run_exp)
+    runpy.run_path(str(launcher), run_name="__main__")
+
+    run_exp.assert_called_once_with(args=lf_args)
+    active_args = args.get_torchturbo_args()
+    other_args = args.TorchTurboArgs(plugins=["other.py"])
+    assert torchturbo.activate("llamafactory_v0", tt_args=other_args) is adapter
+    assert args.get_torchturbo_args() is active_args
+    AutoConfig.register.assert_called_once()
+    assert sys.modules["example_vlm.lf_template"].calls == 1
+    assert "example_vlm.swift_template" not in sys.modules
+
+
+def test_repeated_plugin_registration_fails_without_replacing_model(tmp_path):
+    path = _write_model_plugin(tmp_path / "plugin.py", "shared_model")
+    load_model_plugins([path])
+    spec = get_model_spec("shared_model")
+
+    with pytest.raises(ValueError, match="Duplicate model registration 'shared_model'"):
+        load_model_plugins([path])
+
+    assert get_model_spec("shared_model") is spec
+    AutoConfig.register.assert_called_once()
+    AutoModelForCausalLM.register.assert_called_once()
+
+
+def test_manager_fixes_bindings_before_consumption(tmp_path):
     path = _write_model_plugin(tmp_path / "plugin.py", "first_model")
     manager = PluginManager.get_or_create([path])
-    manager.consume(ModelPluginConsumer(), strict=True)
+    plugin = manager.plugins[0]
 
     with pytest.raises(ValueError, match="already configured"):
         PluginManager.get_or_create([])
-    assert PluginManager.get_or_create([path]) is manager
+    assert PluginManager.get_or_create() is manager
+    assert PluginManager.get_or_create([path, path]).plugins[0] is plugin
 
 
-def test_model_consumer_rollback_removes_only_its_own_metadata(tmp_path):
-    path = _write_model_plugin(tmp_path / "plugin.py", "clear_model")
-    consumer = ModelPluginConsumer()
-    PluginManager.get_or_create([path]).consume(consumer, strict=True)
-    assert get_model_spec("clear_model") is not None
-    builtin_spec = get_model_spec("bailing_hybrid")
-
-    consumer.rollback()
-
-    assert get_model_spec("clear_model") is None
-    assert get_model_spec("bailing_hybrid") == builtin_spec
+def test_empty_initial_bindings_cannot_be_replaced(tmp_path):
+    manager = PluginManager.get_or_create()
+    path = _write_model_plugin(tmp_path / "plugin.py", "late_model")
+    with pytest.raises(ValueError, match="already configured"):
+        PluginManager.get_or_create([path])
+    assert PluginManager.get_or_create([]) is manager
 
 
-def test_clear_only_forgets_process_manager(tmp_path):
-    path = _write_model_plugin(tmp_path / "plugin.py", "manager_model")
-    consumer = ModelPluginConsumer()
-    PluginManager.get_or_create([path]).consume(consumer, strict=True)
+def test_later_conflict_preserves_first_plugin(tmp_path):
+    first = _write_model_plugin(tmp_path / "first.py", "shared_model")
+    second = _write_model_plugin(tmp_path / "second.py", "shared_model")
+    with pytest.raises(ValueError, match=r"first\.py.*second\.py"):
+        load_model_plugins([first, second])
 
-    PluginManager.clear()
-
-    # Consumers are caller-owned; the manager does not auto-rollback their state.
-    assert get_model_spec("manager_model") is not None
-    consumer.rollback()
+    assert "first.py" in get_model_spec("shared_model").origin
+    AutoConfig.register.assert_called_once()
+    AutoModelForCausalLM.register.assert_called_once()
 
 
 def test_custom_consumer_is_created_and_owned_by_caller(tmp_path):
@@ -127,6 +181,6 @@ def test_custom_consumer_is_created_and_owned_by_caller(tmp_path):
         def consume(self, plugin):
             seen.append(plugin)
 
-    manager.consume(Consumer(), strict=True)
-    manager.consume(Consumer(), strict=True)
-    assert len(seen) == 2
+    manager.try_consume(Consumer(), strict=True)
+    manager.try_consume(Consumer(), strict=True)
+    assert seen == [manager.plugins[0], manager.plugins[0]]

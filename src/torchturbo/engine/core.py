@@ -185,16 +185,9 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        # Direct engine users may not go through a training-framework launcher.
-        # Register model descriptors before ops so build_model can resolve them.
-        from ..models.registry import ModelPluginConsumer
         from .plugins import PluginManager
 
-        plugin_manager = PluginManager.get_or_create(
-            list(self.config.plugin_paths)
-        )
-        plugin_manager.consume(ModelPluginConsumer(), strict=True)
-        self.plugin_manager = plugin_manager
+        self.plugin_manager = PluginManager.get_or_create(self.config.plugin_paths)
         self.metric_tracker = MetricTracker()
         self._mfu_estimator: Any = None
 
@@ -218,7 +211,7 @@ class TorchTurboEngine:
         from ..ops.plugins import OpPluginConsumer
 
         op_consumer = OpPluginConsumer()
-        self.plugin_manager.consume(op_consumer, strict=True)
+        self.plugin_manager.try_consume(op_consumer, strict=True)
         self.ops = get_or_create_ops(
             device_runtime=self.device_runtime,
             default_policy=self.config.ops.policy,
@@ -319,28 +312,14 @@ class TorchTurboEngine:
         # This bypasses AutoModelForCausalLM.from_config entirely, avoiding
         # the type(config) mismatch that occurs when the config object was
         # created from a remote config class (e.g. via trust_remote_code).
-        from transformers import PreTrainedModel
-
-        from ..models.base import TurboModel
-        from ..models.registry import get_model
+        from ..models.registry import get_model, validate_model_class
 
         model_type = getattr(config, "model_type", None)
-        turbo_cls = get_model(model_type) if model_type else None
+        turbo_model_cls = get_model(model_type) if model_type else None
+        if turbo_model_cls is None:
+            validate_model_class(model_cls, model_type)
+            turbo_model_cls = model_cls
 
-        turbo_model_cls = turbo_cls if turbo_cls is not None else model_cls
-        if not isinstance(turbo_model_cls, type) or not issubclass(
-            turbo_model_cls, TurboModel
-        ):
-            raise TypeError(
-                "TorchTurboEngine requires a TurboModel subclass. "
-                f"Got {getattr(turbo_model_cls, '__name__', turbo_model_cls)!r} "
-                f"for model_type={model_type!r}."
-            )
-        if not issubclass(turbo_model_cls, PreTrainedModel):
-            raise TypeError(
-                "TorchTurboModel classes must also inherit transformers.PreTrainedModel. "
-                f"Got {turbo_model_cls.__name__}."
-            )
         with turbo_model_cls.init_context(config, engine_config=self.config):
             logger.info_rank0("Building model on meta device: %s", model_name_or_path)
             with torch.device("meta"):
@@ -367,7 +346,7 @@ class TorchTurboEngine:
             from .checkpoint.coordinator import CheckpointExportPluginConsumer
 
             export_plugin_consumer = CheckpointExportPluginConsumer()
-            self.plugin_manager.consume(export_plugin_consumer, strict=False)
+            self.plugin_manager.try_consume(export_plugin_consumer, strict=False)
             self._checkpoint = CheckpointCoordinator(
                 self.config, self.backend.create_checkpoint_manager(),
                 parallel_context=parallel_context,

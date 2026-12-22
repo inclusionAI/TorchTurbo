@@ -41,7 +41,9 @@ class TestDetectWithMockedLlamaFactory:
         mock_lf = mock.MagicMock()
         mock_lf.__version__ = "0.9.2"
 
-        with mock.patch.dict(sys.modules, {"llamafactory": mock_lf}):
+        with mock.patch.dict(sys.modules, {"llamafactory": mock_lf}), mock.patch(
+            "torchturbo.adapters.msswift.is_swift_supported", return_value=False
+        ):
             result = torchturbo.detect()
             assert result == "llamafactory_v0"
 
@@ -50,7 +52,6 @@ class TestDetectWithMockedLlamaFactory:
         import torchturbo
 
         # Remove llamafactory from sys.modules and make find_spec return None
-        modules_to_remove = [k for k in sys.modules if k.startswith("llamafactory")]
         cleaned = {k: v for k, v in sys.modules.items() if not k.startswith("llamafactory")}
 
         with mock.patch.dict(sys.modules, cleaned, clear=True):
@@ -65,7 +66,6 @@ class TestActivate:
     def test_activate_with_no_framework_returns_none(self):
         import torchturbo
 
-        modules_to_remove = [k for k in sys.modules if k.startswith("llamafactory")]
         cleaned = {k: v for k, v in sys.modules.items() if not k.startswith("llamafactory")}
 
         with mock.patch.dict(sys.modules, cleaned, clear=True):
@@ -78,6 +78,50 @@ class TestActivate:
 
         with pytest.raises(ValueError, match="No adapter registered"):
             torchturbo.activate("nonexistent_framework_xyz")
+
+    @pytest.mark.parametrize("detected", [[], ["fake"], ["fake", "other"]])
+    def test_auto_activation_loads_plugins_only_for_one_adapter(self, monkeypatch, detected):
+        import torchturbo
+        from torchturbo.engine import args
+        from torchturbo.models import plugins
+
+        monkeypatch.delenv("TORCH_TURBO_DISABLE", raising=False)
+        monkeypatch.setattr(torchturbo.FrameworkDetector, "detect_all", lambda: detected)
+        adapter = mock.Mock(is_active=False)
+        monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
+        tt_args = args.TorchTurboArgs(plugins=["plugin.py"])
+        monkeypatch.setattr(args, "_current_torchturbo_args", None)
+        load = mock.Mock()
+        monkeypatch.setattr(plugins, "load_model_plugins", load)
+
+        result = torchturbo.activate(tt_args=tt_args)
+        if len(detected) == 1:
+            assert result is adapter
+            assert args.get_torchturbo_args() is tt_args
+            load.assert_called_once_with(tt_args.plugins)
+            adapter.activate.assert_called_once_with()
+        else:
+            assert result is None
+            assert args.get_torchturbo_args() is None
+            load.assert_not_called()
+            adapter.activate.assert_not_called()
+
+    def test_activation_without_args_does_not_load_stored_plugins(self, monkeypatch):
+        import torchturbo
+        from torchturbo.engine import args
+        from torchturbo.models import plugins
+
+        stored = args.TorchTurboArgs(plugins=["old.py"])
+        monkeypatch.setattr(args, "_current_torchturbo_args", stored)
+        adapter = mock.Mock(is_active=False)
+        monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
+        load = mock.Mock()
+        monkeypatch.setattr(plugins, "load_model_plugins", load)
+
+        assert torchturbo.activate("fake") is adapter
+        load.assert_not_called()
+        assert args.get_torchturbo_args() is stored
+        adapter.activate.assert_called_once_with()
 
     def test_activate_patches_dynamic_module_loading(self, monkeypatch):
         import torchturbo
@@ -94,7 +138,7 @@ class TestActivate:
             "_patched_get_class_in_module",
             transformers_utils._patched_get_class_in_module,
         )
-        adapter = mock.Mock()
+        adapter = mock.Mock(is_active=False)
         monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
 
         assert torchturbo.activate("fake") is adapter

@@ -2,9 +2,9 @@
 
 The turbo ``--tt_*`` CLI surface lives on the shared
 :class:`torchturbo.engine.args.TorchTurboArgs`; the launcher
-(``scripts/runs/run_swift.py``) strips ``--tt_*`` from ``sys.argv`` and stashes
-a parsed ``TorchTurboArgs`` via :func:`set_torchturbo_args` before swift's
-parser runs. The swift argument classes below therefore declare NO ``tt_*``
+(``scripts/runs/run_swift.py``) strips ``--tt_*`` from ``sys.argv`` and passes
+``tt_args`` to :func:`torchturbo.activate` before Swift parses its arguments.
+The swift argument classes below therefore declare NO ``tt_*``
 fields: swift's dataclass parser sees only swift-native args, and the turbo
 config builder reads ``--tt_*`` back through :func:`get_torchturbo_args`.
 Adding a new ``--tt_*`` flag touches only ``engine/args.py`` + the shared
@@ -26,7 +26,7 @@ reference*.
 
 This module imports ``swift.arguments`` (heavy) at top level. It is imported
 lazily — only from the msswift ``pipeline`` on the turbo-swift code path
-(activated via ``torchturbo.activate("msswift")``) — so it never fires on a
+(activated via ``torchturbo.activate("msswift", tt_args=tt_args)``) — so it never fires on a
 plain ``import torchturbo``.
 """
 

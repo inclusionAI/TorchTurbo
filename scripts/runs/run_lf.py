@@ -50,22 +50,12 @@ def auto_detect_dataset_dir() -> str | None:
 
 def main():
     import torchturbo
-    from torchturbo.engine.args import parse_torchturbo_args, set_torchturbo_args
+    from torchturbo.engine.args import parse_torchturbo_args
 
-    argv = sys.argv[1:]
-    tt_args, remaining_argv = parse_torchturbo_args(argv)
-    set_torchturbo_args(tt_args)
+    tt_args, remaining_argv = parse_torchturbo_args(sys.argv[1:])
 
-    # Explicitly activate the LlamaFactory adapter. ``import torchturbo`` only
-    # auto-activates when a single framework is detectable; in a dev image with
-    # both ms-swift and LlamaFactory installed that is ambiguous (availability
-    # can't tell which one this process will run — torchturbo is imported
-    # before the framework loads), so activate LF here unambiguously.
-    #
-    # Must run BEFORE ``from llamafactory.train.tuner import run_exp`` below so
-    # the adapter's RunExpPatch has monkey-patched ``tuner.run_exp`` by the
-    # time ``run_exp`` is bound into this module's namespace.
-    torchturbo.activate("llamafactory_v0")
+    # Activation loads model plugins and patches run_exp before we import it.
+    torchturbo.activate("llamafactory_v0", tt_args=tt_args)
 
     # Auto-inject dataset_dir if not explicitly provided
     if "--dataset_dir" not in remaining_argv:
