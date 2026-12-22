@@ -12,7 +12,7 @@ from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 from transformers import PretrainedConfig
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.optimizers.expert_bias import install_expert_bias_finalizer
+from torchturbo.engine.optimizers.expert_bias import install_expert_bias
 from torchturbo.engine.backends.fsdp2.optimizers.memory import OptimizerMemoryController
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.core import TorchTurboEngine
@@ -34,31 +34,56 @@ def _router(experts=4):
     return router
 
 
-class _TorchDistributedCommunication:
-    def all_reduce_max(self, tensor):
-        if dist.is_initialized():
-            dist.all_reduce(tensor, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
-
+class _TorchDistributedCollectives:
     def all_reduce_sum(self, tensor):
         if dist.is_initialized():
             dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
 
 
+class _RecordingCollectives:
+    def __init__(self):
+        self.payloads = []
+
+    def all_reduce_sum(self, tensor):
+        self.payloads.append(tensor.detach().clone())
+
+
 def _install(model, rate=1e-4, center=True):
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
-    controller = install_expert_bias_finalizer(
+    controller = install_expert_bias(
         model, optimizer,
         update_rate=rate, zero_mean=center,
-        communication=_TorchDistributedCommunication(),
+        collectives=_TorchDistributedCollectives(),
     )
     return optimizer, controller
 
 
-def test_optimizer_finalizer_accepts_backend_neutral_communication():
+def test_pending_flag_is_packed_into_one_count_reduction():
+    router = _router()
+    optimizer = torch.optim.AdamW(router.parameters(), lr=0.001)
+    collectives = _RecordingCollectives()
+    controller = install_expert_bias(
+        router,
+        optimizer,
+        update_rate=1e-4,
+        zero_mean=False,
+        collectives=collectives,
+    )
+
+    router(torch.eye(4)[:1])
+    optimizer.step()
+
+    assert controller is not None
+    assert len(collectives.payloads) == 1
+    assert collectives.payloads[0].shape == (5,)
+    assert collectives.payloads[0][-1].item() == 1
+
+
+def test_optimizer_finalizer_accepts_backend_neutral_collectives():
     router = _router()
     optimizer, controller = _install(router)
     assert controller is not None
-    assert controller._communication is not None
+    assert controller._collectives is not None
     router(torch.eye(4)[:1])
     optimizer.step()
     assert not router.get_expert_counts().any()
@@ -90,7 +115,7 @@ def test_accumulation_skips_padding_and_replay_and_updates_once(center):
 
 
 @pytest.mark.parametrize("center", [False, True])
-def test_zero_rate_skips_counting_and_communication(center):
+def test_zero_rate_skips_counting_and_collectives(center):
     router = _router()
     optimizer, controller = _install(router, rate=0, center=center)
     assert (controller is not None) == center

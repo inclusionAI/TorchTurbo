@@ -50,12 +50,12 @@ from torchturbo.utils.torch_utils import torch_version
 from ....logging import get_logger
 from ...backend_registry import register_backend
 from ...config import EngineConfig
+from ...collectives import ProcessGroupCollectives
 from ...distributed import assert_finite, init_process_group_if_needed
 from ...loss_normalization import compute_supervised_token_normalizer
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig
-from .expert_bias_communication import FSDP2ExpertBiasCommunication
 from .optimizers.adamw import prepare_fsdp_adamw_optimizer
 from .optimizers.memory import OptimizerMemoryController
 from .prefetch import FSDPPrefetchManager
@@ -1387,11 +1387,11 @@ class FSDP2Backend(BaseBackend):
             "ep": self.get_ep_info(),
         }
 
-    def get_expert_bias_communication(self):
+    def get_expert_bias_collectives(self):
         moe = self.config.moe
         if not (moe.expert_bias_update_rate or moe.expert_bias_zero_mean):
             return None
-        return FSDP2ExpertBiasCommunication(
+        return ProcessGroupCollectives(
             self._world_mesh.get_group() if self._world_mesh is not None else None
         )
 
@@ -1478,17 +1478,17 @@ class FSDP2Backend(BaseBackend):
         expert_bias = None
         if model is not None:
             from torchturbo.engine.optimizers.expert_bias import (
-                install_expert_bias_finalizer,
+                install_expert_bias,
             )
 
             moe = self.config.moe
-            communication = self.get_expert_bias_communication()
-            expert_bias = install_expert_bias_finalizer(
+            collectives = self.get_expert_bias_collectives()
+            expert_bias = install_expert_bias(
                 model,
                 optimizer,
                 update_rate=moe.expert_bias_update_rate,
                 zero_mean=moe.expert_bias_zero_mean,
-                communication=communication,
+                collectives=collectives,
             )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,

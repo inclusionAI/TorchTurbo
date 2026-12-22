@@ -8,10 +8,10 @@ import torch
 from torch import nn
 
 __all__ = [
-    "ExpertBiasCommunication",
+    "ExpertBiasCollectives",
     "ExpertBiasController",
     "ExpertBiasRouter",
-    "install_expert_bias_finalizer",
+    "install_expert_bias",
 ]
 
 
@@ -33,15 +33,13 @@ class ExpertBiasRouter(Protocol):
     ) -> None: ...
 
 
-class ExpertBiasCommunication(Protocol):
+class ExpertBiasCollectives(Protocol):
     """Backend-provided collectives for global expert-count feedback.
 
     The optimizer layer does not know whether a backend uses FSDP, a tensor
     parallel group, an expert-parallel group, or another transport. The
-    backend owns that choice and exposes these two in-place reductions.
+    backend owns that choice and exposes one in-place reduction.
     """
-
-    def all_reduce_max(self, tensor: torch.Tensor) -> None: ...
 
     def all_reduce_sum(self, tensor: torch.Tensor) -> None: ...
 
@@ -51,7 +49,7 @@ class ExpertBiasController:
 
     Megatron updates expert bias from ``finalize_model_grads`` after all
     microbatches have contributed routing counts. The equivalent TorchTurbo
-    hook runs immediately before one logical optimizer step. Communication is
+    hook runs immediately before one logical optimizer step. Collectives are
     supplied by the backend, so the update algorithm is shared by all
     distributed backends.
     """
@@ -62,13 +60,13 @@ class ExpertBiasController:
         *,
         update_rate: float,
         zero_mean: bool,
-        communication: ExpertBiasCommunication | None,
+        collectives: ExpertBiasCollectives | None,
     ) -> None:
         self._routers = routers
         self._sizes = tuple(router.num_experts for router in routers)
         self._rate = float(update_rate)
         self._zero_mean = bool(zero_mean)
-        self._communication = communication
+        self._collectives = collectives
         self._pending = False
         self.set_collection(True)
 
@@ -83,8 +81,8 @@ class ExpertBiasController:
                 router.reset_expert_counts()
 
     def _on_forward(self, model: nn.Module, inputs: tuple, output: Any) -> None:
-        # The flag is reduced before counts so ranks with an empty local batch
-        # still enter the same collectives as ranks that routed tokens.
+        # Keep a rank-local flag so an empty rank can join the same global
+        # reduction as ranks that routed tokens.
         if self._enabled and model.training and torch.is_grad_enabled():
             self._pending = True
 
@@ -99,13 +97,20 @@ class ExpertBiasController:
         if not self._enabled:
             return
 
-        first_counts = self._routers[0].get_expert_counts()
-        has_pending = torch.tensor(
-            [int(self._pending)], dtype=torch.int32, device=first_counts.device
-        )
-        if self._communication is not None:
-            self._communication.all_reduce_max(has_pending)
-        if not bool(has_pending.item()):
+        # Append the pending flag to the count vector so distributed ranks use
+        # one collective at this optimizer boundary.  The flag is summed rather
+        # than max-reduced because only its zero/non-zero state is needed.
+        totals = torch.cat([router.get_expert_counts() for router in self._routers])
+        if self._collectives is not None:
+            pending = totals.new_tensor([int(self._pending)])
+            payload = torch.cat((totals, pending))
+            self._collectives.all_reduce_sum(payload)
+            has_pending = bool(payload[-1].item())
+            totals = payload[:-1]
+        else:
+            has_pending = self._pending
+
+        if not has_pending:
             self._pending = False
             for router in self._routers:
                 router.reset_expert_counts()
@@ -113,10 +118,8 @@ class ExpertBiasController:
 
         counts = None
         if self._rate > 0:
-            # Flatten all router layers so one backend collective handles them.
-            totals = torch.cat([router.get_expert_counts() for router in self._routers])
-            if self._communication is not None:
-                self._communication.all_reduce_sum(totals)
+            # ``totals`` already contains the global counts when a backend
+            # collective is available.  Empty ranks contributed zero vectors.
             counts = totals.split(self._sizes)
         for index, router in enumerate(self._routers):
             router.update_expert_bias(
@@ -127,13 +130,13 @@ class ExpertBiasController:
         self._pending = False
 
 
-def install_expert_bias_finalizer(
+def install_expert_bias(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     *,
     update_rate: float,
     zero_mean: bool,
-    communication: ExpertBiasCommunication | None = None,
+    collectives: ExpertBiasCollectives | None = None,
 ) -> ExpertBiasController | None:
     """Install the shared finalizer on the model and logical optimizer step."""
     routers = tuple(
@@ -156,7 +159,7 @@ def install_expert_bias_finalizer(
         routers,
         update_rate=update_rate,
         zero_mean=zero_mean,
-        communication=communication,
+        collectives=collectives,
     )
     # OptimizersContainer.step() delegates directly to its child optimizers.
     # Bind the finalizer to one child so mixed Muon/AdamW updates happen once

@@ -36,6 +36,7 @@ from .backends.fsdp2 import (
 )
 from .backends.base import BaseBackend, BaseCheckpointManager
 from .checkpoint import CheckpointFormat, ComponentStatus
+from .collectives import ProcessGroupCollectives
 from .config import (
     ActivationCheckpointingConfig,
     CheckpointConfig,
@@ -114,6 +115,7 @@ __all__ = [
     "BaseCheckpointManager",
     "ComponentStatus",
     "CheckpointFormat",
+    "ProcessGroupCollectives",
     "FSDP2Backend",
     "FSDPConfig",
     # Optimizers
