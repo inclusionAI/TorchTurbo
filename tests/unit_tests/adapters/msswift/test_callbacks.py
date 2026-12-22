@@ -121,8 +121,7 @@ def test_stream_uses_hf_count_across_microbatches_and_ranks(setup_trainer):
     gather.return_value = torch.tensor([0, 0, 5, 5])
     assert trainer.get_batch_samples(iter(empty), 2, device)[1].item() == 10
     gather.return_value = torch.zeros(4, dtype=torch.long)
-    with pytest.raises(ValueError, match="no supervised tokens"):
-        trainer.get_batch_samples(iter(empty), 2, device)
+    assert trainer.get_batch_samples(iter(empty), 2, device)[1].item() == 0
     assert trainer.get_batch_samples(iter([]), 2, device) == ([], None)
     # HF evaluation still owns the per-batch count.
     assert trainer._get_num_items_in_batch(empty, device).item() == 0

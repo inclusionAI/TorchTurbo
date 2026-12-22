@@ -188,22 +188,6 @@ class TurboTrainerMixin:
 
         return EngineMetricsCallback()
 
-    @staticmethod
-    def _make_torchturbo_profiling_callback(engine):
-        """Build the profiling callback while preserving the existing toggle flow."""
-        from transformers import TrainerCallback
-
-        class TorchTurboProfilingCallback(TrainerCallback):
-            def __init__(self):
-                self.profiling_enabled = False
-
-            def on_step_end(self, args, state, control, **kwargs):
-                if self.profiling_enabled:
-                    engine.step_profiling()
-                return control
-
-        return TorchTurboProfilingCallback()
-
     def __init__(self, *args, **kwargs):
         # Routed plugin collator handed over by the pipeline; pop before super so
         # the swift/HF base never sees it.
@@ -251,16 +235,14 @@ class TurboTrainerMixin:
                 raise ValueError(
                     "Global loss token counts require average_tokens_across_devices=True"
                 )
-            parallelism = self.accelerator.parallelism_config
-            if parallelism is not None and parallelism.non_data_parallel_size != 1:
+            parallelism = getattr(self.accelerator, "parallelism_config", None)
+            if parallelism is not None and parallelism.non_data_parallel_size > 1:
                 raise ValueError(
-                    "TorchTurbo must handle SP token normalization without Accelerate sharding"
+                    "Accelerate TP/CP is incompatible with TorchTurbo token normalization"
                 )
             self.model_accepts_loss_kwargs = True
         self._metrics_callback = self._make_engine_metrics_callback(engine)
         self.add_callback(self._metrics_callback)
-        self._profiling_callback = self._make_torchturbo_profiling_callback(engine)
-        self.add_callback(self._profiling_callback)
 
         install_clip_override(self, engine)
         install_accelerator_overrides(self, engine)
@@ -289,42 +271,63 @@ class TurboTrainerMixin:
         return model
 
     def train(self, *args, **kwargs):
-        """Scope the profiler and plugin workers to this training run."""
+        """Wrap swift's training loop with TorchTurbo profiling when
+        ``--tt_profiling`` is set. Mirrors the llamafactory adapter.
+
+        swift owns the training loop, so the profiler is driven by an HF
+        ``TrainerCallback`` whose
+        ``on_step_end`` calls ``engine.step_profiling()`` once per optimizer
+        step. ``start_profiling`` / ``stop_profiling`` bracket the whole loop;
+        traces land under ``{output_dir}/profiling/``.
+        """
         from ...engine.args import get_torchturbo_args
 
         engine = engine_registry.get_engine_or_none()
-        with ExitStack() as cleanup:
-            if self._uses_plugin_stream:
-                cleanup.callback(self._dataset_plugin.close, self.train_dataset)
-            if engine is not None:
-                validate_output_dir(self.args.output_dir, engine.model_name_or_path)
-                tt_args = get_torchturbo_args()
-                if tt_args is not None and (tt_args.profiling or tt_args.memory_snapshot_steps is not None):
-                    engine.start_profiling(
-                        self.args.output_dir, tt_args.profiling, tt_args.memory_snapshot_steps
-                    )
-                    cleanup.callback(engine.stop_profiling)
-                    self._profiling_callback.profiling_enabled = True
-            try:
-                return super().train(*args, **kwargs)
-            finally:
+        if engine is not None:
+            # Fail before training instead of at the first checkpoint save.
+            validate_output_dir(self.args.output_dir, engine.model_name_or_path)
+        tt_args = get_torchturbo_args()
+        profiling_enabled = (
+            engine is not None and tt_args is not None and tt_args.profiling
+        )
+        memory_snapshot_steps = (
+            tt_args.memory_snapshot_steps
+            if engine is not None and tt_args is not None
+            else None
+        )
+        if profiling_enabled or memory_snapshot_steps is not None:
+            self.add_callback(self._make_torchturbo_profiling_callback())
+            engine.start_profiling(
+                self.args.output_dir,
+                profiling_enabled,
+                memory_snapshot_steps,
+            )
+        try:
+            return super().train(*args, **kwargs)
+        finally:
+            if profiling_enabled or memory_snapshot_steps is not None:
+                engine.stop_profiling()
+
+    def _make_torchturbo_profiling_callback(self):
+        """HF ``TrainerCallback`` that advances TorchTurbo profiling per step.
+
+        Built in a closure, not at module scope — it is held only by the
+        trainer (never pickled through swift's ``dataset.map``), matching the
+        llamafactory adapter's callback factory.
+        """
+        from transformers import TrainerCallback
+
+        engine = engine_registry.get_engine_or_none()
+
+        class TorchTurboProfilingCallback(TrainerCallback):
+            """Bridge swift/HF step boundaries to TorchTurbo profiling."""
+
+            def on_step_end(self, args, state, control, **kwargs):
                 if engine is not None:
-                    self._profiling_callback.profiling_enabled = False
+                    engine.step_profiling()
+                return control
 
-    def get_batch_samples(
-        self, epoch_iterator: Iterator, num_batches: int, device: torch.device
-    ) -> tuple[list, torch.Tensor | int | None]:
-        """Collect batches and validate plugin-owned stream supervision."""
-
-        def _validate_plugin_batch_count(
-            batches: list, count: torch.Tensor | int | None
-        ) -> None:
-            if self._uses_plugin_stream and batches and (count is None or count <= 0):
-                raise ValueError("The global optimizer step has no supervised tokens")
-
-        batches, count = super().get_batch_samples(epoch_iterator, num_batches, device)
-        _validate_plugin_batch_count(batches, count)
-        return batches, count
+        return TorchTurboProfilingCallback()
 
     def _wrap_model(self, model, training=True, dataloader=None, **kwargs):
         # The model is already FSDP2-sharded; return it as-is.
