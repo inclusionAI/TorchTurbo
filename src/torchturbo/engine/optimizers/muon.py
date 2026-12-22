@@ -459,10 +459,27 @@ class MuonPlan(OptimizerPlan):
             for name, parameter in model.named_parameters()
             if parameter.requires_grad
         }
-        parameter_specs, adamw_no_decay_fqns, adamw_decay_fqns = self._resolve_parameters(
-            model, recipe, model_fqn_map
+        parameter_specs = self._resolve_parameter_specs(
+            model,
+            recipe,
+            model_fqn_map,
         )
         muon_fqns = tuple(parameter_specs)
+        fallback = tuple(
+            (fqn, parameter)
+            for fqn, parameter in named_parameters.items()
+            if fqn not in parameter_specs
+        )
+        adamw_no_decay_fqns = tuple(
+            fqn
+            for fqn, parameter in fallback
+            if fqn.endswith(".bias") or parameter.ndim == 1
+        )
+        adamw_decay_fqns = tuple(
+            fqn
+            for fqn, parameter in fallback
+            if not (fqn.endswith(".bias") or parameter.ndim == 1)
+        )
         parameter_num_bytes = {
             fqn: named_parameters[fqn].numel() * named_parameters[fqn].element_size()
             for fqn in muon_fqns
@@ -520,12 +537,12 @@ class MuonPlan(OptimizerPlan):
         return self._param_groups_by_optimizer_name
 
     @staticmethod
-    def _resolve_parameters(
+    def _resolve_parameter_specs(
         model: nn.Module,
         recipe: MuonRecipe,
         model_fqn_map: ModelFQNMap,
-    ) -> tuple[dict[str, MuonParameterSpec], tuple[str, ...], tuple[str, ...]]:
-        """Resolve Muon layouts and AdamW groups with and without decay.
+    ) -> dict[str, MuonParameterSpec]:
+        """Merge the default rule, module-declared layouts, and model overrides.
 
         Precedence runs from weakest to strongest: the engine's default
         selection rule, then the layout each module declares for its own fused
@@ -567,9 +584,6 @@ class MuonPlan(OptimizerPlan):
         model_parameter_fqns = frozenset(model_fqn_map.parameters.values())
         prepared_fqns = set()
         parameter_specs: dict[str, MuonParameterSpec] = {}
-        adamw_no_decay: list[str] = []
-        adamw_decay: list[str] = []
-        default_adamw = ExcludeFromMuon()
         full_matrix = MuonParameterSpec(compute_placement=Owned())
         for fqn, parameter in model.named_parameters():
             prepared_fqns.add(fqn)
@@ -581,23 +595,21 @@ class MuonPlan(OptimizerPlan):
             override = recipe_overrides.get(fqn)
             if override is None:
                 override = module_specs.get(fqn)
-            if override is None:
-                # Adapter parameters have no modeling FQN and default to AdamW.
-                use_muon = (
-                    fqn in model_parameter_fqns
-                    and parameter.ndim == 2
-                    and id(parameter) not in embedding_param_ids
-                )
-                override = full_matrix if use_muon else default_adamw
             if isinstance(override, ExcludeFromMuon):
-                if (
-                    fqn.endswith(".bias") or parameter.ndim == 1
-                ):
-                    adamw_no_decay.append(fqn)
-                else:
-                    adamw_decay.append(fqn)
                 continue
-            spec = override
+            if override is None:
+                # The default rule applies only to modeling parameters. Adapter
+                # parameters have no modeling FQN and remain on AdamW unless a
+                # module explicitly declares a Muon layout for them.
+                if (
+                    fqn not in model_parameter_fqns
+                    or parameter.ndim != 2
+                    or id(parameter) in embedding_param_ids
+                ):
+                    continue
+                spec = full_matrix
+            else:
+                spec = override
             if parameter.ndim != 2:
                 raise ValueError(
                     f"Muon parameter {fqn!r} must be two-dimensional, got "
@@ -607,7 +619,8 @@ class MuonPlan(OptimizerPlan):
                 spec.compute_view.resolve(torch.Size(parameter.shape))
             parameter_specs[fqn] = spec
 
-        # Module-provided specs are exact prepared FQNs.
+        # Module-provided specs are exact prepared FQNs. Recipe keys are
+        # patterns, so unmatched keys do not produce unknown-FQN errors.
         unknown_fqns = sorted(set(module_specs) - prepared_fqns)
         if unknown_fqns:
             raise ValueError(
@@ -623,7 +636,7 @@ class MuonPlan(OptimizerPlan):
                 "candidate or no trainable two-dimensional weights remain. "
                 "This run falls back to AdamW for all parameters."
             )
-        return parameter_specs, tuple(adamw_no_decay), tuple(adamw_decay)
+        return parameter_specs
 
     def _prepare_param_groups(
         self,
