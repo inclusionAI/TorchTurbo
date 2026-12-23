@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
 if TYPE_CHECKING:
-    from .dp_rebalance import StepRebalancePlanner
+    from .dp_rebalance import DPRebalancePlanner
 
 from ..logging import get_logger
 from .backend_registry import get_available_backends, get_backend
@@ -57,8 +57,8 @@ class DPBlockDistributedSampler(DistributedSampler):
     sampler only knows the dp info and the block size; the engine picks
     ``rank_block`` as ``ga * batch_size`` with ``tt_gbs`` (whole optimizer
     steps) or ``sp_size`` (legacy full-world sweep). An optional
-    ``step_planner`` may reassign whole microbatches across the per-step
-    DP blocks.
+    ``rebalance_planner`` may repack and reassign microbatches across the
+    per-step DP blocks.
     """
 
     @override
@@ -74,7 +74,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         shuffle: bool = True,
         seed: int = 0,
         drop_last: bool = True,
-        step_planner: StepRebalancePlanner | None = None,
+        rebalance_planner: DPRebalancePlanner | None = None,
     ) -> None:
         # Let DistributedSampler handle defaults for num_replicas / rank
         super().__init__(
@@ -89,7 +89,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         self.dp_size = dp_size
         self.dp_rank = dp_rank
         self.rank_block = rank_block
-        self.step_planner = step_planner
+        self.rebalance_planner = rebalance_planner
 
         # Recompute sizing: the epoch covers whole blocks of dp_size * rank_block.
         total = len(self.dataset)  # type: ignore[arg-type]
@@ -119,7 +119,7 @@ class DPBlockDistributedSampler(DistributedSampler):
 
         self._prepared_epoch: int | None = None
         self._prepared_rank_indices: list[int] | None = None
-        if self.step_planner is not None:
+        if self.rebalance_planner is not None:
             self._prepare_epoch()
 
     @override
@@ -147,30 +147,11 @@ class DPBlockDistributedSampler(DistributedSampler):
     def _prepare_epoch(self) -> None:
         """Plan the whole epoch so dataset mutations are visible to workers."""
         indices = self._indices()
-        if self.step_planner is None:
+        if self.rebalance_planner is None:
             rank_indices = self._dp_stream(indices, self.dp_rank)
         else:
             streams = [self._dp_stream(indices, r) for r in range(self.dp_size)]
-            rank_indices = []
-            for offset in range(0, self.num_samples, self.rank_block):
-                blocks = [
-                    stream[offset : offset + self.rank_block] for stream in streams
-                ]
-                planned = None
-                try:
-                    planned = self.step_planner(blocks)
-                except Exception:  # noqa: BLE001 - planning must never break loading
-                    logger.warning_rank0(
-                        "Step planner failed; keeping the base dp blocks.",
-                        exc_info=True,
-                    )
-                if (
-                    planned is None
-                    or len(planned) != self.dp_size
-                    or any(len(items) != self.rank_block for items in planned)
-                ):
-                    planned = blocks
-                rank_indices.extend(planned[self.dp_rank])
+            rank_indices = self.rebalance_planner.plan_epoch(streams)[self.dp_rank]
         self._prepared_rank_indices = rank_indices
         self._prepared_epoch = self.epoch
 
@@ -974,46 +955,6 @@ class TorchTurboEngine:
         """
         return self.backend.get_dp_info()
 
-    def _create_sampler(
-        self,
-        dataset: Any,
-        *,
-        batch_size: int,
-        dp_size: int,
-        dp_rank: int,
-        rank_block: int,
-        shuffle: bool,
-        seed: int,
-        drop_last: bool,
-        allow_repack: bool,
-    ) -> tuple[Any, Any]:
-        """Create the SP-aware DP-block sampler, rebalanced when dp rebalance applies."""
-        from .dp_rebalance import resolve_dp_rebalance_plan
-
-        dataset, step_planner = resolve_dp_rebalance_plan(
-            dataset,
-            self.config.dp_rebalance,
-            model=getattr(self, "model", None),
-            dp_size=dp_size,
-            batch_size=batch_size,
-            rank_block=rank_block,
-            drop_last=drop_last,
-            allow_repack=allow_repack,
-        )
-        sampler = DPBlockDistributedSampler(
-            dataset,
-            num_replicas=dist.get_world_size(),
-            rank=dist.get_rank(),
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            rank_block=rank_block,
-            shuffle=shuffle,
-            seed=seed,
-            drop_last=drop_last,
-            step_planner=step_planner,
-        )
-        return dataset, sampler
-
     def create_dataloader(
         self,
         dataset: Any,
@@ -1059,18 +1000,33 @@ class TorchTurboEngine:
         else:
             rank_block = sp_info["sp_size"]
 
-        persistent_workers = bool(kwargs.get("persistent_workers", False))
-        allow_repack = not (num_workers > 0 and persistent_workers)
-        dataset, sampler = self._create_sampler(
+        rebalance_planner = None
+        if self.config.dp_rebalance.enabled:
+            from .dp_rebalance import DPRebalancePlanner
+
+            persistent_workers = bool(kwargs.get("persistent_workers", False))
+            rebalance_planner = DPRebalancePlanner(
+                self.config.dp_rebalance,
+                dataset,
+                dp_size=dp_info["dp_size"],
+                batch_size=batch_size,
+                rank_block=rank_block,
+                drop_last=drop_last,
+                allow_repack=not (num_workers > 0 and persistent_workers),
+            )
+            dataset = rebalance_planner.dataset
+
+        sampler = DPBlockDistributedSampler(
             dataset,
-            batch_size=batch_size,
+            num_replicas=dist.get_world_size(),
+            rank=dist.get_rank(),
             dp_size=dp_info["dp_size"],
             dp_rank=dp_info["dp_rank"],
             rank_block=rank_block,
             shuffle=shuffle,
             seed=seed,
             drop_last=drop_last,
-            allow_repack=allow_repack,
+            rebalance_planner=rebalance_planner,
         )
 
         logger.info_rank0(

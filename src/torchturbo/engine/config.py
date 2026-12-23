@@ -755,12 +755,7 @@ class EngineConfig:
             raise TypeError("optimizer must be an OptimizerConfig or dict")
         if not isinstance(self.runtime, RuntimeConfig):
             self.runtime = RuntimeConfig(**self.runtime)
-        if self.dp_rebalance is None:
-            self.dp_rebalance = DPRebalanceConfig()
-        elif isinstance(self.dp_rebalance, dict):
-            self.dp_rebalance = DPRebalanceConfig(**self.dp_rebalance)
-        elif not isinstance(self.dp_rebalance, DPRebalanceConfig):
-            raise TypeError("dp_rebalance must be a DPRebalanceConfig or dict")
+        self.dp_rebalance = DPRebalanceConfig.from_value(self.dp_rebalance)
         if self.gbs is not None and self.gbs <= 0:
             raise ValueError(
                 f"gbs (--tt_gbs) must be a positive integer, got {self.gbs}."
@@ -888,7 +883,7 @@ class EngineConfig:
         mfu_config = cls._parse_mfu_config(d.get("mfu", {}))
 
         # Attention-aware DP rebalance for packed datasets
-        dp_rebalance_config = cls._parse_dp_rebalance_config(d.get("dp_rebalance", {}))
+        dp_rebalance_config = DPRebalanceConfig.from_value(d.get("dp_rebalance"))
 
         # Extra
         known_keys = {
@@ -1038,19 +1033,6 @@ class EngineConfig:
         if kwargs.get("enabled") is not None:
             kwargs["enabled"] = string_to_bool(kwargs["enabled"])
         return MfuConfig(**kwargs)
-
-    @staticmethod
-    def _parse_dp_rebalance_config(value: Any) -> DPRebalanceConfig:
-        if isinstance(value, DPRebalanceConfig):
-            return value
-        if value is None:
-            value = {}
-        if not isinstance(value, dict):
-            raise TypeError("dp_rebalance must be a dict or DPRebalanceConfig.")
-        kwargs = dict(value)
-        if "enabled" in kwargs:
-            kwargs["enabled"] = string_to_bool(kwargs["enabled"])
-        return DPRebalanceConfig(**kwargs)
 
     @staticmethod
     def _parse_freeze_policy(value: Any) -> FreezePolicy:
@@ -1234,7 +1216,7 @@ def build_from_args(
         loss_chunk=_build_loss_chunk_config(fields),
         freeze_policy=_build_freeze_policy(fields),
         mfu=_build_mfu_config(fields),
-        dp_rebalance=_build_dp_rebalance_config(fields),
+        dp_rebalance=DPRebalanceConfig.from_value(fields.get("dp_rebalance")),
         diffusion=_build_diffusion_config(fields),
         gbs=fields.get("gbs"),
         plugin_paths=list(tt.plugins or []),
@@ -1267,14 +1249,6 @@ def _dataclass_config_paths(
             if isinstance(candidate, type) and dataclasses.is_dataclass(candidate):
                 paths.update(_dataclass_config_paths(candidate, field_parts))
     return paths
-
-
-def _build_dp_rebalance_config(fields: Mapping[str, Any]) -> DPRebalanceConfig:
-    """``DPRebalanceConfig`` from a merged config dict."""
-    dp_rebalance_d = dict(fields.get("dp_rebalance") or {})
-    if "enabled" in dp_rebalance_d:
-        dp_rebalance_d["enabled"] = string_to_bool(dp_rebalance_d["enabled"])
-    return DPRebalanceConfig(**dp_rebalance_d)
 
 
 def _validate_config_file(data: Mapping[str, Any], parents: tuple[str, ...] = ()) -> None:
