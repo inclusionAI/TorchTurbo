@@ -34,7 +34,11 @@ from torchturbo.adapters.rl.packed import (
 )
 from ..ops import get_or_create_ops
 from ..ops.plugins import OpPluginConsumer
-from ..runtime import BaseProfiler, get_device_runtime
+from ..runtime import (
+    BaseProfiler,
+    NumaAffinityBinder,
+    get_device_runtime,
+)
 
 
 logger = get_logger(__name__)
@@ -201,6 +205,7 @@ class TorchTurboEngine:
         self.device_runtime = get_device_runtime()
         if self.config.use_deterministic_algorithms:
             self.device_runtime.use_deterministic_algorithms()
+        NumaAffinityBinder(self.config.runtime.numa_binding.mode).bind()
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
         self._checkpoint: CheckpointCoordinator | None = None
         self._profiler: BaseProfiler | None = None
