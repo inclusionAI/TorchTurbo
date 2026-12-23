@@ -28,6 +28,7 @@ from omegaconf import OmegaConf
 
 from ..logging import get_logger
 from ..ops.base import OpPolicy
+from ..runtime.numa import NumaBindingConfig
 from .args import TorchTurboArgs, get_arg_specs, string_to_bool
 
 logger = get_logger(__name__)
@@ -371,6 +372,18 @@ class CheckpointConfig:
 
 
 @dataclass
+class RuntimeConfig:
+    """Process runtime settings."""
+
+    numa_binding: NumaBindingConfig = field(default_factory=NumaBindingConfig)
+    """Independent persistent NUMA policy."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.numa_binding, NumaBindingConfig):
+            self.numa_binding = NumaBindingConfig(**self.numa_binding)
+
+
+@dataclass
 class MTPConfig:
     """Multi-Token-Prediction configuration."""
 
@@ -651,6 +664,9 @@ class EngineConfig:
     ops: OpsConfig = field(default_factory=OpsConfig)
     """Op dispatch settings."""
 
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    """Process runtime settings."""
+
     backend_config: Any = None
     """Backend-specific config (e.g. ``FSDPConfig``, ``MegatronConfig``).
     If ``None``, the backend uses its own defaults."""
@@ -726,6 +742,8 @@ class EngineConfig:
             self.optimizer = OptimizerConfig(**self.optimizer)
         elif not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig or dict")
+        if not isinstance(self.runtime, RuntimeConfig):
+            self.runtime = RuntimeConfig(**self.runtime)
         if self.gbs is not None and self.gbs <= 0:
             raise ValueError(
                 f"gbs (--tt_gbs) must be a positive integer, got {self.gbs}."
@@ -827,6 +845,9 @@ class EngineConfig:
                 ops_d["policy"] = OpPolicy(ops_d["policy"])
             ops = OpsConfig(**ops_d) if ops_d else OpsConfig()
 
+        # Runtime
+        runtime = RuntimeConfig(**(d.get("runtime") or {}))
+
         # Checkpoint
         ckpt_d = d.get("checkpoint", {})
         ckpt = CheckpointConfig(**ckpt_d)
@@ -862,6 +883,7 @@ class EngineConfig:
             "comm",
             "optimizer",
             "ops",
+            "runtime",
             "checkpoint",
             "dp_size",
             "tp_size",
@@ -907,6 +929,7 @@ class EngineConfig:
             activation_checkpointing=ac,
             comm=comm,
             optimizer=optimizer,
+            runtime=runtime,
             checkpoint=ckpt,
             mtp=mtp_config,
             dspark=dspark_config,
@@ -1165,6 +1188,7 @@ def build_from_args(
         activation_checkpointing=ActivationCheckpointingConfig(**ac_d),
         comm=CommConfig(**comm_d),
         optimizer=_build_optimizer_config(fields),
+        runtime=_build_runtime_config(fields),
         checkpoint=_build_checkpoint_config(fields),
         mtp=_build_mtp_config(fields),
         dspark=_build_dspark_training_config(fields),
@@ -1285,6 +1309,11 @@ def _build_checkpoint_config(fields: Mapping[str, Any]) -> CheckpointConfig:
     """CheckpointConfig from the merged config dict."""
     ckpt_d = fields.get("checkpoint") or {}
     return CheckpointConfig(**ckpt_d)
+
+
+def _build_runtime_config(fields: Mapping[str, Any]) -> RuntimeConfig:
+    """RuntimeConfig from the merged config dict."""
+    return RuntimeConfig(**(fields.get("runtime") or {}))
 
 
 def _build_optimizer_config(fields: Mapping[str, Any]) -> OptimizerConfig:

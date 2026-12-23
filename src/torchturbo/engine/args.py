@@ -175,6 +175,7 @@ class TorchTurboArgs:
     ac_use_reentrant: bool = False
     cpu_offload: CPUOffloadConfig = field(default_factory=CPUOffloadConfig)
     cpu_offload_enabled: bool | None = None
+    numa_binding: str | None = None
     enable_mtp: bool = False
     mtp_loss_scaling_factor: float | None = 0.1
     moe_aux_loss_coeff: float = 0.0
@@ -312,6 +313,17 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         type=string_to_bool,
         metavar="BOOL",
         help="Require deterministic algorithms for the selected device runtime.",
+    ),
+    TurboArgSpec(
+        name="numa_binding",
+        args_name="numa_binding",
+        cli_name="--tt_numa_binding",
+        env_name="TORCH_TURBO_NUMA_BINDING",
+        config_path="runtime.numa_binding.mode",
+        choices=("default", "shared", "split"),
+        metavar="MODE",
+        help="Process NUMA CPU binding mode (default, shared, or split). "
+        "Defaults to default.",
     ),
     TurboArgSpec(
         name="sp_size",

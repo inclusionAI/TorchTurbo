@@ -60,6 +60,12 @@ engine_config:
       # Zero selects CPU updates, including CPU Newton-Schulz and exchange for Muon
       optimizer_memory_fraction: 0.8
 
+  # Process runtime settings.
+  runtime:
+    # NUMA CPU binding mode: default, shared, or split.
+    numa_binding:
+      mode: default
+
   checkpoint:
     # Training checkpoints always store exact model state. FSDP2 stores it as
     # native DCP. hf_export controls
