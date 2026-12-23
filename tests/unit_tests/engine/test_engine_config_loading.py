@@ -542,6 +542,28 @@ def test_cli_overrides_file(tmp_path):
     assert cfg.activation_checkpointing.enabled is False
 
 
+def test_checkpoint_input_offload_defaults_off_and_loads_from_config(tmp_path):
+    assert _build_from_argv([]).activation_checkpointing.offload_input_to_cpu is False
+    path = _write(
+        tmp_path,
+        "ac.yaml",
+        _engine_config("activation_checkpointing:\n  offload_input_to_cpu: true\n"),
+    )
+    file_args = ["--tt_config", path]
+    assert _build_from_argv(file_args).activation_checkpointing.offload_input_to_cpu is True
+    disabled = _build_from_argv([*file_args, "--tt_ac_offload_input_to_cpu", "false"])
+    assert disabled.activation_checkpointing.offload_input_to_cpu is False
+
+
+@pytest.mark.parametrize("args", [
+    ["--tt_gradient_checkpointing", "false"],
+    ["--tt_ac_use_reentrant", "true"],
+])
+def test_checkpoint_input_offload_requires_enabled_non_reentrant_ac(args):
+    with pytest.raises(ValueError, match="requires enabled non-reentrant checkpointing"):
+        _build_from_argv([*args, "--tt_ac_offload_input_to_cpu", "true"])
+
+
 def test_full_four_layer_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("TORCH_TURBO_SP_SIZE", "2")
     monkeypatch.setenv("TORCH_TURBO_GRADIENT_CHECKPOINTING", "f")
