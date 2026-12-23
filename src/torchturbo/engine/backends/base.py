@@ -192,7 +192,7 @@ class BaseBackend(ABC):
         )
 
     def get_expert_bias_collectives(self) -> ExpertBiasCollectives | None:
-        """Return the backend collectives used by expert-bias finalization.
+        """Return the backend collectives used by expert-bias updates.
 
         Expert-bias arithmetic belongs to the optimizer layer. A distributed
         backend only supplies the group or transport on which global router

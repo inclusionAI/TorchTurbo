@@ -124,7 +124,7 @@ class TopKRouter(Router):
         self.enable_expert_bias = (
             self.config.moe_router_enable_expert_bias and not self.use_hash_routing
         )
-        self.track_expert_counts = self.enable_expert_bias
+        self.enable_expert_token_counting = self.enable_expert_bias
         if self.enable_expert_bias:
             self.register_buffer(
                 "expert_bias",
@@ -162,19 +162,14 @@ class TopKRouter(Router):
             if self.expert_bias.dtype != torch.float32:
                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
 
-    def has_expert_counts(self) -> bool:
-        """Return whether this router collected tokens in the current step."""
-        counts = self._buffers.get("local_tokens_per_expert")
-        return counts is not None and bool(counts.any().item())
-
-    def reset_expert_counts(self) -> None:
-        """Discard transient routing counts without changing expert bias."""
+    def reset_local_tokens_per_expert(self) -> None:
+        """Zero this rank's transient token counts without changing expert bias."""
         counts = self._buffers.get("local_tokens_per_expert")
         if counts is not None:
             counts.zero_()
 
-    def get_expert_counts(self) -> torch.Tensor:
-        """Return local counts, including a zero contribution for an unused router."""
+    def get_local_tokens_per_expert(self) -> torch.Tensor:
+        """Return this rank's valid-token counts per global expert, shape [num_experts]."""
         counts = self._buffers.get("local_tokens_per_expert")
         if counts is None:
             return torch.zeros_like(self.expert_bias, dtype=torch.float32)
@@ -182,12 +177,18 @@ class TopKRouter(Router):
 
     @torch.no_grad()
     def update_expert_bias(
-        self, counts: torch.Tensor | None, rate: float, zero_mean: bool
+        self,
+        token_counts_per_expert: torch.Tensor | None,
+        rate: float,
+        zero_mean: bool,
     ) -> None:
         """Favor underused experts and optionally center the bias within this layer."""
         self._maintain_float32_expert_bias()
-        if counts is not None:
-            self.expert_bias.add_((counts.mean() - counts).sign(), alpha=rate)
+        if token_counts_per_expert is not None:
+            self.expert_bias.add_(
+                (token_counts_per_expert.mean() - token_counts_per_expert).sign(),
+                alpha=rate,
+            )
         if zero_mean:
             self.expert_bias.sub_(self.expert_bias.mean())
         local_counts = self._buffers.get("local_tokens_per_expert")
@@ -381,7 +382,7 @@ class TopKRouter(Router):
         # checkpointing disables counting on replay.
         if (
             self.training
-            and self.track_expert_counts
+            and self.enable_expert_token_counting
             and accumulate_tokens_per_expert
             and torch.is_grad_enabled()
         ):
@@ -391,6 +392,9 @@ class TopKRouter(Router):
                     0, expert_indices.flatten(), valid_routes.flatten(),
                 ).float()
                 if not hasattr(self, "local_tokens_per_expert"):
+                    # Rank-local partial counts indexed by global expert id. The
+                    # router runs before EP dispatch, so this vector always has
+                    # length num_experts and is summed across ranks at finalize.
                     self.register_buffer(
                         "local_tokens_per_expert",
                         torch.zeros_like(tokens_per_expert),

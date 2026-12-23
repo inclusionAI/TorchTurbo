@@ -16,20 +16,26 @@ __all__ = [
 
 
 class ExpertBiasRouter(Protocol):
-    """Minimal router capability consumed by the optimizer finalizer."""
+    """Minimal router capability consumed by the controller update.
+
+    ``get_local_tokens_per_expert()`` returns a rank-local vector of shape
+    ``[num_experts]`` holding valid routed-token counts indexed by global
+    expert id. It is summed across ranks at the optimizer boundary.
+    """
 
     enable_expert_bias: bool
-    track_expert_counts: bool
+    enable_expert_token_counting: bool
     num_experts: int
 
-    def has_expert_counts(self) -> bool: ...
+    def reset_local_tokens_per_expert(self) -> None: ...
 
-    def reset_expert_counts(self) -> None: ...
-
-    def get_expert_counts(self) -> torch.Tensor: ...
+    def get_local_tokens_per_expert(self) -> torch.Tensor: ...
 
     def update_expert_bias(
-        self, counts: torch.Tensor | None, rate: float, zero_mean: bool
+        self,
+        token_counts_per_expert: torch.Tensor | None,
+        rate: float,
+        zero_mean: bool,
     ) -> None: ...
 
 
@@ -76,18 +82,21 @@ class ExpertBiasController:
         if not enabled:
             self._pending = False
         for router in self._routers:
-            router.track_expert_counts = enabled and self._rate > 0
+            router.enable_expert_token_counting = (
+                enabled and self._rate > 0
+            )
             if not enabled:
-                router.reset_expert_counts()
+                router.reset_local_tokens_per_expert()
 
-    def _on_forward(self, model: nn.Module, inputs: tuple, output: Any) -> None:
-        # Keep a rank-local flag so an empty rank can join the same global
-        # reduction as ranks that routed tokens.
-        if self._enabled and model.training and torch.is_grad_enabled():
+    def _on_forward(self, *_args: Any) -> None:
+        # TorchTurbo runs post-training SFT/RL, so a grad-enabled forward is a
+        # training forward. Keep a rank-local flag so an empty rank can join
+        # the same global reduction as ranks that routed tokens.
+        if self._enabled and torch.is_grad_enabled():
             self._pending = True
 
     @torch.no_grad()
-    def finalize(
+    def apply_global_token_feedback(
         self,
         optimizer: torch.optim.Optimizer | None = None,
         args: tuple = (),
@@ -100,7 +109,7 @@ class ExpertBiasController:
         # Append the pending flag to the count vector so distributed ranks use
         # one collective at this optimizer boundary.  The flag is summed rather
         # than max-reduced because only its zero/non-zero state is needed.
-        totals = torch.cat([router.get_expert_counts() for router in self._routers])
+        totals = torch.cat([router.get_local_tokens_per_expert() for router in self._routers])
         if self._collectives is not None:
             pending = totals.new_tensor([int(self._pending)])
             payload = torch.cat((totals, pending))
@@ -113,7 +122,7 @@ class ExpertBiasController:
         if not has_pending:
             self._pending = False
             for router in self._routers:
-                router.reset_expert_counts()
+                router.reset_local_tokens_per_expert()
             return
 
         counts = None
@@ -138,20 +147,19 @@ def install_expert_bias(
     zero_mean: bool,
     collectives: ExpertBiasCollectives | None = None,
 ) -> ExpertBiasController | None:
-    """Install the shared finalizer on the model and logical optimizer step."""
+    """Install the shared expert-bias update on the model and optimizer."""
     routers = tuple(
         module
         for module in model.modules()
         if getattr(module, "enable_expert_bias", False)
-        and callable(getattr(module, "get_expert_counts", None))
-        and callable(getattr(module, "has_expert_counts", None))
-        and callable(getattr(module, "reset_expert_counts", None))
+        and callable(getattr(module, "get_local_tokens_per_expert", None))
+        and callable(getattr(module, "reset_local_tokens_per_expert", None))
         and callable(getattr(module, "update_expert_bias", None))
     )
     if not update_rate and not zero_mean:
         for router in routers:
-            router.track_expert_counts = False
-            router.reset_expert_counts()
+            router.enable_expert_token_counting = False
+            router.reset_local_tokens_per_expert()
         return None
     if not routers:
         return None
@@ -162,10 +170,10 @@ def install_expert_bias(
         collectives=collectives,
     )
     # OptimizersContainer.step() delegates directly to its child optimizers.
-    # Bind the finalizer to one child so mixed Muon/AdamW updates happen once
+    # Bind the update to one child so mixed Muon/AdamW updates happen once
     # per logical step rather than once per child optimizer.
     children = tuple(getattr(optimizer, "optimizers", ()))
     target = children[0] if children else optimizer
     model.register_forward_hook(controller._on_forward)
-    target.register_step_pre_hook(controller.finalize)
+    target.register_step_pre_hook(controller.apply_global_token_feedback)
     return controller

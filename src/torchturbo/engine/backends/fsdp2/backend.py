@@ -1475,7 +1475,7 @@ class FSDP2Backend(BaseBackend):
                 sp_size=self._sp_size,
                 device=self.device,
             )
-        expert_bias = None
+        expert_bias_controller = None
         if model is not None:
             from torchturbo.engine.optimizers.expert_bias import (
                 install_expert_bias,
@@ -1483,7 +1483,7 @@ class FSDP2Backend(BaseBackend):
 
             moe = self.config.moe
             collectives = self.get_expert_bias_collectives()
-            expert_bias = install_expert_bias(
+            expert_bias_controller = install_expert_bias(
                 model,
                 optimizer,
                 update_rate=moe.expert_bias_update_rate,
@@ -1494,7 +1494,7 @@ class FSDP2Backend(BaseBackend):
             optimizer,
             self.device_runtime,
             qk_clip_controller,
-            expert_bias,
+            expert_bias_controller=expert_bias_controller,
         )
         return optimizer
 

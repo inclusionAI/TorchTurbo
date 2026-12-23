@@ -164,7 +164,10 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         else:
             sum(y.float().square().sum() for y in expected).backward()
         # Replaying a checkpointed layer must count each valid token once.
-        torch.testing.assert_close(candidate.router.get_expert_counts(), reference.router.get_expert_counts())
+        torch.testing.assert_close(
+            candidate.router.get_local_tokens_per_expert(),
+            reference.router.get_local_tokens_per_expert(),
+        )
         for output, ref_output in zip(outputs, expected, strict=True):
             torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
         for x, ref_x in zip(inputs, ref_inputs, strict=True):

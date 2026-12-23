@@ -79,14 +79,14 @@ def test_pending_flag_is_packed_into_one_count_reduction():
     assert collectives.payloads[0][-1].item() == 1
 
 
-def test_optimizer_finalizer_accepts_backend_neutral_collectives():
+def test_optimizer_expert_bias_update_accepts_backend_neutral_collectives():
     router = _router()
     optimizer, controller = _install(router)
     assert controller is not None
     assert controller._collectives is not None
     router(torch.eye(4)[:1])
     optimizer.step()
-    assert not router.get_expert_counts().any()
+    assert not router.get_local_tokens_per_expert().any()
 
 
 @pytest.mark.parametrize("center", [False, True])
@@ -98,7 +98,7 @@ def test_accumulation_skips_padding_and_replay_and_updates_once(center):
     for _ in range(2):
         router(data, padding_mask=mask)
         router(data, padding_mask=mask, accumulate_tokens_per_expert=False)
-    torch.testing.assert_close(router.get_expert_counts(), torch.tensor([2., 0., 0., 0.]))
+    torch.testing.assert_close(router.get_local_tokens_per_expert(), torch.tensor([2., 0., 0., 0.]))
     assert not router.expert_bias.any()
     expected = torch.tensor([-1e-4, 1e-4, 1e-4, 1e-4])
     if center:
@@ -141,13 +141,18 @@ def test_no_biased_routers_register_no_hooks():
 def test_dcp_initialization_eval_and_suspension_preserve_bias(rate):
     router = _router()
     optimizer, controller = _install(router, rate)
-    memory = OptimizerMemoryController(optimizer, CpuRuntime(), expert_bias=controller)
+    memory = OptimizerMemoryController(
+        optimizer,
+        CpuRuntime(),
+        expert_bias_controller=controller,
+    )
     initial = torch.arange(4, dtype=torch.float32)
     router.expert_bias.copy_(initial)
     with patch.object(dist, "all_reduce") as reduce:
         get_optimizer_state_dict(router, optimizer)
         router.eval()
-        router(torch.eye(4))
+        with torch.no_grad():
+            router(torch.eye(4))
         router.train()
         with torch.no_grad():
             router(torch.eye(4))
@@ -233,12 +238,13 @@ def _distributed_step(rank, path):
             assert not model.router.expert_bias.any()
             with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
                 optimizer.step()
-            reductions = [call for call in reduce.call_args_list if call.args[0].shape == (6,)]
+            reductions = [call for call in reduce.call_args_list if call.args[0].shape == (7,)]
             assert len(reductions) == 1
+            assert reductions[0].args[0][-1].item() == 1
             assert reductions[0].kwargs["group"] is engine.backend._world_mesh.get_group()
             expected = torch.tensor([-1e-4, -1e-4, 1e-4, 1e-4])
             torch.testing.assert_close(model.router.expert_bias, expected, rtol=0, atol=1e-9)
-            assert not model.router.get_expert_counts().any()
+            assert not model.router.get_local_tokens_per_expert().any()
             assert not model.other.expert_bias.any()
     finally:
         dist.destroy_process_group()
