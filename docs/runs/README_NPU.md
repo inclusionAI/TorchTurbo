@@ -38,6 +38,7 @@ Model preparation guides and training examples:
 | Bailing-MoE-V3 | [Model Preparation](bailing_v3/README_NPU.md#model-preparation) | Text SFT (full), Text DPO, PT | Text SFT (full), Text DPO, PT |
 | Qwen3.5-MoE | [Model Preparation](qwen3_5_moe/README_NPU.md#model-preparation) | Text SFT (full) | Multimodal SFT (full), Text DPO |
 | GLM-5.3 | [Model Preparation](glm5_3/README_NPU.md#model-preparation) | Text SFT (full, LoRA) | Text SFT (LoRA) |
+| DeepSeek V4.1 | [Model Preparation](deepseek_v41/README_NPU.md#model-preparation) | Text SFT (full) | |
 
 ## Preparing the Dataset
 
@@ -273,6 +274,7 @@ Follow the model-specific examples below to install the dependencies and launch 
 | Bailing-MoE-V3 | [Training Examples](bailing_v3/README_NPU.md#training-examples) |
 | Qwen3.5-MoE | [Training Examples](qwen3_5_moe/README_NPU.md#training-examples) |
 | GLM-5.3 | [Training Examples](glm5_3/README_NPU.md#training-examples) |
+| DeepSeek V4.1 | [Training Examples](deepseek_v41/README_NPU.md#training-examples) |
 
 ### Basic Variables
 

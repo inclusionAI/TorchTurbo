@@ -18,10 +18,10 @@ from ...registry import register_op
 class NpuFusedSwiGLU(OpImpl):
     def available(self) -> bool:
         try:
-            import torch_npu  # noqa: F401
+            from torch_npu import npu_swiglu
         except ImportError:
             return False
-        return True
+        return callable(npu_swiglu)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         import torch_npu

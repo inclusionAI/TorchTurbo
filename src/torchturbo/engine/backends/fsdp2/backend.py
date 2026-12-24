@@ -1832,6 +1832,22 @@ class FSDP2Backend(BaseBackend):
                 total_loss = (
                     total_loss + dspark_loss * self.config.dspark.loss_scaling_factor
                 )
+        auxiliary_sum = getattr(outputs, "sft_auxiliary_loss_sum", None)
+        if auxiliary_sum is not None:
+            if not isinstance(auxiliary_sum, torch.Tensor) or auxiliary_sum.ndim != 0:
+                raise ValueError("sft_auxiliary_loss_sum must be a scalar tensor")
+            _, normalizers, _ = self._prepare_loss_labels(
+                [auxiliary_sum],
+                labels,
+                sp_size=sp_size,
+                sp_group=sp_group,
+                sp_rank=sp_rank,
+                num_items_in_batch=num_items_in_batch,
+                cu_seq_lens=inputs.get("cu_seq_lens_q"),
+            )
+            auxiliary_loss = auxiliary_sum / normalizers[0]
+            total_loss = total_loss + auxiliary_loss
+            outputs.sft_auxiliary_loss_sum = None
         mtp_losses = component_losses[1:]
 
         if self.config.mtp.log_loss:
