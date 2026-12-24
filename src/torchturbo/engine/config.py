@@ -502,6 +502,8 @@ class MoEConfig:
 
     aux_loss_coeff: float = 0.0
     z_loss_coeff: float = 0.0
+    z_loss_normalization: str = "routed_tokens"
+    """Denominator for router z-loss gradients."""
     token_dispatcher: str = "alltoall"
     """Expert token dispatcher type: alltoall or flex."""
     virtual_expert_load_balance: bool = False
@@ -512,6 +514,14 @@ class MoEConfig:
     """Center each router's expert bias after the feedback update."""
 
     def __post_init__(self) -> None:
+        self.aux_loss_coeff = float(self.aux_loss_coeff)
+        self.z_loss_coeff = float(self.z_loss_coeff)
+        self.z_loss_normalization = str(self.z_loss_normalization).lower()
+        if self.z_loss_normalization not in {"routed_tokens", "supervised_tokens"}:
+            raise ValueError(
+                "moe.z_loss_normalization must be 'routed_tokens' or "
+                "'supervised_tokens'."
+            )
         self.expert_bias_update_rate = float(self.expert_bias_update_rate)
         if (
             not math.isfinite(self.expert_bias_update_rate)
@@ -536,6 +546,14 @@ class MoEConfig:
                 "moe.virtual_expert_load_balance requires "
                 "moe.token_dispatcher='flex'."
             )
+
+    @property
+    def requires_supervised_token_count(self) -> bool:
+        """Whether z-loss needs the optimizer-step supervised-token count."""
+        return (
+            self.z_loss_coeff != 0.0
+            and self.z_loss_normalization == "supervised_tokens"
+        )
 
 
 @dataclass
@@ -1392,6 +1410,7 @@ def _build_moe_config(fields: Mapping[str, Any]) -> MoEConfig:
     return MoEConfig(
         aux_loss_coeff=float(moe_d.get("aux_loss_coeff", 0.0)),
         z_loss_coeff=float(moe_d.get("z_loss_coeff", 0.0)),
+        z_loss_normalization=moe_d.get("z_loss_normalization", "routed_tokens"),
         token_dispatcher=moe_d.get("token_dispatcher", "alltoall"),
         virtual_expert_load_balance=string_to_bool(
             moe_d.get("virtual_expert_load_balance", False)
