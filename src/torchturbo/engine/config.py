@@ -26,12 +26,11 @@ from typing import Any, Literal, get_args, get_type_hints
 
 from omegaconf import OmegaConf
 
-from .dp_rebalance import DPRebalanceConfig
-
 from ..logging import get_logger
 from ..ops.base import OpPolicy
 from ..runtime.numa import NumaBindingConfig
 from .args import TorchTurboArgs, get_arg_specs, string_to_bool
+from .dp_rebalance import DPRebalanceConfig
 
 logger = get_logger(__name__)
 
@@ -715,7 +714,7 @@ class EngineConfig:
     """MFU/HFU reporting settings."""
 
     dp_rebalance: DPRebalanceConfig = field(default_factory=DPRebalanceConfig)
-    """Attention-aware DP rebalance settings for packed datasets."""
+    """DP rebalance settings for packed datasets."""
 
     gbs: int | None = None
     """Global batch size in micro-batch units (``--tt_gbs``). When set, the
@@ -882,7 +881,7 @@ class EngineConfig:
         # MFU/HFU reporting
         mfu_config = cls._parse_mfu_config(d.get("mfu", {}))
 
-        # Attention-aware DP rebalance for packed datasets
+        # DP rebalance for packed datasets
         dp_rebalance_config = DPRebalanceConfig.from_value(d.get("dp_rebalance"))
 
         # Extra

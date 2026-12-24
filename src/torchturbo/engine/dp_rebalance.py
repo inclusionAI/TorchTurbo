@@ -1,4 +1,4 @@
-"""Attention-aware per-step DP rebalance for packed datasets."""
+"""FLOPs-aware DP rebalance for packed datasets."""
 
 from __future__ import annotations
 
@@ -9,18 +9,20 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from torch.utils.data import ConcatDataset, Subset
+from transformers.configuration_utils import PretrainedConfig
 
 from ..logging import get_logger
 from .args import string_to_bool
 
+if TYPE_CHECKING:
+    from .metrics.flops import BaseModelFlops
+
 logger = get_logger(__name__)
 
 __all__ = ["DPRebalanceConfig", "DPRebalancePolicy", "DPRebalancePlanner"]
-
-_COST_MODELS = ("linear", "quadratic", "hybrid")
 
 
 # ---------------------------------------------------------------------------
@@ -30,44 +32,13 @@ _COST_MODELS = ("linear", "quadratic", "hybrid")
 
 @dataclass
 class DPRebalanceConfig:
-    """Configuration for attention-cost-aware DP rebalance.
-
-    ``cost_model`` must name one of ``"linear"``, ``"quadratic"`` (default),
-    or ``"hybrid"``.
-    """
+    """Configuration for DP rebalance on packed datasets."""
 
     enabled: bool = False
-    cost_model: str = "quadratic"
-    alpha: float = 1.0
-    beta: float = 0.0
-    gamma: float = 0.0
-    capacity_margin: int = 1024
+    """Enable FLOPs-aware DP rebalancing across DP ranks."""
 
     def __post_init__(self) -> None:
         self.enabled = string_to_bool(self.enabled)
-        cost_model = str(self.cost_model or "").strip().lower()
-        if cost_model not in _COST_MODELS:
-            raise ValueError(
-                f"dp_rebalance.cost_model is required and must be one of "
-                f"{_COST_MODELS}, got {self.cost_model!r}."
-            )
-        self.cost_model = cost_model
-        self.capacity_margin = self._parse_nonnegative_int(
-            self.capacity_margin, "capacity_margin"
-        )
-        self.alpha = self._parse_weight(self.alpha, "alpha", 1.0)
-        self.beta = self._parse_weight(self.beta, "beta", 0.0)
-        self.gamma = self._parse_weight(self.gamma, "gamma", 0.0)
-        if (
-            self.cost_model == "hybrid"
-            and self.alpha == 0.0
-            and self.beta == 0.0
-            and self.gamma == 0.0
-        ):
-            raise ValueError(
-                "dp_rebalance hybrid cost_model requires at least one positive "
-                "weight among alpha, beta, and gamma."
-            )
 
     @classmethod
     def from_value(cls, value: Any) -> DPRebalanceConfig:
@@ -79,26 +50,6 @@ class DPRebalanceConfig:
         if isinstance(value, Mapping):
             return cls(**dict(value))
         raise TypeError("dp_rebalance must be a dict or DPRebalanceConfig.")
-
-    @staticmethod
-    def _parse_nonnegative_int(value: Any, name: str) -> int:
-        if isinstance(value, bool) or value is None:
-            raise ValueError(f"dp_rebalance.{name} must be a non-negative integer, got {value!r}.")
-        parsed = int(value)
-        if parsed < 0:
-            raise ValueError(f"dp_rebalance.{name} must be >= 0, got {parsed}.")
-        return parsed
-
-    @staticmethod
-    def _parse_weight(value: Any, name: str, default: float) -> float:
-        if value is None:
-            return default
-        if isinstance(value, bool):
-            raise ValueError(f"dp_rebalance.{name} must be a finite number >= 0, got {value!r}.")
-        parsed = float(value)
-        if not math.isfinite(parsed) or parsed < 0.0:
-            raise ValueError(f"dp_rebalance.{name} must be a finite number >= 0, got {parsed!r}.")
-        return parsed
 
 
 class DPRebalancePolicy(str, Enum):
@@ -115,17 +66,17 @@ class DPRebalancePolicy(str, Enum):
 
 
 class DPRebalancePlanner:
-    """Attention-aware per-epoch DP rebalance planner for packed datasets.
+    """FLOPs-aware per-epoch DP rebalance planner for packed datasets.
 
-    Inspects the dataset once at construction time and resolves a
-    :class:`DPRebalancePolicy`:
+    Inspects the dataset once at construction time using the model's
+    :class:`BaseModelFlops` recipe and resolves a :class:`DPRebalancePolicy`:
 
     - ``NONE``: ``dp_size == 1`` (single DP group; passthrough).
-    - ``REPACK``: indexed packed dataset with source-row lengths under
-      ``drop_last=True`` and ``allow_repack=True`` (re-packs segments per step
-      window on a shallow dataset copy, then reassigns packs across DP ranks).
-    - ``REASSIGN``: packed dataset that cannot be repacked in place (whole-pack
-      LPT reassignment across DP ranks).
+    - ``REPACK``: in-step segment repacking on a shallow dataset copy,
+      followed by cross-DP assignment (indexed packed datasets with
+      ``drop_last=True`` and ``allow_repack=True``).
+    - ``REASSIGN``: whole-pack reassignment across DP ranks without
+      mutating the dataset.
     """
 
     def __init__(
@@ -133,6 +84,8 @@ class DPRebalancePlanner:
         config: DPRebalanceConfig,
         dataset: Any,
         *,
+        flops_cls: type[BaseModelFlops],
+        model_config: PretrainedConfig,
         dp_size: int,
         batch_size: int,
         rank_block: int,
@@ -151,7 +104,7 @@ class DPRebalancePlanner:
         self._rank_block = int(rank_block)
         self._dataset = dataset
         self._policy = DPRebalancePolicy.NONE
-        self._scorer: _CostScorer | None = None
+        self._scorer: _FlopsScorer | None = None
         self._base_scores: tuple[float, ...] = ()
         self._repacker: _WindowRepacker | None = None
 
@@ -170,14 +123,13 @@ class DPRebalancePlanner:
                 f"(rank_block={self._rank_block}, batch_size={self._batch_size})."
             )
 
-        self._scorer = _CostScorer(config)
+        self._scorer = _FlopsScorer(flops_cls, model_config)
         meta = _DatasetInspector.inspect(dataset, self._scorer)
         self._base_scores = meta.pack_scores
 
         self._policy = self._resolve_policy(
             dataset,
             meta,
-            config=config,
             drop_last=drop_last,
             allow_repack=allow_repack,
         )
@@ -189,14 +141,14 @@ class DPRebalancePlanner:
 
     @property
     def dataset(self) -> Any:
-        """Dataset passed to the sampler and dataloader (shallow copy under ``REPACK``)."""
+        """Dataset view matching planned indices (shallow copy under ``REPACK``)."""
         return self._dataset
 
     def plan_epoch(self, streams: Sequence[Sequence[int]]) -> list[list[int]]:
-        """Plan one full epoch across all DP streams.
+        """Rebalance one epoch of DP index streams of shape ``[dp_size][num_samples]``.
 
-        Resets repacked pack indices before planning so multi-epoch fallbacks
-        never observe stale packs from a previous epoch.
+        Schedules each optimizer-step window independently. Under ``REPACK``,
+        resets repacked dataset indices before planning the new epoch.
         """
         if len(streams) != self._dp_size:
             raise ValueError(
@@ -223,6 +175,7 @@ class DPRebalancePlanner:
         before_max = 1.0
         after_max = 1.0
         planned_streams: list[list[int]] = [[] for _ in range(self._dp_size)]
+
         for offset in range(0, num_samples, self._rank_block):
             blocks = [
                 stream[offset : offset + self._rank_block] for stream in streams
@@ -247,10 +200,13 @@ class DPRebalancePlanner:
         before_avg = before_sum / microsteps if microsteps else 1.0
         after_avg = after_sum / microsteps if microsteps else 1.0
         elapsed_ms = (time.perf_counter() - start) * 1000.0
+        assert self._scorer is not None
         logger.info_rank0(
-            "TorchTurbo dp rebalance epoch planned (policy=%s, windows=%d, time=%.1fms): "
-            "imbalance(max/mean) %.2fx -> %.2fx (max %.2fx -> %.2fx)",
+            "TorchTurbo dp rebalance epoch planned (policy=%s, scorer=%s, "
+            "steps=%d, time=%.1fms): "
+            "imbalance(max/mean) %.3fx -> %.3fx (max %.3fx -> %.3fx)",
             self._policy.value,
+            self._scorer.name,
             num_samples // self._rank_block,
             elapsed_ms,
             before_avg,
@@ -267,34 +223,39 @@ class DPRebalancePlanner:
         dataset: Any,
         meta: _PackedDatasetMeta,
         *,
-        config: DPRebalanceConfig,
         drop_last: bool,
         allow_repack: bool,
     ) -> DPRebalancePolicy:
+        assert self._scorer is not None
+        ga = self._rank_block // self._batch_size
         if meta.pack_index is not None and drop_last and allow_repack:
-            capacity = meta.pack_index.capacity + config.capacity_margin
-            self._repacker = _WindowRepacker(dataset, meta.pack_index, capacity)
+            self._repacker = _WindowRepacker(
+                dataset,
+                meta.pack_index,
+                dp_size=self._dp_size,
+                ga=ga,
+            )
             self._dataset = self._repacker.dataset
             logger.info_rank0(
                 "TorchTurbo dp rebalance enabled: policy=repack "
-                "(dataset=%s cost_model=%s items=%d dp_size=%d rank_block=%d "
-                "batch_size=%d capacity_margin=%d)",
+                "(dataset=%s scorer=%s items=%d dp_size=%d rank_block=%d "
+                "batch_size=%d capacity=%d)",
                 meta.kind,
-                config.cost_model,
+                self._scorer.name,
                 len(meta.pack_scores),
                 self._dp_size,
                 self._rank_block,
                 self._batch_size,
-                config.capacity_margin,
+                meta.pack_index.capacity,
             )
             return DPRebalancePolicy.REPACK
 
         logger.info_rank0(
             "TorchTurbo dp rebalance enabled: policy=reassign "
-            "(dataset=%s cost_model=%s items=%d dp_size=%d rank_block=%d "
+            "(dataset=%s scorer=%s items=%d dp_size=%d rank_block=%d "
             "batch_size=%d drop_last=%s allow_repack=%s)",
             meta.kind,
-            config.cost_model,
+            self._scorer.name,
             len(meta.pack_scores),
             self._dp_size,
             self._rank_block,
@@ -421,26 +382,57 @@ class DPRebalancePlanner:
 
 
 # ---------------------------------------------------------------------------
-# Scoring, dataset inspection, and in-step repacking
+# FLOPs scoring, dataset inspection, and in-step repacking
 # ---------------------------------------------------------------------------
 
 
-class _CostScorer:
-    """Additive per-segment cost scorer for ``linear``, ``quadratic``, and ``hybrid``."""
+class _FlopsScorer:
+    """Additive per-segment forward-FLOP scorer backed by ``BaseModelFlops``."""
 
-    def __init__(self, config: DPRebalanceConfig) -> None:
-        self._name = config.cost_model
-        self._alpha = config.alpha
-        self._beta = config.beta
-        self._gamma = config.gamma
+    def __init__(
+        self,
+        flops_cls: type[BaseModelFlops],
+        model_config: PretrainedConfig,
+    ) -> None:
+        from .metrics.flops import BaseModelFlops, ComputeProfile
+
+        if not (isinstance(flops_cls, type) and issubclass(flops_cls, BaseModelFlops)):
+            raise TypeError(
+                f"flops_cls must be a BaseModelFlops subclass, got {flops_cls!r}."
+            )
+        if not isinstance(model_config, PretrainedConfig):
+            raise TypeError(
+                "model_config must be a PretrainedConfig, "
+                f"got {type(model_config).__name__}."
+            )
+        self._flops_cls = flops_cls
+        self._compute_profile_cls = ComputeProfile
+        self._model_config = model_config
+        self._cache: dict[int, float] = {}
+
+    @property
+    def name(self) -> str:
+        return self._flops_cls.__name__
 
     def score_segment(self, length: int) -> float:
-        size = float(length)
-        if self._name == "linear":
-            return size
-        if self._name == "quadratic":
-            return size * size
-        return self._alpha * (size * size) + self._beta * size + self._gamma
+        cached = self._cache.get(length)
+        if cached is not None:
+            return cached
+        profile = self._compute_profile_cls(
+            batch_size=1, seq_length=length, seq_segments=[length]
+        )
+        total = float(
+            sum(
+                comp.fwd_flops
+                for comp in self._flops_cls(self._model_config, profile).components()
+            )
+        )
+        if not math.isfinite(total) or total <= 0.0:
+            raise ValueError(
+                f"{self.name} produced invalid FLOPs ({total}) for segment length {length}."
+            )
+        self._cache[length] = total
+        return total
 
 
 @dataclass(frozen=True)
@@ -465,7 +457,7 @@ class _DatasetInspector:
     """Structural inspector for packed datasets."""
 
     @classmethod
-    def inspect(cls, dataset: Any, scorer: _CostScorer) -> _PackedDatasetMeta:
+    def inspect(cls, dataset: Any, scorer: _FlopsScorer) -> _PackedDatasetMeta:
         if isinstance(dataset, ConcatDataset):
             scores: list[float] = []
             for child in dataset.datasets:
@@ -509,26 +501,31 @@ class _DatasetInspector:
 
     @classmethod
     def _extract_source_lengths(cls, dataset: Any) -> list[int] | None:
+        """Unwrap nested ``.dataset`` wrappers (e.g. ``LazyLLMDataset``) to read ``lengths``."""
         source = getattr(dataset, "dataset", None)
-        if source is None:
-            return None
-        raw = None
-        if isinstance(source, Mapping):
-            raw = source.get("lengths")
-        elif hasattr(source, "column_names"):
-            if "lengths" in source.column_names:
-                raw = source["lengths"]
-        elif hasattr(source, "features") and isinstance(source.features, Mapping):
-            if "lengths" in source.features:
-                raw = source["lengths"]
-        elif hasattr(source, "lengths"):
-            raw = source.lengths
-        if raw is None:
-            return None
-        return [cls._normalize_length(entry) for entry in raw]
+        seen: set[int] = set()
+        while source is not None and id(source) not in seen:
+            seen.add(id(source))
+            raw = None
+            if isinstance(source, Mapping):
+                raw = source.get("lengths")
+            elif hasattr(source, "column_names"):
+                if "lengths" in source.column_names:
+                    raw = source["lengths"]
+            elif hasattr(source, "features") and isinstance(source.features, Mapping):
+                if "lengths" in source.features:
+                    raw = source["lengths"]
+            elif hasattr(source, "lengths"):
+                raw = source.lengths
+            if raw is not None:
+                return [cls._normalize_length(entry) for entry in raw]
+            source = getattr(source, "dataset", None)
+        return None
 
     @classmethod
-    def _inspect_indexed(cls, dataset: Any, scorer: _CostScorer) -> _PackedDatasetMeta:
+    def _inspect_indexed(
+        cls, dataset: Any, scorer: _FlopsScorer
+    ) -> _PackedDatasetMeta:
         packed_idx = dataset.packed_idx
         if len(packed_idx) != len(dataset):
             raise ValueError(
@@ -547,69 +544,53 @@ class _DatasetInspector:
             )
 
         source_lengths = cls._extract_source_lengths(dataset)
-        if source_lengths is not None:
-            packs: list[list[int]] = []
-            scores: list[float] = []
-            seen: set[int] = set()
-            num_rows = len(source_lengths)
-            for pack_idx, raw_pack in enumerate(packed_idx):
-                if not raw_pack:
-                    raise ValueError(f"Empty pack at index {pack_idx}.")
-                members: list[int] = []
-                pack_score = 0.0
-                for raw_row in raw_pack:
-                    row = int(raw_row)
-                    if row < 0 or row >= num_rows:
-                        raise ValueError(
-                            f"Source row index {row} in pack {pack_idx} is out of "
-                            f"range [0, {num_rows})."
-                        )
-                    size = source_lengths[row]
-                    if size <= 0:
-                        raise ValueError(
-                            f"Source row {row} must have positive length, got {size}."
-                        )
-                    if row in seen:
-                        raise ValueError(
-                            f"Duplicate source row reference {row} in packed_idx."
-                        )
-                    seen.add(row)
-                    members.append(row)
-                    pack_score += scorer.score_segment(size)
-                packs.append(members)
-                scores.append(pack_score)
-            return _PackedDatasetMeta(
-                kind="indexed",
-                pack_scores=tuple(scores),
-                pack_index=_PackIndex(
-                    packs=packs, lengths=source_lengths, capacity=capacity
-                ),
+        if source_lengths is None:
+            raise ValueError(
+                "Indexed packed dataset is missing per-sample source lengths "
+                "(expected a 'lengths' column or attribute on dataset.dataset)."
             )
 
-        if not isinstance(packed_length, (list, tuple)) or len(packed_length) != len(
-            packed_idx
-        ):
-            raise ValueError(
-                "Indexed packed dataset without source lengths must provide a "
-                "packed_length sequence matching packed_idx."
-            )
-        scores = []
-        for pack_idx, (raw_pack, raw_len) in enumerate(zip(packed_idx, packed_length)):
+        packs: list[list[int]] = []
+        scores: list[float] = []
+        seen: set[int] = set()
+        num_rows = len(source_lengths)
+        for pack_idx, raw_pack in enumerate(packed_idx):
             if not raw_pack:
                 raise ValueError(f"Empty pack at index {pack_idx}.")
-            length = int(raw_len)
-            if length <= 0:
-                raise ValueError(
-                    f"packed_length[{pack_idx}] must be positive, got {length}."
-                )
-            scores.append(scorer.score_segment(length))
+            members: list[int] = []
+            pack_score = 0.0
+            for raw_row in raw_pack:
+                row = int(raw_row)
+                if row < 0 or row >= num_rows:
+                    raise ValueError(
+                        f"Source row index {row} in pack {pack_idx} is out of "
+                        f"range [0, {num_rows})."
+                    )
+                size = source_lengths[row]
+                if size <= 0:
+                    raise ValueError(
+                        f"Source row {row} must have positive length, got {size}."
+                    )
+                if row in seen:
+                    raise ValueError(
+                        f"Duplicate source row reference {row} in packed_idx."
+                    )
+                seen.add(row)
+                members.append(row)
+                pack_score += scorer.score_segment(size)
+            packs.append(members)
+            scores.append(pack_score)
         return _PackedDatasetMeta(
-            kind="indexed_no_source_lengths", pack_scores=tuple(scores)
+            kind="indexed",
+            pack_scores=tuple(scores),
+            pack_index=_PackIndex(
+                packs=packs, lengths=source_lengths, capacity=capacity
+            ),
         )
 
     @classmethod
     def _inspect_materialized(
-        cls, dataset: Any, scorer: _CostScorer
+        cls, dataset: Any, scorer: _FlopsScorer
     ) -> _PackedDatasetMeta:
         boundary_params = dataset["packing_params"]
         if len(boundary_params) != len(dataset):
@@ -669,23 +650,34 @@ _BinItem = tuple[int, int, float]  # (segment_id, token_length, cost)
 
 
 class _WindowRepacker:
-    """Shallow dataset copy for per-window repacking."""
+    """In-step segment repacker operating on a shallow dataset copy.
+
+    Re-packs each step window into fixed-count bins via microstep-tiered LPT,
+    trying ``packing_length`` first and escalating through bounded proportional
+    slacks (up to 1%) when needed for tightly packed windows.
+    """
+
+    _SLACK_RATIOS: tuple[float, ...] = (0.0, 0.001, 0.0025, 0.005, 0.01)
+    _EQUALIZE_TOLERANCES: tuple[float, ...] = (0.0, 0.005, 0.01, 0.02, 0.04)
 
     def __init__(
         self,
         dataset: Any,
         pack_index: _PackIndex,
-        capacity: int,
+        *,
+        dp_size: int,
+        ga: int,
     ) -> None:
         self._dataset = copy.copy(dataset)
         self._original_packs = [list(pack) for pack in pack_index.packs]
         self._lengths = [int(length) for length in pack_index.lengths]
-        self._capacity = int(capacity)
+        self._capacity = int(pack_index.capacity)
+        self._dp_size = int(dp_size)
+        self._ga = int(ga)
         self._has_packed_length = isinstance(
             getattr(dataset, "packed_length", None), (list, tuple)
         )
-        if getattr(dataset, "packing_length", None) is not None:
-            self._dataset.packing_length = self._capacity
+        self._has_packing_length = getattr(dataset, "packing_length", None) is not None
         self.reset()
 
     @property
@@ -693,15 +685,17 @@ class _WindowRepacker:
         return self._dataset
 
     def reset(self) -> None:
-        """Restore the shallow copy's full pack index to the original packing."""
+        """Restore the shallow copy's pack index and length metadata to the original dataset."""
         self._dataset.packed_idx = [list(pack) for pack in self._original_packs]
         if self._has_packed_length:
             self._dataset.packed_length = [
                 sum(self._lengths[seg] for seg in pack) for pack in self._original_packs
             ]
+        if self._has_packing_length:
+            self._dataset.packing_length = self._capacity
 
     def current_scores(
-        self, indices: Sequence[int], scorer: _CostScorer
+        self, indices: Sequence[int], scorer: _FlopsScorer
     ) -> dict[int, float]:
         """Score the currently committed packs for ``indices``."""
         packed_idx = self._dataset.packed_idx
@@ -715,15 +709,16 @@ class _WindowRepacker:
     def propose(
         self,
         indices: Sequence[int],
-        scorer: _CostScorer,
+        scorer: _FlopsScorer,
     ) -> _RepackProposal | None:
         """Compute a candidate repacking for ``indices`` without mutating the dataset."""
         if len(set(indices)) != len(indices):
             raise ValueError("Step window repeats a pack index during repacking.")
 
+        ordered_indices = sorted(indices)
         items: list[_BinItem] = []
         seen: set[int] = set()
-        for index in indices:
+        for index in ordered_indices:
             for segment in self._original_packs[index]:
                 if segment in seen:
                     raise ValueError(
@@ -733,15 +728,21 @@ class _WindowRepacker:
                 size = self._lengths[segment]
                 items.append((segment, size, scorer.score_segment(size)))
 
-        bins = self._pack_items(items, len(indices), self._capacity)
+        bins = self._pack_with_minimal_slack(
+            items,
+            len(ordered_indices),
+            self._capacity,
+            dp_size=self._dp_size,
+            ga=self._ga,
+        )
         if bins is None:
             total = sum(size for _, size, _ in items)
-            budget = len(indices) * self._capacity
+            budget = len(ordered_indices) * self._capacity
             max_seg = max((size for _, size, _ in items), default=0)
             logger.debug_rank0(
                 "TorchTurbo dp rebalance repack infeasible: packs=%d segments=%d "
                 "total=%d budget=%d fill=%.4f max_segment=%d",
-                len(indices),
+                len(ordered_indices),
                 len(items),
                 total,
                 budget,
@@ -753,13 +754,13 @@ class _WindowRepacker:
         updates: dict[int, list[int]] = {}
         lengths: dict[int, int] = {}
         scores: dict[int, float] = {}
-        for index, members in zip(sorted(indices), bins):
+        for index, members in zip(ordered_indices, bins):
             updates[index] = [seg for seg, _, _ in members]
             lengths[index] = sum(size for _, size, _ in members)
             scores[index] = sum(cost for _, _, cost in members)
 
         return _RepackProposal(
-            indices=tuple(indices),
+            indices=tuple(ordered_indices),
             updates=updates,
             lengths=lengths,
             scores=scores,
@@ -767,7 +768,7 @@ class _WindowRepacker:
         )
 
     def commit(self, proposal: _RepackProposal) -> None:
-        """Atomically apply a validated proposal and assert segment conservation."""
+        """Apply a proposal to the shallow dataset copy and verify segment conservation."""
         packed_idx = self._dataset.packed_idx
         for index, segments in proposal.updates.items():
             packed_idx[index] = segments
@@ -775,6 +776,10 @@ class _WindowRepacker:
             packed_length = self._dataset.packed_length
             for index, length in proposal.lengths.items():
                 packed_length[index] = length
+        if self._has_packing_length and proposal.lengths:
+            max_len = max(proposal.lengths.values())
+            if max_len > self._dataset.packing_length:
+                self._dataset.packing_length = max_len
 
         after = Counter(
             segment for index in proposal.indices for segment in packed_idx[index]
@@ -786,43 +791,139 @@ class _WindowRepacker:
                 f"missing={dict(proposal.expected_segments - after)}"
             )
 
-    # -- Fixed-count bin packing ---------------------------------------------
+    # -- Fixed-count bin packing with minimal proportional slack -------------
 
     @classmethod
-    def _pack_items(
+    def _pack_with_minimal_slack(
         cls,
         items: Sequence[_BinItem],
         pack_count: int,
         capacity: int,
+        *,
+        dp_size: int = 1,
+        ga: int = 1,
     ) -> list[list[_BinItem]] | None:
+        """Pack items into ``pack_count`` bins using the smallest feasible slack."""
         if pack_count <= 0 or capacity <= 0 or len(items) < pack_count:
             return None
-        if any(size > capacity for _, size, _ in items):
+
+        by_cost = sorted(items, key=lambda item: (-item[2], -item[1], item[0]))
+        max_seg = max(size for _, size, _ in items)
+
+        candidate_caps: list[int] = []
+        for ratio in cls._SLACK_RATIOS:
+            cap = capacity + int(round(capacity * ratio))
+            if cap not in candidate_caps and max_seg <= cap:
+                candidate_caps.append(cap)
+        if not candidate_caps:
             return None
 
-        by_cost = sorted(items, key=lambda item: (-item[2], item[0]))
+        # Prefer cost-equalized microstep-tiered LPT across bounded slacks so
+        # bins carrying an outlier segment stop filling once lighter bins in
+        # the same tier are full, spilling remaining items to later tiers.
+        if ga > 1 and dp_size * ga == pack_count:
+            for tol in cls._EQUALIZE_TOLERANCES:
+                for cap in candidate_caps:
+                    bins = cls._pack_tiered(
+                        by_cost, dp_size, ga, cap, equalize_tol=tol
+                    )
+                    if bins is not None:
+                        return cls._canonicalize_bins(bins)
+            for cap in candidate_caps:
+                bins = cls._pack_tiered(by_cost, dp_size, ga, cap)
+                if bins is not None:
+                    return cls._canonicalize_bins(bins)
 
-        # Cost-aware LPT into fixed pack_count bins.
-        bins = cls._pack_cost_aware(by_cost, pack_count, capacity)
+        for cap in candidate_caps:
+            bins = cls._pack_cost_aware(by_cost, pack_count, cap)
+            if bins is not None:
+                return cls._canonicalize_bins(bins)
+
+        max_cap = candidate_caps[-1]
+        bins = cls._pack_dynamic(by_cost, pack_count, max_cap, best_fit=False)
         if bins is not None:
             return cls._canonicalize_bins(bins)
 
-        # First-fit decreasing, splitting heavy bins if fewer than pack_count.
-        bins = cls._pack_dynamic(by_cost, pack_count, capacity, best_fit=False)
-        if bins is not None:
-            return cls._canonicalize_bins(bins)
-
-        # Best-fit decreasing by size, splitting heavy bins if fewer than pack_count.
         by_size = sorted(items, key=lambda item: (-item[1], item[0]))
-        bins = cls._pack_dynamic(by_size, pack_count, capacity, best_fit=True)
+        bins = cls._pack_dynamic(by_size, pack_count, max_cap, best_fit=True)
         if bins is not None:
             return cls._canonicalize_bins(bins)
         return None
 
     @staticmethod
+    def _pack_tiered(
+        items: Sequence[_BinItem],
+        dp_size: int,
+        ga: int,
+        capacity: int,
+        *,
+        equalize_tol: float | None = None,
+    ) -> list[list[_BinItem]] | None:
+        """Pack segments tier by tier (``ga`` microsteps x ``dp_size`` bins).
+
+        When ``equalize_tol`` is set and a tier's globally lightest bin cannot
+        fit the next segment, placing into a heavier bin that would exceed the
+        lightest bin's cost by more than ``equalize_tol`` spills to the next
+        tier instead of overloading outlier-carrying bins.
+        """
+        tiers: list[list[list[_BinItem]]] = [
+            [[] for _ in range(dp_size)] for _ in range(ga)
+        ]
+        loads = [[0] * dp_size for _ in range(ga)]
+        costs = [[0.0] * dp_size for _ in range(ga)]
+
+        for item in items:
+            _, size, cost = item
+            placed = False
+            for tier in range(ga):
+                best = -1
+                for rank in range(dp_size):
+                    if loads[tier][rank] + size > capacity:
+                        continue
+                    if best < 0 or (
+                        costs[tier][rank],
+                        loads[tier][rank],
+                        rank,
+                    ) < (
+                        costs[tier][best],
+                        loads[tier][best],
+                        best,
+                    ):
+                        best = rank
+                if best >= 0:
+                    if equalize_tol is not None and tier < ga - 1:
+                        lightest = min(
+                            range(dp_size),
+                            key=lambda rank: (
+                                costs[tier][rank],
+                                loads[tier][rank],
+                                rank,
+                            ),
+                        )
+                        if (
+                            loads[tier][lightest] + size > capacity
+                            and costs[tier][best] + cost
+                            > costs[tier][lightest] * (1.0 + equalize_tol)
+                        ):
+                            continue
+                    tiers[tier][best].append(item)
+                    loads[tier][best] += size
+                    costs[tier][best] += cost
+                    placed = True
+                    break
+            if not placed:
+                return None
+
+        flat = [members for tier in tiers for members in tier]
+        if any(not members for members in flat):
+            return None
+        return flat
+
+    @staticmethod
     def _pack_cost_aware(
         items: Sequence[_BinItem], pack_count: int, capacity: int
     ) -> list[list[_BinItem]] | None:
+        """Pack items across ``pack_count`` bins by greedy minimum-cost placement."""
         bin_tokens = [0] * pack_count
         bin_costs = [0.0] * pack_count
         bins: list[list[_BinItem]] = [[] for _ in range(pack_count)]
@@ -858,6 +959,7 @@ class _WindowRepacker:
         *,
         best_fit: bool,
     ) -> list[list[_BinItem]] | None:
+        """Pack items with FFD/BFD and split heavy bins up to ``pack_count``."""
         bins: list[list[_BinItem]] = []
         bin_tokens: list[int] = []
         bin_costs: list[float] = []

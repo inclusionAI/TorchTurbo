@@ -57,8 +57,8 @@ class DPBlockDistributedSampler(DistributedSampler):
     sampler only knows the dp info and the block size; the engine picks
     ``rank_block`` as ``ga * batch_size`` with ``tt_gbs`` (whole optimizer
     steps) or ``sp_size`` (legacy full-world sweep). An optional
-    ``rebalance_planner`` may repack and reassign microbatches across the
-    per-step DP blocks.
+    ``rebalance_planner`` can transform the per-DP-rank epoch streams via
+    ``plan_epoch(streams)`` before iteration.
     """
 
     @override
@@ -124,13 +124,13 @@ class DPBlockDistributedSampler(DistributedSampler):
 
     @override
     def set_epoch(self, epoch: int) -> None:
-        """Set the epoch and precompute planned streams before dataloader fork."""
+        """Set the epoch and prepare rank indices before workers are forked."""
         super().set_epoch(epoch)
         if self._prepared_epoch != epoch:
             self._prepare_epoch()
 
     def _indices(self) -> list[int]:
-        """Full epoch index list, deterministic across all ranks."""
+        """Return the full epoch index list, deterministic across all ranks."""
         if self.shuffle:
             g = torch.Generator()
             g.manual_seed(self.seed + self.epoch)
@@ -145,7 +145,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         return indices
 
     def _prepare_epoch(self) -> None:
-        """Plan the whole epoch so dataset mutations are visible to workers."""
+        """Build this rank's epoch indices, applying ``rebalance_planner`` if set."""
         indices = self._indices()
         if self.rebalance_planner is None:
             rank_indices = self._dp_stream(indices, self.dp_rank)
@@ -165,7 +165,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         return iter(self._prepared_rank_indices)
 
     def _dp_stream(self, indices: Sequence[int], dp_rank: int) -> list[int]:
-        """One DP rank's full epoch stream: per-step block slices, inter-mixed."""
+        """Return one DP rank's epoch index stream (shuffled when ``self.shuffle`` is True)."""
         stream = []
         for i in range(self.num_iterations):
             base = i * self.dp_size * self.rank_block + dp_rank * self.rank_block
@@ -1004,10 +1004,17 @@ class TorchTurboEngine:
         if self.config.dp_rebalance.enabled:
             from .dp_rebalance import DPRebalancePlanner
 
+            if self.model is None:
+                raise RuntimeError(
+                    "DP rebalance requires engine.model to be initialized before "
+                    "create_dataloader()."
+                )
             persistent_workers = bool(kwargs.get("persistent_workers", False))
             rebalance_planner = DPRebalancePlanner(
                 self.config.dp_rebalance,
                 dataset,
+                flops_cls=self.model.get_flops_class(),
+                model_config=self.model.config,
                 dp_size=dp_info["dp_size"],
                 batch_size=batch_size,
                 rank_block=rank_block,

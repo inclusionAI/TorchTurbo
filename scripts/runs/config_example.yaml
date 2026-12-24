@@ -165,10 +165,3 @@ engine_config:
 
   dp_rebalance:
     enabled: false
-    # linear | quadratic (default) | hybrid.
-    cost_model: quadratic
-    capacity_margin: 1024
-    # hybrid weights: alpha * sum(len^2) + beta * sum(len) + gamma * segments.
-    alpha: 1.0
-    beta: 0.0
-    gamma: 0.0
