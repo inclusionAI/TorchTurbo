@@ -188,6 +188,18 @@ class TurboTrainerMixin:
 
         return EngineMetricsCallback()
 
+    @staticmethod
+    def _make_expert_bias_callback(engine):
+        """Build the callback that updates Router feedback before each optimizer step."""
+        from transformers import TrainerCallback
+
+        class ExpertBiasCallback(TrainerCallback):
+            def on_pre_optimizer_step(self, args, state, control, **kwargs):
+                engine.update_expert_bias()
+                return control
+
+        return ExpertBiasCallback()
+
     def __init__(self, *args, **kwargs):
         # Routed plugin collator handed over by the pipeline; pop before super so
         # the swift/HF base never sees it.
@@ -216,6 +228,9 @@ class TurboTrainerMixin:
         engine = engine_registry.get_engine_or_none()
         if engine is None:
             return
+        # Router policy is initialized after the Trainer receives the prepared
+        # model, independently of optimizer construction.
+        expert_bias_controller = engine.prepare_expert_bias()
 
         # Resolve GA here (not in get_train_dataloader) so the HF/swift
         # "Running training" summary shows the SP-compensated value instead
@@ -243,6 +258,9 @@ class TurboTrainerMixin:
             self.model_accepts_loss_kwargs = True
         self._metrics_callback = self._make_engine_metrics_callback(engine)
         self.add_callback(self._metrics_callback)
+        if expert_bias_controller is not None:
+            self._expert_bias_callback = self._make_expert_bias_callback(engine)
+            self.add_callback(self._expert_bias_callback)
 
         install_clip_override(self, engine)
         install_accelerator_overrides(self, engine)
@@ -305,8 +323,12 @@ class TurboTrainerMixin:
         try:
             return super().train(*args, **kwargs)
         finally:
-            if profiling_enabled or memory_snapshot_steps is not None:
-                engine.stop_profiling()
+            try:
+                if self._dataset_plugin is not None:
+                    self._dataset_plugin.close(self.train_dataset)
+            finally:
+                if profiling_enabled or memory_snapshot_steps is not None:
+                    engine.stop_profiling()
 
     def _make_torchturbo_profiling_callback(self):
         """HF ``TrainerCallback`` that advances TorchTurbo profiling per step.

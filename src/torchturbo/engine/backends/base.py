@@ -18,7 +18,6 @@ from ..checkpoint.format import ComponentStatus
 if TYPE_CHECKING:
     from ...models.weight_converter import BaseWeightConverter
     from ..config import EngineConfig
-    from ..optimizers.expert_bias import ExpertBiasCollectives
     from ..optimizers.plan import OptimizerPlan
 
 
@@ -174,10 +173,20 @@ class BaseBackend(ABC):
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
-        *,
-        model: nn.Module | None = None,
     ) -> Optimizer:
-        """Bind step hooks to the training model and its final optimizer."""
+        """Return a validated optimizer with all plan-defined step hooks installed."""
+
+    def get_expert_bias_collectives(self) -> Any | None:
+        """Return the backend reduction used by the Engine's bias controller."""
+        moe = getattr(self.config, "moe", None)
+        if moe is not None and (
+            getattr(moe, "expert_bias_update_rate", 0.0)
+            or getattr(moe, "expert_bias_zero_mean", False)
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not provide expert-bias collectives"
+            )
+        return None
 
     def offload_optimizer(self) -> None:
         """Release prepared optimizer device resources at a cleared-gradient boundary."""
@@ -190,24 +199,6 @@ class BaseBackend(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} does not support optimizer restore"
         )
-
-    def get_expert_bias_collectives(self) -> ExpertBiasCollectives | None:
-        """Return the backend collectives used by expert-bias updates.
-
-        Expert-bias arithmetic belongs to the optimizer layer. A distributed
-        backend only supplies the group or transport on which global router
-        counts are reduced. Backends without this capability fail explicitly
-        when expert-bias feedback is configured.
-        """
-        moe = getattr(self.config, "moe", None)
-        if moe is not None and (
-            getattr(moe, "expert_bias_update_rate", 0.0)
-            or getattr(moe, "expert_bias_zero_mean", False)
-        ):
-            raise NotImplementedError(
-                f"{type(self).__name__} does not provide expert-bias collectives"
-            )
-        return None
 
     @abstractmethod
     def get_dp_info(self) -> dict[str, Any]:

@@ -177,7 +177,7 @@ class DummyBackend(BaseBackend):
     def create_checkpoint_manager(self):
         return self._checkpoint
 
-    def prepare_optimizer(self, plan, *, model):
+    def prepare_optimizer(self, plan):
         name = plan.optimizer_name
         groups = [
             group.get_optimizer_param_group()
@@ -548,8 +548,7 @@ class TestEngineSetup:
         model = TinyModel()
 
         class Backend:
-            def prepare_optimizer(self, plan, *, model):
-                assert model is engine.model
+            def prepare_optimizer(self, plan):
                 assert isinstance(plan, OptimizerClassPlan)
                 assert plan.optimizer_cls is torch.optim.AdamW
                 assert plan.optimizer_kwargs["lr"] == 0.01
@@ -592,8 +591,7 @@ class TestEngineSetup:
                 map_requests.append(model)
                 return build_model_fqn_map(model)
 
-            def prepare_optimizer(self, plan, *, model):
-                assert model is engine.model
+            def prepare_optimizer(self, plan):
                 assert isinstance(plan, MuonPlan)
                 assert dict(plan.parameter_specs) == {
                     "linear.weight": MuonParameterSpec(compute_placement=Owned())
@@ -652,8 +650,7 @@ class TestEngineSetup:
             def get_model_fqn_map(self):
                 return build_model_fqn_map(model)
 
-            def prepare_optimizer(self, plan, *, model):
-                assert model is engine.model
+            def prepare_optimizer(self, plan):
                 optimizers_by_name = {
                     name: torch.optim.Optimizer(
                         [group.get_optimizer_param_group() for group in groups],

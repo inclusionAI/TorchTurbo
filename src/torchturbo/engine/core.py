@@ -163,6 +163,8 @@ class TorchTurboEngine:
         engine = TorchTurboEngine({"backend": "fsdp2", "mixed_precision": "bf16"})
 
         # Setup
+        engine.prepare_model("/path/to/model")
+        engine.prepare_expert_bias()
         engine.prepare_optimizer(
             optimizer_cls=torch.optim.AdamW,
             lr=1e-4,
@@ -218,6 +220,7 @@ class TorchTurboEngine:
         self.model: nn.Module | None = None
         self.model_name_or_path: str | None = None
         self.optimizer: torch.optim.Optimizer | None = None
+        self.expert_bias_controller: Any = None
         self.lr_scheduler: Any = None
         self.parallel_plan: Any = None
 
@@ -620,6 +623,34 @@ class TorchTurboEngine:
         return self.backend.get_parallel_context()
 
     # ------------------------------------------------------------------
+    # Router policy
+    # ------------------------------------------------------------------
+
+    def prepare_expert_bias(self) -> Any:
+        """Prepare Expert Bias feedback for the prepared model."""
+        if self.model is None:
+            raise RuntimeError("No model prepared. Call engine.prepare_model() first.")
+        if self.expert_bias_controller is not None:
+            return self.expert_bias_controller
+
+        from .expert_bias import prepare_expert_bias_controller
+
+        moe = self.config.moe
+        get_collectives = getattr(self.backend, "get_expert_bias_collectives", None)
+        self.expert_bias_controller = prepare_expert_bias_controller(
+            self.model,
+            update_rate=moe.expert_bias_update_rate,
+            zero_mean=moe.expert_bias_zero_mean,
+            collectives=get_collectives() if get_collectives is not None else None,
+        )
+        return self.expert_bias_controller
+
+    def update_expert_bias(self) -> None:
+        """Apply Expert Bias feedback after a logical training step."""
+        if self.expert_bias_controller is not None:
+            self.expert_bias_controller.update_expert_bias()
+
+    # ------------------------------------------------------------------
     # Optimizer & LR scheduler
     # ------------------------------------------------------------------
 
@@ -687,7 +718,7 @@ class TorchTurboEngine:
                 optimizer_kwargs=kwargs,
             )
 
-        self.optimizer = self.backend.prepare_optimizer(plan, model=self.model)
+        self.optimizer = self.backend.prepare_optimizer(plan)
         logger.info_rank0(
             "Created optimizer %s from %r",
             type(self.optimizer).__name__,

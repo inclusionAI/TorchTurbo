@@ -1388,6 +1388,7 @@ class FSDP2Backend(BaseBackend):
         }
 
     def get_expert_bias_collectives(self):
+        """Provide the world reduction used by Engine-owned bias feedback."""
         moe = self.config.moe
         if not (moe.expert_bias_update_rate or moe.expert_bias_zero_mean):
             return None
@@ -1398,8 +1399,6 @@ class FSDP2Backend(BaseBackend):
     def prepare_optimizer(
         self,
         plan: OptimizerPlan,
-        *,
-        model: nn.Module | None = None,
     ) -> Optimizer:
         """Build and validate the complete optimizer, including plan-defined hooks."""
         if not isinstance(plan, OptimizerPlan):
@@ -1475,26 +1474,10 @@ class FSDP2Backend(BaseBackend):
                 sp_size=self._sp_size,
                 device=self.device,
             )
-        expert_bias_controller = None
-        if model is not None:
-            from torchturbo.engine.optimizers.expert_bias import (
-                install_expert_bias,
-            )
-
-            moe = self.config.moe
-            collectives = self.get_expert_bias_collectives()
-            expert_bias_controller = install_expert_bias(
-                model,
-                optimizer,
-                update_rate=moe.expert_bias_update_rate,
-                zero_mean=moe.expert_bias_zero_mean,
-                collectives=collectives,
-            )
         self._optimizer_memory = OptimizerMemoryController(
             optimizer,
             self.device_runtime,
             qk_clip_controller,
-            expert_bias_controller=expert_bias_controller,
         )
         return optimizer
 
