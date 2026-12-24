@@ -30,6 +30,7 @@ from ..logging import get_logger
 from ..ops.base import OpPolicy
 from ..runtime.numa import NumaBindingConfig
 from .args import TorchTurboArgs, get_arg_specs, string_to_bool
+from .dp_rebalance import DPRebalanceConfig
 
 logger = get_logger(__name__)
 
@@ -712,6 +713,9 @@ class EngineConfig:
     mfu: MfuConfig = field(default_factory=MfuConfig)
     """MFU/HFU reporting settings."""
 
+    dp_rebalance: DPRebalanceConfig = field(default_factory=DPRebalanceConfig)
+    """DP rebalance settings for packed datasets."""
+
     gbs: int | None = None
     """Global batch size in micro-batch units (``--tt_gbs``). When set, the
     engine derives ``gradient_accumulation_steps = gbs * sp_size / world_size``
@@ -750,6 +754,7 @@ class EngineConfig:
             raise TypeError("optimizer must be an OptimizerConfig or dict")
         if not isinstance(self.runtime, RuntimeConfig):
             self.runtime = RuntimeConfig(**self.runtime)
+        self.dp_rebalance = DPRebalanceConfig.from_value(self.dp_rebalance)
         if self.gbs is not None and self.gbs <= 0:
             raise ValueError(
                 f"gbs (--tt_gbs) must be a positive integer, got {self.gbs}."
@@ -876,6 +881,9 @@ class EngineConfig:
         # MFU/HFU reporting
         mfu_config = cls._parse_mfu_config(d.get("mfu", {}))
 
+        # DP rebalance for packed datasets
+        dp_rebalance_config = DPRebalanceConfig.from_value(d.get("dp_rebalance"))
+
         # Extra
         known_keys = {
             "backend",
@@ -919,6 +927,7 @@ class EngineConfig:
             "freeze_policy",
             "diffusion",
             "mfu",
+            "dp_rebalance",
             "gbs",
             "plugin_paths",
             "extra",
@@ -945,6 +954,7 @@ class EngineConfig:
             freeze_policy=freeze_policy,
             diffusion=_build_diffusion_config(d),
             mfu=mfu_config,
+            dp_rebalance=dp_rebalance_config,
             gbs=d.get("gbs"),
             plugin_paths=list(d.get("plugin_paths") or []),
             extra=extra,
@@ -1205,6 +1215,7 @@ def build_from_args(
         loss_chunk=_build_loss_chunk_config(fields),
         freeze_policy=_build_freeze_policy(fields),
         mfu=_build_mfu_config(fields),
+        dp_rebalance=DPRebalanceConfig.from_value(fields.get("dp_rebalance")),
         diffusion=_build_diffusion_config(fields),
         gbs=fields.get("gbs"),
         plugin_paths=list(tt.plugins or []),
@@ -1255,6 +1266,7 @@ def _validate_config_file(data: Mapping[str, Any], parents: tuple[str, ...] = ()
         }
     )
     allowed.update(_dataclass_config_paths(OptimizerConfig, ("optimizer",)))
+    allowed.update(_dataclass_config_paths(DPRebalanceConfig, ("dp_rebalance",)))
 
     for key, value in data.items():
         parts = (*parents, key)
