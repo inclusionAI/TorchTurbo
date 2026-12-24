@@ -199,7 +199,6 @@ class OptimizerMemoryController:
         # indices are small, so they stay on the device.
         if self.qk_clip is not None:
             self.qk_clip.set_collection(False)
-
         for optimizer in self._guarded:
             self._guards.append(optimizer.register_step_pre_hook(_reject_suspended))
             # Reject a load before any other hook can rewrite parked state.
@@ -236,7 +235,6 @@ class OptimizerMemoryController:
         self._refresh_aliases()
         if self.qk_clip is not None:
             self.qk_clip.set_collection(True)
-
         for guard in self._guards:
             guard.remove()
         self._guards = []
