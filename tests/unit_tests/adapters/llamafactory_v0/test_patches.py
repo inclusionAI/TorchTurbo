@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
@@ -95,7 +96,7 @@ def test_run_exp_validates_padding_before_engine_setup(
         patch.revert()
 
 
-def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
+def test_accelerator_patch_uses_engine_optimizer_and_model(monkeypatch):
     calls = []
 
     class Accelerator:
@@ -121,8 +122,9 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
 
     raw_optimizer = object()
     engine = SimpleNamespace(
+        model=object(),
         optimizer=raw_optimizer,
-        backend=SimpleNamespace(clip_grad_norm_=lambda *_args: None),
+        clip_grad_norm_=Mock(),
     )
     patch = AcceleratorPatch()
     patch.patch(engine)
@@ -130,8 +132,23 @@ def test_accelerator_patch_keeps_engine_optimizer_state_placement(monkeypatch):
         accelerator = Accelerator()
         assert accelerator.prepare_optimizer(raw_optimizer) is raw_optimizer
         assert calls == [(raw_optimizer, False)]
+        accelerator.clip_grad_norm_([], 1.0)
+        engine.clip_grad_norm_.assert_called_once_with([], 1.0, 2)
     finally:
         patch.revert()
+
+
+def test_engine_clip_grad_norm_delegates_to_backend():
+    from torchturbo.engine import TorchTurboEngine
+
+    engine = object.__new__(TorchTurboEngine)
+    groups = {}
+    engine.model = SimpleNamespace(get_parameter_groups=Mock(return_value=groups))
+    engine.backend = Mock()
+    norm = engine.clip_grad_norm_([], max_norm=0.5, norm_type=1.0)
+    engine.model.get_parameter_groups.assert_called_once_with()
+    engine.backend.clip_grad_norm_.assert_called_once_with(groups, 0.5, 1.0)
+    assert norm is engine.backend.clip_grad_norm_.return_value
 
 
 def test_engine_patch_routes_lf095_packed_mask_through_transformers_varlen(

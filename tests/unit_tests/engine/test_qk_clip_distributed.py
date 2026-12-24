@@ -20,7 +20,7 @@ from torch.distributed.tensor.debug import CommDebugMode
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.config import CPUOffloadMode
 from torchturbo.engine.backends.fsdp2.qk_clip import install_qk_clip
-from torchturbo.engine.config import EngineConfig, MuonOptimizerConfig, OptimizerConfig, QKClipConfig
+from torchturbo.engine.config import EngineConfig, MuonOptimizerConfig, OptimizerConfig, ParameterGroup, QKClipConfig
 from torchturbo.engine.distributed import assert_finite
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.engine.optimizers import (
@@ -444,6 +444,7 @@ def test_nonfinite_grad_norm_stops_before_optimizer_and_qk_clip(
     original_grad = module.query_weight.grad.clone()
 
     backend = FSDP2Backend.__new__(FSDP2Backend)
+    backend.config = EngineConfig()
     backend._device_runtime = CpuRuntime()
     backend._mesh = None
     backend.fsdp_config = SimpleNamespace(
@@ -452,7 +453,7 @@ def test_nonfinite_grad_norm_stops_before_optimizer_and_qk_clip(
     monkeypatch.setattr(dist, "all_reduce", lambda tensor, **kwargs: None)
 
     with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
-        backend.clip_grad_norm_(module.parameters(), max_norm=float("inf"), norm_type=norm_type)
+        backend.clip_grad_norm_({ParameterGroup.ALL: module.named_parameters()}, max_norm=float("inf"), norm_type=norm_type)
         optimizer.step()
 
     for parameter in module.parameters():
@@ -484,6 +485,7 @@ def _run_nonfinite_checks(rank: int, world_size: int, init_file: str) -> None:
                         assert_finite(value, "loss")
 
         backend = FSDP2Backend.__new__(FSDP2Backend)
+        backend.config = EngineConfig()
         backend._device_runtime = CpuRuntime()
         backend._mesh = expert_mesh
         backend.gradient_scaling_factor = 1.0 / world_size
@@ -507,7 +509,11 @@ def _run_nonfinite_checks(rank: int, world_size: int, init_file: str) -> None:
                         if layout == "empty" and rank == 0:
                             parameter.grad = None
                         with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
-                            backend.clip_grad_norm_([parameter], max_norm=0.25, norm_type=norm_type)
+                            backend.clip_grad_norm_(
+                                {ParameterGroup.ALL: [("parameter", parameter)]},
+                                max_norm=0.25,
+                                norm_type=norm_type,
+                            )
                             optimizer.step()
                         assert not optimizer.state
                         local_param = parameter.to_local() if isinstance(parameter, DTensor) else parameter
@@ -527,7 +533,17 @@ def _run_nonfinite_checks(rank: int, world_size: int, init_file: str) -> None:
                     dense.grad = torch.full_like(dense, 3.0)
                     expert.grad = torch.full_like(expert, 4.0 * world_size)
                     replicated.grad = torch.full_like(replicated, 12.0)
-                    norm = backend.clip_grad_norm_([dense, expert, replicated], max_norm, norm_type)
+                    norm = backend.clip_grad_norm_(
+                        {
+                            ParameterGroup.ALL: [
+                                ("dense", dense),
+                                ("expert", expert),
+                                ("replicated", replicated),
+                            ]
+                        },
+                        max_norm,
+                        norm_type,
+                    )
                     torch.testing.assert_close(norm, torch.tensor(expected_norm))
                     scale = min(1.0, max_norm / (expected_norm + 1e-6))
                     for parameter, magnitude in ((dense, 3.0), (expert, 4.0), (replicated, 12.0)):

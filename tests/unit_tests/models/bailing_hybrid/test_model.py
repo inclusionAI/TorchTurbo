@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from torchturbo.engine.config import ParameterGroup
 from torchturbo.models.bailing_hybrid.model import TurboBailingMoeV3ForCausalLM
 
 
@@ -39,7 +40,27 @@ def test_on_materialized_rebuilds_meta_rotary_buffer():
 
     inv_freq = model.model.rotary_emb.inv_freq
     assert inv_freq.is_meta is False
-    assert inv_freq.device == torch.device("cpu")
+    from torchturbo.runtime import get_device_runtime
+
+    assert inv_freq.device.type == get_device_runtime().device.type
+
+
+def test_bailing_tail_ownership_includes_only_draft_lora():
+    peft = pytest.importorskip("peft")
+    model = object.__new__(TurboBailingMoeV3ForCausalLM)
+    nn.Module.__init__(model)
+    model.config = TurboBailingMoeV3ForCausalLM.config_class(num_hidden_layers=1)
+    decoder = nn.Module()
+    model.model = decoder
+    decoder.config = model.config
+    decoder.layers = nn.ModuleList([nn.Linear(3, 3), nn.Linear(3, 3)])
+    model.mtp_module_names = ("model.layers.1",)
+    wrapped = peft.get_peft_model(
+        model, peft.LoraConfig(r=1, target_modules=["model.layers.0", "model.layers.1"])
+    )
+    draft = decoder.layers[-1]
+    owned = {p for _, p in wrapped.get_parameter_groups()[ParameterGroup.MTP] if p.requires_grad}
+    assert owned == {draft.lora_A["default"].weight, draft.lora_B["default"].weight}
 
 
 @pytest.mark.parametrize("attn_implementation", ["flash_attention_2", "turbo_ulysses"])

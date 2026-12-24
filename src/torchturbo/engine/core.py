@@ -35,7 +35,11 @@ from torchturbo.adapters.rl.packed import (
 )
 from ..ops import get_or_create_ops
 from ..ops.plugins import OpPluginConsumer
-from ..runtime import BaseProfiler, get_device_runtime
+from ..runtime import (
+    BaseProfiler,
+    NumaAffinityBinder,
+    get_device_runtime,
+)
 
 
 logger = get_logger(__name__)
@@ -204,6 +208,7 @@ class TorchTurboEngine:
         self.metric_tracker = MetricTracker(self.device_runtime.device)
         if self.config.use_deterministic_algorithms:
             self.device_runtime.use_deterministic_algorithms()
+        NumaAffinityBinder(self.config.runtime.numa_binding.mode).bind()
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
         self._checkpoint: CheckpointCoordinator | None = None
         self._profiler: BaseProfiler | None = None
@@ -653,6 +658,17 @@ class TorchTurboEngine:
     # ------------------------------------------------------------------
     # Optimizer & LR scheduler
     # ------------------------------------------------------------------
+
+    def clip_grad_norm_(
+        self,
+        parameters: Iterable[nn.Parameter],
+        max_norm: float = 1.0,
+        norm_type: float = 2.0,
+    ) -> torch.Tensor:
+        """Clip gradients in place and return the total norm."""
+        return self.backend.clip_grad_norm_(
+            self.model.get_parameter_groups(), max_norm, norm_type
+        )
 
     def prepare_optimizer(
         self,

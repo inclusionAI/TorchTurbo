@@ -28,6 +28,7 @@ from omegaconf import OmegaConf
 
 from ..logging import get_logger
 from ..ops.base import OpPolicy
+from ..runtime.numa import NumaBindingConfig
 from .args import TorchTurboArgs, get_arg_specs, string_to_bool
 
 logger = get_logger(__name__)
@@ -53,6 +54,7 @@ class ParameterGroup(str, Enum):
     VISION_TOWER = "vision_tower"
     MULTI_MODAL_PROJECTOR = "multi_modal_projector"
     LANGUAGE_MODEL = "language_model"
+    MTP = "mtp"
 
 
 # ---------------------------------------------------------------------------
@@ -371,12 +373,25 @@ class CheckpointConfig:
 
 
 @dataclass
+class RuntimeConfig:
+    """Process runtime settings."""
+
+    numa_binding: NumaBindingConfig = field(default_factory=NumaBindingConfig)
+    """Independent persistent NUMA policy."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.numa_binding, NumaBindingConfig):
+            self.numa_binding = NumaBindingConfig(**self.numa_binding)
+
+
+@dataclass
 class MTPConfig:
     """Multi-Token-Prediction configuration."""
 
     enabled: bool = False
     loss_scaling_factor: float = 0.1
     log_loss: bool = False
+    detach_heads: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.enabled, str):
@@ -393,6 +408,10 @@ class MTPConfig:
             self.log_loss = string_to_bool(self.log_loss)
         else:
             self.log_loss = bool(self.log_loss)
+        if isinstance(self.detach_heads, str):
+            self.detach_heads = string_to_bool(self.detach_heads)
+        else:
+            self.detach_heads = bool(self.detach_heads)
 
 
 @dataclass
@@ -664,6 +683,9 @@ class EngineConfig:
     ops: OpsConfig = field(default_factory=OpsConfig)
     """Op dispatch settings."""
 
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    """Process runtime settings."""
+
     backend_config: Any = None
     """Backend-specific config (e.g. ``FSDPConfig``, ``MegatronConfig``).
     If ``None``, the backend uses its own defaults."""
@@ -739,6 +761,8 @@ class EngineConfig:
             self.optimizer = OptimizerConfig(**self.optimizer)
         elif not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig or dict")
+        if not isinstance(self.runtime, RuntimeConfig):
+            self.runtime = RuntimeConfig(**self.runtime)
         if self.gbs is not None and self.gbs <= 0:
             raise ValueError(
                 f"gbs (--tt_gbs) must be a positive integer, got {self.gbs}."
@@ -840,6 +864,9 @@ class EngineConfig:
                 ops_d["policy"] = OpPolicy(ops_d["policy"])
             ops = OpsConfig(**ops_d) if ops_d else OpsConfig()
 
+        # Runtime
+        runtime = RuntimeConfig(**(d.get("runtime") or {}))
+
         # Checkpoint
         ckpt_d = d.get("checkpoint", {})
         ckpt = CheckpointConfig(**ckpt_d)
@@ -875,6 +902,7 @@ class EngineConfig:
             "comm",
             "optimizer",
             "ops",
+            "runtime",
             "checkpoint",
             "dp_size",
             "tp_size",
@@ -897,6 +925,7 @@ class EngineConfig:
             "enable_mtp",
             "mtp_loss_scaling_factor",
             "mtp_log_loss",
+            "mtp_detach_heads",
             "loss_chunk",
             "enable_chunk_loss",
             "loss_chunk_size",
@@ -920,6 +949,7 @@ class EngineConfig:
             activation_checkpointing=ac,
             comm=comm,
             optimizer=optimizer,
+            runtime=runtime,
             checkpoint=ckpt,
             mtp=mtp_config,
             dspark=dspark_config,
@@ -967,6 +997,8 @@ class EngineConfig:
             mtp_d["loss_scaling_factor"] = d["mtp_loss_scaling_factor"]
         if "mtp_log_loss" in d:
             mtp_d["log_loss"] = d["mtp_log_loss"]
+        if "mtp_detach_heads" in d:
+            mtp_d["detach_heads"] = d["mtp_detach_heads"]
         if mtp_d.get("loss_scaling_factor") is None:
             mtp_d["loss_scaling_factor"] = 0.1
         return MTPConfig(**mtp_d)
@@ -1178,6 +1210,7 @@ def build_from_args(
         activation_checkpointing=ActivationCheckpointingConfig(**ac_d),
         comm=CommConfig(**comm_d),
         optimizer=_build_optimizer_config(fields),
+        runtime=_build_runtime_config(fields),
         checkpoint=_build_checkpoint_config(fields),
         mtp=_build_mtp_config(fields),
         dspark=_build_dspark_training_config(fields),
@@ -1300,6 +1333,11 @@ def _build_checkpoint_config(fields: Mapping[str, Any]) -> CheckpointConfig:
     return CheckpointConfig(**ckpt_d)
 
 
+def _build_runtime_config(fields: Mapping[str, Any]) -> RuntimeConfig:
+    """RuntimeConfig from the merged config dict."""
+    return RuntimeConfig(**(fields.get("runtime") or {}))
+
+
 def _build_optimizer_config(fields: Mapping[str, Any]) -> OptimizerConfig:
     optimizer_d = dict(fields.get("optimizer") or {})
     return OptimizerConfig(**optimizer_d)
@@ -1329,6 +1367,7 @@ def _build_mtp_config(fields: Mapping[str, Any]) -> MTPConfig:
             loss_scaling_factor if loss_scaling_factor is not None else 0.1
         ),
         log_loss=string_to_bool(mtp_d.get("log_loss", False)),
+        detach_heads=string_to_bool(mtp_d.get("detach_heads", False)),
     )
 
 

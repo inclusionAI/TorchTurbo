@@ -1300,6 +1300,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
 
 class Qwen4ExpPreTrainedModel(PreTrainedModel):
     config: Qwen4ExpConfig
+    _mtp_detach_heads: bool = False
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = None  # will be set on text and vision separately
@@ -1352,6 +1353,7 @@ class MtpLayerHC(nn.Module):
     """Flash-Next predictor with one HC decoder and a shared embedding table."""
 
     config: Qwen4ExpTextConfig
+    _mtp_detach_heads: bool = False
 
     def __init__(self, config: Qwen4ExpTextConfig) -> None:
         super().__init__()
@@ -1380,6 +1382,9 @@ class MtpLayerHC(nn.Module):
     ) -> torch.Tensor:
         """Predict from pre-mixer HC streams and next-token inputs."""
         inputs_embeds = embed_tokens(input_ids)
+        if self._mtp_detach_heads:
+            inputs_embeds = inputs_embeds.detach()
+            hidden_states = hidden_states.detach()
         if position_ids.ndim == 3 and position_ids.shape[0] == 4:
             position_ids = position_ids[1:]
         position_embeddings = rotary_emb(inputs_embeds, position_ids)
@@ -2582,7 +2587,8 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
                 position_ids=next_positions,
                 **kwargs,
             )
-            mtp_logits = [self.lm_head(mtp_hidden_states[:, slice_indices, :])]
+            mtp_hidden = mtp_hidden_states[:, slice_indices, :]
+            mtp_logits = [self.lm_head(mtp_hidden, detach_weight=True) if self._mtp_detach_heads else self.lm_head(mtp_hidden)]
 
         loss = None
         if labels is not None:
