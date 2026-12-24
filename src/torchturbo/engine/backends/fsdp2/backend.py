@@ -38,6 +38,7 @@ from torchturbo.models.modules.comm import all_gather_tensor
 from torchturbo.models.modules.cpu_resident import (
     CPUResidentParameter,
 )
+from torchturbo.models.modules.lm_head import LMHead
 from torchturbo.models.modules.loss import chunk_loss, logits_loss
 from torchturbo.models.modules.vision import register_vision_balance
 from torchturbo.parallel import (
@@ -49,7 +50,7 @@ from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
 from ...backend_registry import register_backend
-from ...config import EngineConfig
+from ...config import EngineConfig, ParameterGroup
 from ...distributed import assert_finite, init_process_group_if_needed
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
@@ -114,6 +115,11 @@ def _confidence_entropy_sum(logits: torch.Tensor, labels: torch.Tensor,
     log_probs = nn.functional.log_softmax(logits_c.float(), dim=-1)
     entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
     return entropy.sum(), num_correct
+
+
+class _BypassedLMHead(nn.Identity):
+    def forward(self, input: torch.Tensor, *, detach_weight: bool = False) -> torch.Tensor:
+        return input
 
 
 class FSDP2Backend(BaseBackend):
@@ -456,6 +462,15 @@ class FSDP2Backend(BaseBackend):
 
         # Phase 1: Module replacement (e.g., MoE layers).
         model = self._replace_modules(model, plan)
+        if self.config.mtp.detach_heads:
+            head = model.get_lm_head()
+            if not isinstance(head, nn.Linear):
+                raise ValueError(f"{type(model).__name__} does not support mtp.detach_heads.")
+            head.__class__ = LMHead
+            model._mtp_detach_heads = True
+            for module in (model._modules.get("model"), model._modules.get("mtp")):
+                if module is not None:
+                    module._mtp_detach_heads = True
 
         # Phase 2: Apply LoRA (after module replacement, before sharding).
         if peft_config is not None:
@@ -1111,20 +1126,14 @@ class FSDP2Backend(BaseBackend):
         parent = model.get_submodule(parent_name)
 
         # Shadow the attribute without changing its FSDP module registration.
-        object.__setattr__(parent, name, nn.Identity())
+        object.__setattr__(parent, name, _BypassedLMHead())
         try:
             outputs = model(**forward_inputs)
         finally:
             object.__delattr__(parent, name)
 
-        hidden_dtype = lm_head.weight.dtype
-        hidden_states = [outputs.logits.to(hidden_dtype)]
         mtp_hidden_states = getattr(outputs, "mtp_logits", None)
-        if mtp_hidden_states:
-            hidden_states.extend(
-                hidden_state.to(hidden_dtype)
-                for hidden_state in mtp_hidden_states
-            )
+        hidden_states = [outputs.logits, *(mtp_hidden_states or ())]
         outputs["logits"] = None
         if mtp_hidden_states is not None:
             outputs["mtp_logits"] = None
@@ -1621,8 +1630,33 @@ class FSDP2Backend(BaseBackend):
         torch._foreach_copy_(cpu_locals, chunk_dev)
         self.device_runtime.synchronize()  # D2H complete; chunk_dev freed on return
 
+    def clip_grad_norm_(self, parameter_groups, max_norm=1.0, norm_type=2.0):
+        """Clip gradients in place, clipping detached MTP parameters separately."""
+        mtp_entries = (
+            parameter_groups.get(ParameterGroup.MTP)
+            if self.config.mtp.detach_heads
+            else None
+        )
+        if mtp_entries is None:
+            return self._clip_single_group_grad_norm_(
+                (param for _, param in parameter_groups[ParameterGroup.ALL]),
+                max_norm,
+                norm_type,
+            )
+
+        mtp_params = [param for _, param in mtp_entries]
+        mtp_ids = {id(param) for param in mtp_params}
+        main_params = [
+            param
+            for _, param in parameter_groups[ParameterGroup.ALL]
+            if id(param) not in mtp_ids
+        ]
+        main_norm = self._clip_single_group_grad_norm_(main_params, max_norm, norm_type)
+        mtp_norm = self._clip_single_group_grad_norm_(mtp_params, max_norm, norm_type)
+        return main_norm if any(p.grad is not None for p in main_params) else mtp_norm
+
     @torch.no_grad()
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
+    def _clip_single_group_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
         offload = self.fsdp_config.cpu_offload
         params = []
         grads = []
@@ -1960,6 +1994,7 @@ class FSDP2Backend(BaseBackend):
                 hidden_states[0],
                 loss_anchor,
             ) = self._prepare_chunk_loss_lm_head(model, hidden_states[0])
+            hidden_states = [state.to(lm_head_weight.dtype) for state in hidden_states]
             total_loss, component_losses = chunk_loss(
                 hidden_states,
                 shifted_labels,
@@ -1967,6 +2002,7 @@ class FSDP2Backend(BaseBackend):
                 normalizers=normalizers,
                 loss_scaling_factors=loss_scaling_factors,
                 loss_scale=shifted_loss_scale,
+                detach_weights=[False] + [self.config.mtp.detach_heads] * (len(hidden_states) - 1),
                 chunk_size=self.config.loss_chunk.chunk_size,
             )
             # The anchor is always zero. It only requires grad when the main

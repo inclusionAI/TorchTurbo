@@ -562,9 +562,13 @@ def test_accelerator_keeps_engine_optimizer_state_placement():
             return optimizer
 
     trainer = SimpleNamespace(accelerator=Accelerator())
-    engine = SimpleNamespace(optimizer=raw_optimizer)
+    clip_grad_norm = object()
+    engine = SimpleNamespace(
+        optimizer=raw_optimizer, clip_grad_norm_=clip_grad_norm
+    )
     install_accelerator_overrides(trainer, engine)
 
+    assert trainer.accelerator.clip_grad_norm_ is clip_grad_norm
     assert trainer.accelerator.prepare_optimizer(raw_optimizer) is raw_optimizer
     assert calls == [(raw_optimizer, False)]
 

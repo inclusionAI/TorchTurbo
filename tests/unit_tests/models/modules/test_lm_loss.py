@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchturbo.models.modules.lm_head import LMHead
 from torchturbo.models.modules.loss import (
     chunk_loss,
     logits_loss,
@@ -54,9 +55,21 @@ def _single_loss(hidden, lm_head, labels, *, normalizer, chunk_size):
         lm_head=lm_head,
         normalizers=[normalizer],
         loss_scaling_factors=[1.0],
+        detach_weights=[False],
         chunk_size=chunk_size,
     )
     return loss
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_draft_projection_compiles_fullgraph(detach):
+    head = LMHead(3, 7)
+    inputs = torch.randn(2, 3)
+
+    compiled = torch.compile(head, fullgraph=True, backend="eager")
+    logits = compiled(inputs, detach_weight=detach)
+    torch.testing.assert_close(logits, head(inputs))
+    assert logits.requires_grad == (not detach)
 
 
 @pytest.mark.parametrize("chunk_size", [12, 5, 3, 1, 99])
@@ -133,6 +146,7 @@ def test_default_chunk_size_is_1024(monkeypatch):
         lm_head=weight,
         normalizers=[1.0],
         loss_scaling_factors=[1.0],
+        detach_weights=[False],
     )
 
     assert chunk_lengths == [1024, 1]
@@ -153,6 +167,7 @@ def test_multiple_inputs_match_one_combined_reference_gradient():
         lm_head=weight,
         normalizers=normalizers,
         loss_scaling_factors=scales,
+        detach_weights=[False, False],
         chunk_size=3,
     )
     total.backward()
@@ -178,6 +193,30 @@ def test_multiple_inputs_match_one_combined_reference_gradient():
     assert torch.allclose(weight.grad, weight_ref.grad, atol=1e-5, rtol=1e-5)
 
 
+def test_chunk_loss_isolates_draft_gradients_from_lm_head():
+    main_hidden, _, main_labels = _make_inputs(b=1, s=5, seed=1)
+    draft_hidden, _, draft_labels = _make_inputs(b=1, s=4, seed=2)
+    lm_head = nn.Linear(4, 7, bias=False)
+
+    total, _ = chunk_loss(
+        [main_hidden, draft_hidden],
+        [main_labels, draft_labels],
+        lm_head=lm_head,
+        normalizers=[5.0, 4.0],
+        loss_scaling_factors=[1.0, 0.3],
+        detach_weights=[False, True],
+        chunk_size=3,
+    )
+    total.backward()
+
+    main, main_ref, weight_ref = _reference(main_hidden, lm_head.weight, main_labels, 5.0)
+    draft, draft_ref, _ = _reference(draft_hidden, lm_head.weight.detach(), draft_labels, 4.0)
+    (main + 0.3 * draft).backward()
+    torch.testing.assert_close(lm_head.weight.grad, weight_ref.grad)
+    torch.testing.assert_close(main_hidden.grad, main_ref.grad)
+    torch.testing.assert_close(draft_hidden.grad, draft_ref.grad)
+
+
 def test_zero_scaled_chunk_stream_is_excluded_from_backward(monkeypatch):
     hidden_main, weight, labels_main = _make_inputs(b=1, s=5, seed=3)
     hidden_mtp, _, labels_mtp = _make_inputs(b=1, s=4, seed=4)
@@ -199,6 +238,7 @@ def test_zero_scaled_chunk_stream_is_excluded_from_backward(monkeypatch):
         lm_head=weight,
         normalizers=[5.0, 4.0],
         loss_scaling_factors=[1.0, 0.0],
+        detach_weights=[False, False],
         chunk_size=3,
     )
     total.backward()
@@ -453,7 +493,13 @@ def test_requires_matching_nonempty_inputs():
     hidden, weight, labels = _make_inputs()
     with pytest.raises(ValueError, match="at least one"):
         chunk_loss(
-            [], [], lm_head=weight, normalizers=[], loss_scaling_factors=[], chunk_size=2
+            [],
+            [],
+            lm_head=weight,
+            normalizers=[],
+            loss_scaling_factors=[],
+            detach_weights=[],
+            chunk_size=2,
         )
     with pytest.raises(ValueError, match="same length"):
         chunk_loss(
@@ -462,6 +508,7 @@ def test_requires_matching_nonempty_inputs():
             lm_head=weight,
             normalizers=[1.0],
             loss_scaling_factors=[],
+            detach_weights=[False],
             chunk_size=2,
         )
 
@@ -566,6 +613,7 @@ def test_weighted_chunk_loss_matches_reference(chunk_size):
         lm_head=weight,
         normalizers=[5.0],
         loss_scaling_factors=[1.0],
+        detach_weights=[False],
         loss_scale=[weights],
         chunk_size=chunk_size,
     )[0]
@@ -595,7 +643,7 @@ def test_weighted_chunk_matches_logits_gradients(chunk_size):
     weights = torch.tensor([[0.0, 2.0, 0.25, 1.0, 2.0, 0.0]]).expand_as(labels)
     options = dict(normalizers=[11], loss_scaling_factors=[1.0], loss_scale=[weights])
     direct, _ = logits_loss([F.linear(hidden, head)], [labels], **options)
-    chunked, _ = chunk_loss([hidden], [labels], lm_head=head, chunk_size=chunk_size, **options)
+    chunked, _ = chunk_loss([hidden], [labels], lm_head=head, detach_weights=[False], chunk_size=chunk_size, **options)
     torch.testing.assert_close(chunked, direct)
     torch.testing.assert_close(torch.autograd.grad(chunked, (hidden, head)),
                                torch.autograd.grad(direct, (hidden, head)))

@@ -839,8 +839,7 @@ class AcceleratorPatch(BasePatch):
        (preserves ``native_amp`` autocast wrapping).
     3. Keeps optimizer wrapping but leaves optimizer-state placement to the
        TorchTurbo backend.
-    4. Overrides ``Accelerator.clip_grad_norm`` if backend provides a custom
-       implementation
+    4. Routes ``Accelerator.clip_grad_norm_`` through the engine.
     5. Overrides ``Accelerator.backward`` with plain ``loss.backward()``
     """
 
@@ -917,15 +916,15 @@ class AcceleratorPatch(BasePatch):
 
         Accelerator.prepare_optimizer = _patched_prepare_optimizer
 
-        # ---- 4. Patch clip_grad_norm_ if backend supports it ----
+        # ---- 4. Patch clip_grad_norm_ ----
         self._orig_clip_grad_norm = Accelerator.clip_grad_norm_
 
         def _patched_clip_grad_norm(accel_self, parameters, max_norm, norm_type=2):
-            return engine.backend.clip_grad_norm_(parameters, max_norm, norm_type)
+            return engine.clip_grad_norm_(parameters, max_norm, norm_type)
 
         Accelerator.clip_grad_norm_ = _patched_clip_grad_norm
         logger.info_rank0(
-            "torchturbo: Patched Accelerator.clip_grad_norm_ to use backend's implementation"
+            "torchturbo: Patched Accelerator.clip_grad_norm_ to use the engine"
         )
 
         # ---- 5. Patch backward ----

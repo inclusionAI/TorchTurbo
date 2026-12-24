@@ -14,6 +14,7 @@ from ...logging import get_logger
 from ...runtime import DeviceRuntime
 from ..model_fqn import ModelFQNMap
 from ..checkpoint.format import ComponentStatus
+from ..config import ParameterGroup
 
 if TYPE_CHECKING:
     from ...models.weight_converter import BaseWeightConverter
@@ -248,13 +249,14 @@ class BaseBackend(ABC):
             "(compute_diffusion_loss). Use a backend that implements it, e.g. FSDP2."
         )
 
-    def clip_grad_norm_(self, parameters, max_norm=1.0, norm_type=2.0):
-        """Clip the gradient norm of ``parameters`` in place; return the total norm.
+    def clip_grad_norm_(self, parameter_groups, max_norm=1.0, norm_type=2.0):
+        """Clip the gradient norm of ``parameter_groups`` in place; return the total norm.
 
         Default delegates to :func:`torch.nn.utils.clip_grad_norm_`. Distributed
         backends (e.g. FSDP2 with DTensor / expert-parallel grads) override this
         with a sharding-aware implementation.
         """
+        parameters = (param for _, param in parameter_groups[ParameterGroup.ALL])
         return nn.utils.clip_grad_norm_(parameters, max_norm, norm_type=norm_type)
 
     def __repr__(self) -> str:

@@ -27,6 +27,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         chunk_size,
         ignore_index,
         loss_scale,
+        detach_weights,
         *hidden_and_labels,
     ):
         num_inputs = len(loss_scaling_factors)
@@ -35,9 +36,11 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         needs = ctx.needs_input_grad
         # Zero-scaled streams retain raw-loss diagnostics without a backward edge.
         backward_mask = tuple(loss_scaling_factor != 0.0 for loss_scaling_factor in loss_scaling_factors)
-        need_grad_weight = bool(needs[0]) and any(backward_mask)
+        need_grad_weight = bool(needs[0]) and any(
+            active and not detach for active, detach in zip(backward_mask, detach_weights)
+        )
         need_grad_hidden = [
-            bool(needs[6 + i]) and backward_mask[i]
+            bool(needs[7 + i]) and backward_mask[i]
             for i in range(num_inputs)
         ]
 
@@ -87,8 +90,9 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
 
             normalizer = normalizers[input_idx]
             loss_scaling_factor = loss_scaling_factors[input_idx]
+            need_stream_grad_weight = need_grad_weight and not detach_weights[input_idx]
             compute_grads = backward_mask[input_idx] and (
-                need_grad_hidden[input_idx] or need_grad_weight
+                need_grad_hidden[input_idx] or need_stream_grad_weight
             )
             # TODO: Pass CPU-side chunk-validity metadata so fully ignored
             # chunks can skip projection without synchronizing the NPU.
@@ -120,7 +124,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
                             weight,
                             out=grad_c,
                         )
-                    if need_grad_weight:
+                    if need_stream_grad_weight:
                         ops.matmul_add(
                             grad_weight,
                             grad_linear_output,
@@ -167,6 +171,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
             None,
             None,
             None,
+            None,
             *grad_inputs,
             *((None,) * ctx.num_inputs),
         )
@@ -179,6 +184,7 @@ def chunk_loss(
     lm_head: torch.nn.Module | torch.Tensor,
     normalizers: Sequence[float | torch.Tensor],
     loss_scaling_factors: Sequence[float],
+    detach_weights: Sequence[bool],
     loss_scale: Sequence[torch.Tensor] | None = None,
     chunk_size: int = 1024,
     ignore_index: int = -100,
@@ -292,6 +298,7 @@ def chunk_loss(
         chunk_size,
         int(ignore_index),
         loss_scale_per_stream,
+        detach_weights,
         *hidden_states,
         *labels,
     )
