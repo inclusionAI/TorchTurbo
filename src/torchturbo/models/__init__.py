@@ -3,9 +3,8 @@
 
 from ..engine.config import ParameterGroup
 from .base import TurboModel, TurboVLMModel
-from .plugins import ImportRef, TurboModelSpec
 from .registry import (
-    RegisteredModel,
+    TurboModelSpec,
     _register_builtins,
     get_all_model_specs,
     get_all_models,
@@ -19,8 +18,6 @@ _register_builtins()
 
 __all__ = [
     "ParameterGroup",
-    "ImportRef",
-    "RegisteredModel",
     "TurboModel",
     "TurboModelSpec",
     "TurboVLMModel",

@@ -1,7 +1,9 @@
 """An external model with distinct public and checkpoint names."""
 
 from torchturbo.engine import ModelPlugin, register_plugin
-from torchturbo.models import ImportRef, TurboModelSpec
+from torchturbo.models import TurboModelSpec
+
+from example_vlm.model import ExampleModel
 
 
 @register_plugin("example")
@@ -10,9 +12,7 @@ class ExamplePlugin(ModelPlugin):
         return [
             TurboModelSpec(
                 name="example",
-                model_type="example_vlm",
-                model_cls=ImportRef("example_vlm.model", "ExampleModel"),
-                config_cls=ImportRef("example_vlm.model", "ExampleConfig"),
+                model_cls=ExampleModel,
                 template_package="example_vlm",
             )
         ]

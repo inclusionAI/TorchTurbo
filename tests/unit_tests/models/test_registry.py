@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -11,7 +10,6 @@ from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig, Pre
 
 from torchturbo.engine.plugins import ModelPlugin
 from torchturbo.models import (
-    ImportRef,
     TurboModelSpec,
     TurboModel,
     registry,
@@ -104,12 +102,7 @@ class Model(TurboModel, PreTrainedModel):
     config_class = Config
 
 
-SPEC = TurboModelSpec(
-    name="external_name",
-    model_type=Config.model_type,
-    model_cls=ImportRef(__name__, "Model"),
-    config_cls=ImportRef(__name__, "Config"),
-)
+SPEC = TurboModelSpec(name="external_name", model_cls=Model)
 
 
 @pytest.fixture
@@ -119,29 +112,51 @@ def consumer(monkeypatch, isolated_model_registry):
     return ModelPluginConsumer()
 
 
-def test_missing_plugin_model_fails_before_config_registration(consumer):
-    missing = replace(
-        SPEC, name="missing", model_type="missing", model_cls=ImportRef(__name__, "MissingModel")
-    )
-    with pytest.raises(ImportError, match="MissingModel"):
-        consumer.consume(ExamplePlugin(SPEC, missing))
-    AutoConfig.register.assert_not_called()
-    assert get_model_spec(SPEC.name) is None
+def test_plugin_uses_model_config_and_preserves_public_name(consumer):
+    consumer.consume(ExamplePlugin(SPEC))
+
+    assert SPEC.config_cls is Config
+    assert SPEC.model_type == Config.model_type
+    assert get_model_spec(SPEC.name) is get_model_spec(Config.model_type) is SPEC
+    AutoConfig.register.assert_called_once_with(Config.model_type, Config, exist_ok=True)
+    AutoModelForCausalLM.register.assert_called_once_with(Config, Model, exist_ok=True)
+
+
+def test_plugin_accepts_explicit_auto_class(consumer):
+    class CustomAutoClass:
+        register = Mock()
+
+    consumer.consume(ExamplePlugin(replace(SPEC, auto_class=CustomAutoClass)))
+
+    CustomAutoClass.register.assert_called_once_with(Config, Model, exist_ok=True)
+    AutoModelForCausalLM.register.assert_not_called()
 
 
 @pytest.mark.parametrize("key", ["name", "model_type"])
-def test_duplicate_plugin_model_is_rejected_before_import(consumer, key):
+def test_duplicate_plugin_model_is_rejected_before_hf_registration(consumer, key):
     builtin = get_model_spec("bailing_hybrid")
-    spec = replace(SPEC, **{key: builtin.name}, model_cls=ImportRef(__name__, "MissingModel"))
+    if key == "name":
+        spec = replace(SPEC, name=builtin.name)
+    else:
+        spec = replace(SPEC, model_cls=builtin.model_cls)
     with pytest.raises(ValueError, match="Duplicate model registration .*bailing_hybrid"):
         consumer.consume(ExamplePlugin(spec))
+    AutoConfig.register.assert_not_called()
     assert get_model_spec(builtin.name) is builtin
+
+
+class AliasConfig(PretrainedConfig):
+    model_type = SPEC.name
+
+
+class AliasModel(Model):
+    config_class = AliasConfig
 
 
 @pytest.mark.parametrize("conflicting", [
     SPEC,
-    replace(SPEC, name="other", model_type=SPEC.name),
-    replace(SPEC, name=SPEC.model_type, model_type="other"),
+    replace(SPEC, name="other", model_cls=AliasModel),
+    replace(SPEC, name=SPEC.model_type, model_cls=AliasModel),
 ])
 def test_batch_conflicts_fail_before_hf_registration(consumer, conflicting):
     with pytest.raises(ValueError, match="Duplicate model registration"):
@@ -150,23 +165,16 @@ def test_batch_conflicts_fail_before_hf_registration(consumer, conflicting):
     assert get_model_spec(SPEC.name) is None
 
 
-def test_import_side_effect_cannot_be_overwritten(consumer, monkeypatch, tmp_path):
-    module = "decorated_plugin_model"
-    (tmp_path / f"{module}.py").write_text(
-        f"from {__name__} import Config, Model, register_model\n"
-        "@register_model(Config.model_type, Config)\n"
-        "class Decorated(Model): pass\n"
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    spec = replace(SPEC, model_cls=ImportRef(module, "Model"))
-    try:
-        with pytest.raises(ValueError, match="Duplicate model registration"):
-            consumer.consume(ExamplePlugin(spec))
-        assert registry.get_model(Config.model_type).__name__ == "Decorated"
-        assert get_model_spec(SPEC.name) is None
-        AutoConfig.register.assert_called_once()
-    finally:
-        sys.modules.pop(module, None)
+def test_decorated_model_cannot_be_overwritten_by_plugin(consumer):
+    @register_model(Config.model_type, Config)
+    class Decorated(Model):
+        pass
+
+    with pytest.raises(ValueError, match="Duplicate model registration"):
+        consumer.consume(ExamplePlugin(SPEC))
+    assert registry.get_model(Config.model_type) is Decorated
+    assert get_model_spec(SPEC.name) is None
+    AutoConfig.register.assert_called_once()
 
 
 def test_auto_class_callback_cannot_overwrite_registration(consumer):
@@ -184,10 +192,21 @@ def test_auto_class_callback_cannot_overwrite_registration(consumer):
     assert get_model_spec(SPEC.name) is None
 
 
-def test_inconsistent_config_rejected_before_registration(consumer):
-    with pytest.raises(ValueError, match="model_type"):
-        consumer.consume(ExamplePlugin(replace(SPEC, model_type="other")))
+def test_decorator_rejects_mismatched_config(consumer):
+    with pytest.raises(ValueError, match="config_cls"):
+        register_model(AliasConfig.model_type, AliasConfig)(Model)
     AutoConfig.register.assert_not_called()
+
+
+def test_invalid_config_rejects_entire_batch_before_hf_registration(consumer):
+    class InvalidModel(Model):
+        config_class = None
+
+    invalid = TurboModelSpec(name="invalid", model_cls=InvalidModel)
+    with pytest.raises(TypeError, match="config_class"):
+        consumer.consume(ExamplePlugin(SPEC, invalid))
+    AutoConfig.register.assert_not_called()
+    assert get_model_spec(SPEC.name) is None
 
 
 def test_failed_auto_class_registration_does_not_publish_model(consumer):
@@ -198,10 +217,14 @@ def test_failed_auto_class_registration_does_not_publish_model(consumer):
     assert get_model_spec(SPEC.model_type) is None
 
 
-@pytest.mark.parametrize("field", ["model_cls", "config_cls", "auto_class"])
-def test_model_spec_rejects_none_references(field):
-    with pytest.raises(TypeError, match=field):
-        replace(SPEC, **{field: None})
+@pytest.mark.parametrize("field, message", [
+    ("model_cls", "TurboModel subclass"),
+    ("auto_class", "auto_class"),
+])
+def test_invalid_class_rejected_before_hf_registration(consumer, field, message):
+    with pytest.raises(TypeError, match=message):
+        consumer.consume(ExamplePlugin(replace(SPEC, **{field: None})))
+    AutoConfig.register.assert_not_called()
 
 
 def test_builtin_templates_use_the_model_package():

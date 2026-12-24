@@ -25,7 +25,7 @@ def _write_model_plugin(path, name: str) -> str:
         textwrap.dedent(
             f"""
             from torchturbo.engine.plugins import ModelPlugin, register_plugin
-            from torchturbo.models import ImportRef, TurboModel, TurboModelSpec
+            from torchturbo.models import TurboModel, TurboModelSpec
             from transformers import PretrainedConfig, PreTrainedModel
 
 
@@ -41,14 +41,7 @@ def _write_model_plugin(path, name: str) -> str:
             @register_plugin({name!r})
             class TestModelPlugin(ModelPlugin):
                 def get_model_specs(self):
-                    return [
-                        TurboModelSpec(
-                            name={name!r},
-                            model_type={name!r},
-                            model_cls=ImportRef(__name__, "Model"),
-                            config_cls=ImportRef(__name__, "Config"),
-                        )
-                    ]
+                    return [TurboModelSpec(name={name!r}, model_cls=Model)]
             """
         )
     )
@@ -70,6 +63,20 @@ def test_model_consumer_registers_hf_classes_before_lookup(tmp_path):
     AutoModelForCausalLM.register.assert_called_once_with(config_cls, model_cls, exist_ok=True)
     assert model_cls.is_diffusion_model is True
     assert get_model(spec.name) is model_cls
+
+
+def test_same_filename_plugins_register_their_own_model_classes(tmp_path):
+    paths = []
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        directory.mkdir()
+        paths.append(_write_model_plugin(directory / "plugin.py", name))
+
+    load_model_plugins(paths)
+
+    assert get_model("first").config_class.model_type == "first"
+    assert get_model("second").config_class.model_type == "second"
+    assert get_model("first") is not get_model("second")
 
 
 def test_lf_launcher_registers_plugin_before_adapter_activation(monkeypatch):
@@ -152,7 +159,7 @@ def test_later_conflict_preserves_first_plugin(tmp_path):
     with pytest.raises(ValueError, match=r"first\.py.*second\.py"):
         load_model_plugins([first, second])
 
-    assert "first.py" in get_model_spec("shared_model").origin
+    assert get_model("shared_model") is AutoModelForCausalLM.register.call_args.args[1]
     AutoConfig.register.assert_called_once()
     AutoModelForCausalLM.register.assert_called_once()
 

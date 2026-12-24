@@ -182,7 +182,17 @@ Muon supports `full` and `optimizer` CPU offload, and
 `optimizer_memory_fraction=0` selects CPU Newton-Schulz and CPU exchange. These
 paths are experimental until they are fully validated.
 
-For built-in models, place optional framework hooks beside `model.py`. For plugins, set `template_package="acme_model"` on `TurboModelSpec` to select an importable Python package. Omit this field if the plugin needs no hooks.
+### Model plugins
+
+Pass `--tt_plugin path/to/plugin.py` for each plugin file. In `get_model_specs()`, pass the model class directly, as in the [example plugin](tests/unit_tests/fixtures/model_plugin/plugin.py).
+
+```python
+TurboModelSpec(name="example", model_cls=ExampleModel, template_package="example_vlm")
+```
+
+During activation, TorchTurbo reads the configuration class from `ExampleModel.config_class` and the checkpoint type from `ExampleModel.config_class.model_type`. The public name can differ from the checkpoint type. TorchTurbo defaults to `AutoModelForCausalLM` and identifies multimodal models by their `TurboVLMModel` base class. Pass a different Hugging Face class with `auto_class` when needed.
+
+For built-in models, place optional framework hooks beside `model.py`. For plugins, set `template_package` to the name of an importable Python package. Omit this field if the plugin needs no hooks.
 
 ms-swift looks for `swift_template.py` and LlamaFactory looks for `lf_template.py`. Each adapter skips an absent module and calls its optional `register()` hook when present. LlamaFactory also collects patches from `get_patches()` before calling `register()`.
 

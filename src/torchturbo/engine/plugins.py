@@ -15,7 +15,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 if TYPE_CHECKING:
-    from ..models.plugins import TurboModelSpec
+    from ..models.registry import TurboModelSpec
     from ..ops.plugins import OpBinding
 
 from ..logging import get_logger
@@ -243,7 +243,7 @@ class ModelPlugin(Plugin):
     """Contribute model classes and metadata through the model registry."""
 
     def get_model_specs(self) -> list[TurboModelSpec]:
-        """Return model descriptors to resolve during registration."""
+        """Return model classes and metadata for registration."""
         raise NotImplementedError
 
 
