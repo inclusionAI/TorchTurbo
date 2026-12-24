@@ -1,0 +1,103 @@
+platforms:
+  cpu:
+    device: cpu
+    runner:
+      capacities: [8]
+      label: ubuntu-22.04-arm
+    images:
+      cpu-default:
+        kind: host
+
+  npu-a3:
+    device: npu
+    runner:
+      capacities: [2, 4, 6, 8, 16]
+      label_prefix: linux-aarch64-a3-800i
+    images:
+      npu-a3-cann921:
+        kind: container
+        build:
+          dockerfile: docker/npu/Dockerfile_aarch64
+          platform: linux/arm64
+          ci_build_args:
+            GIT_HTTP_USER_AGENT: git/2.56.1
+        publish:
+          ref: swr.cn-north-12.myhuaweicloud.com/ascend/torchturbo_npu:cann9.2.1-a3-base
+
+venvs:
+  default:
+    requirements: [scripts/cicd/config/envs/default.txt]
+  llamafactory_v0:
+    requirements: [scripts/cicd/config/envs/llamafactory_v0.txt]
+  msswift:
+    requirements: [scripts/cicd/config/envs/msswift.txt]
+    overrides: ["datasets==5.0.1"]
+
+tests:
+  pytest:
+    timeout_minutes: 60
+    dirs:
+      engine:
+        - id: pytest-engine
+          venv: default
+          ranks: 2
+          paths:
+            - tests/unit_tests/engine
+
+      adapters:
+        - id: pytest-adapters-llamafactory-v0
+          venv: llamafactory_v0
+          ranks: 1
+          paths:
+            - tests/unit_tests/adapters/llamafactory_v0
+
+        - id: pytest-adapters-msswift
+          venv: msswift
+          ranks: 1
+          paths:
+            - tests/unit_tests/adapters/msswift
+
+  integration:
+    timeout_minutes: {cpu: 40, npu: 60, gpu: 60}
+    cases:
+      - suite: default_suite
+        case_id: bailing_v3/sft_16npu
+        model_type: bailing_v3
+        framework: swift
+        device: npu
+        ranks: 16
+
+      - suite: default_suite
+        case_id: qwen3_5_moe/sft_2npu
+        model_type: qwen3_5_moe
+        framework: llamafactory
+        device: npu
+        ranks: 2
+
+      - suite: default_suite
+        case_id: qwen3_5_moe/sft_2cpu
+        model_type: qwen3_5_moe
+        framework: swift
+        device: cpu
+        ranks: 2
+
+profiles:
+  pull_request:
+    - image: cpu-default
+      pytest_dirs: [adapters]
+
+    - image: npu-a3-cann921
+      pytest_dirs: [engine]
+      integration_cases:
+        - default_suite/bailing_v3/sft_16npu
+        - default_suite/qwen3_5_moe/sft_2npu
+
+  nightly:
+    - image: cpu-default
+      pytest_dirs: [adapters]
+
+    - image: npu-a3-cann921
+      pytest_dirs: [engine]
+      integration_cases:
+        - default_suite/bailing_v3/sft_16npu
+        - default_suite/qwen3_5_moe/sft_2npu
