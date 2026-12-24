@@ -126,6 +126,10 @@ class TorchTurboArgs:
         disables load feedback.
     moe_expert_bias_zero_mean:
         Center each router's bias after the global feedback update.
+    mtp_detach_heads:
+        Restrict MTP loss gradients to the MTP layers. The main loss still
+        trains the backbone and shared embedding and output head. Defaults
+        to ``False``.
     enable_dspark:
         Whether to run the DeepSeek-V4 DSpark training branch. Requires MTP
         layers to be enabled and a DSpark model configuration.
@@ -183,6 +187,7 @@ class TorchTurboArgs:
     ac_use_reentrant: bool = False
     cpu_offload: CPUOffloadConfig = field(default_factory=CPUOffloadConfig)
     cpu_offload_enabled: bool | None = None
+    numa_binding: str | None = None
     enable_mtp: bool = False
     mtp_loss_scaling_factor: float | None = 0.1
     moe_aux_loss_coeff: float = 0.0
@@ -193,6 +198,7 @@ class TorchTurboArgs:
     moe_token_dispatcher: str | None = None
     moe_virtual_expert_load_balance: bool | None = None
     mtp_log_loss: bool = False
+    mtp_detach_heads: bool = False
     enable_dspark: bool = True
     dspark_loss_scaling_factor: float = 0.1
     dspark_num_anchors: int | None = None
@@ -323,6 +329,17 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         type=string_to_bool,
         metavar="BOOL",
         help="Require deterministic algorithms for the selected device runtime.",
+    ),
+    TurboArgSpec(
+        name="numa_binding",
+        args_name="numa_binding",
+        cli_name="--tt_numa_binding",
+        env_name="TORCH_TURBO_NUMA_BINDING",
+        config_path="runtime.numa_binding.mode",
+        choices=("default", "shared", "split"),
+        metavar="MODE",
+        help="Process NUMA CPU binding mode (default, shared, or split). "
+        "Defaults to default.",
     ),
     TurboArgSpec(
         name="sp_size",
@@ -464,6 +481,15 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         type=float,
         metavar="FLOAT",
         help="MTP loss weight. Ignored when MTP is off.",
+    ),
+    TurboArgSpec(
+        name="mtp_detach_heads",
+        args_name="mtp_detach_heads",
+        cli_name="--tt_mtp_detach_heads",
+        config_path="mtp.detach_heads",
+        type=string_to_bool,
+        metavar="BOOL",
+        help="Restrict MTP loss gradients to the MTP layers. Off by default.",
     ),
     TurboArgSpec(
         name="enable_dspark",

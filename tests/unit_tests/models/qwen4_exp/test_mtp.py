@@ -2,6 +2,7 @@
 
 import json
 from importlib import import_module
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -207,8 +208,13 @@ def test_mtp_masks_single_token_samples_and_tail_padding(
 
 def test_mtp_belongs_to_the_language_model_parameter_group(model):
     groups = model.get_parameter_groups()
+    assert dict(groups[ParameterGroup.MTP]) == dict(
+        model.mtp.named_parameters(prefix="mtp")
+    )
     names = {name for name, _ in groups[ParameterGroup.LANGUAGE_MODEL]}
-    assert names == {name for name, _ in model.named_parameters() if not name.startswith("model.visual.")}
+    assert names == {
+        name for name, _ in model.named_parameters() if not name.startswith("model.visual.")
+    }
 
 
 def test_engine_disables_mtp_before_model_construction():
@@ -390,21 +396,55 @@ def test_hf_hc_fusion_and_shifted_mrope(model):
     torch.testing.assert_close(actual.mtp_logits[0], expected)
 
 
+def _backend(*, detach_heads, chunked=False):
+    backend = FSDP2Backend.__new__(FSDP2Backend)
+    backend.rank = 0
+    backend.config = EngineConfig.from_dict(
+        {
+            "mtp": {"enabled": True, "loss_scaling_factor": 0.2, "detach_heads": detach_heads},
+            "loss_chunk": {"enabled": chunked, "chunk_size": 3},
+        }
+    )
+    backend._init_mesh = lambda plan: None
+    backend._shard_model = lambda model, plan: model
+    backend.prefetch_manager = SimpleNamespace(setup=lambda model: None)
+    backend.get_ep_info = lambda: {"ep_size": 1}
+    backend.get_sp_info = lambda: {"sp_size": 1, "sp_rank": 0, "sp_group": None}
+    return backend
+
+
+def test_detached_draft_logits_only_update_mtp(model):
+    backend = _backend(detach_heads=True)
+    backend.prepare_model(model)
+    outputs = model(**_batch(), use_cache=False)
+    outputs.mtp_logits[0].square().mean().backward()
+    assert model.mtp.fc_hidden.weight.grad.norm() > 0
+    assert all(name.startswith("mtp.") for name, param in model.named_parameters() if param.grad is not None)
+
+
 @pytest.mark.parametrize("chunked", [False, True], ids=["regular", "chunked"])
-def test_packed_joint_loss_and_gradients(model, chunked):
+@pytest.mark.parametrize("detach_heads", [False, True], ids=["joint", "detached"])
+def test_packed_joint_loss_and_gradients(model, chunked, detach_heads):
     batch = _batch()
+    text = model.model.language_model
+    labels = batch["input_ids"].clone()
+    image_mask = labels == model.config.image_token_id
+    labels[image_mask] = -100
+    image_embeds = torch.randn(1, 10, text.config.hidden_size)
+
     # A VL template can supply fused embeddings beside the original token IDs.
     # The backbone consumes these, and the draft uses its shared lookup on the IDs.
-    batch["inputs_embeds"] = torch.randn(1, 10, model.config.text_config.hidden_size)
-    labels = batch["input_ids"].clone()
-    labels[labels == model.config.image_token_id] = -100
+    def fused_embeddings():
+        return torch.where(image_mask.unsqueeze(-1), image_embeds, text.embed_tokens(batch["input_ids"]))
+
+    reference_embeds = fused_embeddings()
     main, draft, targets = [], [], []
     for start, stop in ((0, 4), (4, 10)):
         length = stop - start
         cu = torch.tensor([0, length], dtype=torch.int32)
         out = model(
             input_ids=batch["input_ids"][:, start:stop],
-            inputs_embeds=batch["inputs_embeds"][:, start:stop],
+            inputs_embeds=reference_embeds[:, start:stop],
             position_ids=batch["position_ids"][..., start:stop],
             cu_seq_lens_q=cu,
             cu_seq_lens_k=cu,
@@ -418,28 +458,30 @@ def test_packed_joint_loss_and_gradients(model, chunked):
     main_ce = F.cross_entropy(torch.cat(main), torch.cat([sample[1:] for sample in targets]))
     draft_ce = F.cross_entropy(torch.cat(draft), torch.cat([sample[2:] for sample in targets]))
     expected = main_ce + 0.2 * draft_ce
-    text = model.model.language_model
-    parameters = (
+    main_parameters = (
         text.embed_tokens.weight,
         text.layers[0].self_attn.q_proj.weight,
         model.lm_head.weight,
+    )
+    draft_parameters = (
         model.mtp.fc_hidden.weight,
         model.mtp.fc_embedding.weight,
+        model.mtp.layers[0].self_attn.q_proj.weight,
     )
+    parameters = main_parameters + draft_parameters
     auxiliary_grads = torch.autograd.grad(draft_ce, parameters, retain_graph=True)
     assert all(grad.norm() > 0 for grad in auxiliary_grads)
     assert auxiliary_grads[0][model.config.image_token_id].norm() > 0
-    expected_grads = torch.autograd.grad(expected, parameters)
+    if detach_heads:
+        main_grads = torch.autograd.grad(main_ce, main_parameters, retain_graph=True)
+        draft_grads = torch.autograd.grad(0.2 * draft_ce, draft_parameters)
+        expected_grads = main_grads + draft_grads
+    else:
+        expected_grads = torch.autograd.grad(expected, parameters)
 
-    backend = FSDP2Backend.__new__(FSDP2Backend)
-    backend.rank = 0
-    backend.config = EngineConfig.from_dict(
-        {
-            "mtp": {"enabled": True, "loss_scaling_factor": 0.2},
-            "loss_chunk": {"enabled": chunked, "chunk_size": 3},
-        }
-    )
-    backend.get_sp_info = lambda: {"sp_size": 1, "sp_rank": 0, "sp_group": None}
+    backend = _backend(detach_heads=detach_heads, chunked=chunked)
+    backend.prepare_model(model)
+    batch["inputs_embeds"] = fused_embeddings()
     loss, outputs = backend.compute_loss(model, {**batch, "labels": labels}, return_outputs=True)
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(outputs.main_loss, main_ce)

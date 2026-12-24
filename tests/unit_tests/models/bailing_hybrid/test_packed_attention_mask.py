@@ -150,6 +150,7 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         _use_flash_attention_2=True,
         _use_sdpa=False,
         num_nextn_predict_layers=1,
+        _mtp_detach_heads=False,
         rotary_emb=lambda hidden, positions: None,
         norm=torch.nn.Identity(),
         word_embeddings=torch.nn.Embedding(16, 2),

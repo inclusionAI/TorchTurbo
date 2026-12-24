@@ -24,6 +24,7 @@ class TurboModel:
     """Base contract between TorchTurboEngine and TorchTurbo models."""
 
     is_diffusion_model = False  # Set to True for subclasses to indicate a diffusion model (uses block-diffusion loss).
+    mtp_module_names: Iterable[str] = ("mtp",)
 
     def get_norm(self) -> Optional[nn.Module]:
         """Final normalization layer of the model.
@@ -218,10 +219,29 @@ class TurboModel:
     def get_parameter_groups(
         self,
     ) -> dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]]:
-        return {
+        groups: dict[ParameterGroup, Iterable[tuple[str, nn.Parameter]]] = {
             ParameterGroup.ALL: self.named_parameters(),
             ParameterGroup.LANGUAGE_MODEL: self.named_parameters(),
         }
+        mtp_params = tuple(self._named_parameters_from_modules(self.mtp_module_names))
+        if mtp_params:
+            groups[ParameterGroup.MTP] = mtp_params
+        return groups
+
+    def _named_parameters_from_modules(
+        self, module_names: Iterable[str]
+    ) -> Iterator[tuple[str, nn.Parameter]]:
+        seen: set[int] = set()
+        for module_name in module_names:
+            try:
+                module = self.get_submodule(module_name)
+            except AttributeError:
+                continue
+
+            for name, param in module.named_parameters(prefix=module_name):
+                if id(param) not in seen:
+                    seen.add(id(param))
+                    yield name, param
 
     def get_optimizer_recipe(self, optimizer_name: str) -> OptimizerRecipe:
         """Return model semantics for an engine-managed optimizer.
@@ -354,14 +374,3 @@ class TurboVLMModel(TurboModel):
             }
         )
         return groups
-
-    def _named_parameters_from_modules(
-        self, module_names: Iterable[str]
-    ) -> Iterator[tuple[str, nn.Parameter]]:
-        for module_name in module_names:
-            try:
-                module = self.get_submodule(module_name)
-            except AttributeError:
-                continue
-
-            yield from module.named_parameters(prefix=module_name)

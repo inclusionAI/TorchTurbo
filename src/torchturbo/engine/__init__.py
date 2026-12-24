@@ -56,6 +56,7 @@ from .config import (
     OptimizerConfig,
     ParameterGroup,
     QKClipConfig,
+    RuntimeConfig,
     build_from_args,
 )
 from .core import TorchTurboEngine
@@ -121,6 +122,7 @@ __all__ = [
     "OptimizerConfig",
     "ParameterGroup",
     "QKClipConfig",
+    "RuntimeConfig",
     # Engine
     "BaseBackend",
     "BaseCheckpointManager",

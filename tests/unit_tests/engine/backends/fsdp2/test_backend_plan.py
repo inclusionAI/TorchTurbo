@@ -18,8 +18,10 @@ import torch.nn as nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.config import CPUOffloadMode
+from torchturbo.engine.config import MTPConfig, ParameterGroup
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
+from torchturbo.models.base import TurboModel, TurboVLMModel
 from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 from torchturbo.parallel import (
     FSDPParallelPlan,
@@ -60,7 +62,7 @@ def module_tags(module):
 def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
-        mtp=types.SimpleNamespace(enabled=mtp_enabled),
+        mtp=MTPConfig(enabled=mtp_enabled),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
     return backend
@@ -203,12 +205,61 @@ def test_grad_norm_matches_pytorch(monkeypatch, full_offload, norm_type, max_nor
     reference = nn.Parameter(parameter.detach().clone())
     reference.grad = parameter.grad.clone()
 
-    norm = backend.clip_grad_norm_([parameter], max_norm, norm_type)
+    norm = backend.clip_grad_norm_(
+        {ParameterGroup.ALL: [("parameter", parameter)]}, max_norm, norm_type
+    )
     expected = nn.utils.clip_grad_norm_([reference], max_norm, norm_type)
 
     torch.testing.assert_close(norm, expected)
     torch.testing.assert_close(parameter.grad, reference.grad)
-    assert backend.clip_grad_norm_([], max_norm, norm_type).item() == 0.0
+    assert (
+        backend.clip_grad_norm_({ParameterGroup.ALL: ()}, max_norm, norm_type).item()
+        == 0.0
+    )
+
+
+@pytest.mark.parametrize("base", [TurboModel, TurboVLMModel])
+@pytest.mark.parametrize("full_offload", [False, True])
+@pytest.mark.parametrize("predictor_only", [False, True])
+def test_detached_mtp_gradient_clipping(monkeypatch, base, full_offload, predictor_only):
+    backend = make_backend(mtp_enabled=True)
+    backend.config.mtp.detach_heads = True
+    backend.fsdp_config = fsdp_config(full_offload=full_offload)
+    backend._mesh = None
+    backend._device_runtime = types.SimpleNamespace(device=torch.device("cpu"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **kwargs: None)
+
+    class Model(base, nn.Module):
+        pass
+
+    model = Model()
+    model.main = nn.Parameter(torch.zeros(2))
+    model.mtp = nn.Linear(2, 1)
+
+    def check_clipping():
+        main = model.main
+        predictor = model.mtp
+        if not predictor_only:
+            main.grad = torch.tensor([3.0, 4.0])
+        predictor.weight.grad = torch.tensor([[6.0, 8.0]])
+        predictor.bias.grad = None
+
+        norm = backend.clip_grad_norm_(model.get_parameter_groups(), max_norm=1.0)
+        assert norm.item() == (10.0 if predictor_only else 5.0)
+        if not predictor_only:
+            torch.testing.assert_close(main.grad, torch.tensor([0.6, 0.8]))
+        torch.testing.assert_close(predictor.weight.grad, torch.tensor([[0.6, 0.8]]))
+        assert predictor.bias.grad is None
+
+    check_clipping()
+
+    old_main, old_weight = model.main, model.mtp.weight
+    state_dict = model.state_dict()
+    model.load_state_dict(state_dict, assign=True)
+    assert model.main is not old_main
+    assert model.mtp.weight is not old_weight
+
+    check_clipping()
 
 
 class CheckpointBlock(TaggedModule):
