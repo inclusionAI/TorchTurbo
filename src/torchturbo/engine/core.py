@@ -1123,9 +1123,8 @@ class TorchTurboEngine:
         if model.training:
             MoEAuxLossAutoScaler.set_loss_scale(1.0 / gradient_accumulation_steps)
 
-        runtime_inputs = model.get_moe_runtime_inputs(
-            inputs, self._get_parallel_context()
-        )
+        parallel_context = self._get_parallel_context()
+        runtime_inputs = model.get_moe_runtime_inputs(inputs, parallel_context)
         if model.training and torch.is_grad_enabled() and self.config.moe.requires_supervised_token_count:
             if num_items_in_batch is None:
                 raise ValueError(
