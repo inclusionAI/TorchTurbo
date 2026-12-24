@@ -1,6 +1,7 @@
 """Custom functools utilities for torch_turbo."""
 
 import functools
+from itertools import chain
 import torch
 
 
@@ -13,7 +14,18 @@ def _same_tensor(a, b):
         and a.storage_offset() == b.storage_offset()
         and a.dtype == b.dtype
         and a.device == b.device
+        and (a is b or a._version == b._version)
     )
+
+
+def _tensor_versions(args, kwargs):
+    versions = {}
+    for key, value in chain(enumerate(args), kwargs.items()):
+        if isinstance(value, torch.Tensor):
+            if value.is_inference():
+                return None
+            versions[key] = value._version
+    return versions
 
 
 def _args_match(old_args, new_args, old_kwargs, new_kwargs):
@@ -43,7 +55,8 @@ def cache(user_function):
     Simple single-item cache decorator for functions with tensor arguments.
 
     Only cache-hits when tensors share the same storage and view (data_ptr +
-    shape + stride + offset match), so no data transfer is needed.
+    shape + stride + offset match) and the tensor versions are unchanged.
+    Inference-mode calls and inference tensors bypass caching.
     Suitable for deterministic functions like get_cu_seqlens_npu.
 
     Only keeps the most recent cache entry. When args change, old cache is cleared.
@@ -61,26 +74,40 @@ def cache(user_function):
     """
     _cache_args = None
     _cache_kwargs = None
+    _cache_versions = None
     _cache_value = None
 
     @functools.wraps(user_function)
     def wrapper(*args, **kwargs):
-        nonlocal _cache_args, _cache_kwargs, _cache_value
+        nonlocal _cache_args, _cache_kwargs, _cache_versions, _cache_value
 
-        if _cache_args is not None and _args_match(_cache_args, args, _cache_kwargs, kwargs):
+        if torch.is_inference_mode_enabled():
+            return user_function(*args, **kwargs)
+
+        versions = _tensor_versions(args, kwargs)
+        if versions is None:
+            return user_function(*args, **kwargs)
+
+        if (
+            _cache_args is not None
+            and _cache_versions == versions
+            and _args_match(_cache_args, args, _cache_kwargs, kwargs)
+        ):
             return _cache_value
 
         result = user_function(*args, **kwargs)
         _cache_args = args
         _cache_kwargs = kwargs
+        _cache_versions = versions
         _cache_value = result
 
         return _cache_value
 
     def cache_clear():
-        nonlocal _cache_args, _cache_kwargs, _cache_value
+        nonlocal _cache_args, _cache_kwargs, _cache_versions, _cache_value
         _cache_args = None
         _cache_kwargs = None
+        _cache_versions = None
         _cache_value = None
 
     wrapper.cache_clear = cache_clear
