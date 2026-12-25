@@ -1,8 +1,7 @@
-"""LlamaFactory v0 adapter for torchturbo.
+"""LlamaFactory v0 adapter for TorchTurbo.
 
-Activation registers model templates and collects patches before intercepting
-run_exp. For supported stages, RunExpPatch builds the engine and applies the
-collected patches.
+Activation registers model templates, collects patches, and intercepts
+``run_exp``.
 """
 
 from __future__ import annotations
@@ -60,8 +59,7 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         return get_llamafactory_version()
 
     def detect(self) -> bool:
-        """Detect if LlamaFactory v0 is the framework being driven this process.
-        """
+        """Detect if LlamaFactory v0 is active in this process."""
         lf_loaded = any(
             key.startswith("llamafactory") and not key.startswith("llamafactory.v1")
             for key in sys.modules
@@ -78,7 +76,7 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         if self._active:
             return
 
-        # Auto register LF templates/plugins for all torchturbo models
+        # Register LF templates and patches for all registered models.
         self._register_lf_templates()
 
         # Register patches — inner patches applied by RunExpPatch
@@ -116,11 +114,10 @@ class LlamaFactoryV0Adapter(BaseAdapter):
         logger.info_rank0("LlamaFactory v0 adapter deactivated.")
 
     def _register_lf_templates(self) -> None:
-        """Auto-register LF templates/plugins and patches for all models.
+        """Register LF templates and patches for all registered models.
 
-        Looks for ``lf_template.py`` in each model's ``template_package``.
-        Each model that wants LF integration provides its own
-        ``lf_template.py`` with ``register()``, ``get_patches()``, or both.
+        Looks for ``lf_template.py`` in each model's ``template_package`` and
+        invokes optional ``get_patches()`` and ``register()`` hooks.
         """
         import importlib.util
 

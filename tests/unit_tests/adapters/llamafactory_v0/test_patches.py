@@ -821,12 +821,15 @@ def test_activation_registers_model_patches_before_adapter_patches(monkeypatch):
     )
 
     adapter = LlamaFactoryV0Adapter()
-    adapter.activate()
-    adapter.activate()
+    try:
+        adapter.activate()
+        adapter.activate()
 
-    lf_template.register.assert_called_once_with()
-    assert isinstance(adapter._patches[0], Qwen35DummyMediaPatch)
-    assert isinstance(adapter._patches[1], PackedInputCollatorPatch)
+        lf_template.register.assert_called_once_with()
+        assert isinstance(adapter._patches[0], Qwen35DummyMediaPatch)
+        assert isinstance(adapter._patches[1], PackedInputCollatorPatch)
+    finally:
+        adapter.deactivate()
 
 
 @pytest.mark.parametrize("hooks", [("register",), ("get_patches",), ("get_patches", "register")])

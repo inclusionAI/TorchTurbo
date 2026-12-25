@@ -82,8 +82,7 @@ class TestActivate:
     @pytest.mark.parametrize("detected", [[], ["fake"], ["fake", "other"]])
     def test_auto_activation_loads_plugins_only_for_one_adapter(self, monkeypatch, detected):
         import torchturbo
-        from torchturbo.engine import args
-        from torchturbo.models import plugins
+        from torchturbo.engine import args, plugins
 
         monkeypatch.delenv("TORCH_TURBO_DISABLE", raising=False)
         monkeypatch.setattr(torchturbo.FrameworkDetector, "detect_all", lambda: detected)
@@ -91,43 +90,44 @@ class TestActivate:
         monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
         tt_args = args.TorchTurboArgs(plugins=["plugin.py"])
         monkeypatch.setattr(args, "_current_torchturbo_args", None)
-        load = mock.Mock()
-        monkeypatch.setattr(plugins, "load_model_plugins", load)
+        manager = mock.Mock()
+        monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
 
         result = torchturbo.activate(tt_args=tt_args)
         if len(detected) == 1:
             assert result is adapter
             assert args.get_torchturbo_args() is tt_args
-            load.assert_called_once_with(tt_args.plugins)
+            manager.load.assert_called_once_with(tt_args.plugins)
             adapter.activate.assert_called_once_with()
         else:
             assert result is None
             assert args.get_torchturbo_args() is None
-            load.assert_not_called()
+            manager.load.assert_not_called()
             adapter.activate.assert_not_called()
 
-    def test_activation_without_args_does_not_load_stored_plugins(self, monkeypatch):
+    def test_activation_without_args_loads_stored_plugins(self, monkeypatch):
         import torchturbo
-        from torchturbo.engine import args
-        from torchturbo.models import plugins
+        from torchturbo.engine import args, plugins
 
-        stored = args.TorchTurboArgs(plugins=["old.py"])
+        stored = args.TorchTurboArgs(plugins=["stored.py"])
         monkeypatch.setattr(args, "_current_torchturbo_args", stored)
         adapter = mock.Mock(is_active=False)
         monkeypatch.setattr(torchturbo, "get_adapter", lambda name: adapter)
-        load = mock.Mock()
-        monkeypatch.setattr(plugins, "load_model_plugins", load)
+        manager = mock.Mock()
+        monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
 
         assert torchturbo.activate("fake") is adapter
-        load.assert_not_called()
+        manager.load.assert_called_once_with(stored.plugins)
         assert args.get_torchturbo_args() is stored
         adapter.activate.assert_called_once_with()
 
     def test_activate_patches_dynamic_module_loading(self, monkeypatch):
         import torchturbo
+        from torchturbo.engine import args
         from torchturbo.utils import transformers_utils
 
         dynamic_module_utils = pytest.importorskip("transformers.dynamic_module_utils")
+        monkeypatch.setattr(args, "_current_torchturbo_args", None)
         monkeypatch.setattr(
             dynamic_module_utils,
             "get_class_in_module",

@@ -16,7 +16,6 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_leaves
 
-from torchturbo.engine.plugins import OpPlugin
 from torchturbo.logging import get_logger
 from torchturbo.runtime import TurboDevice
 
@@ -88,6 +87,18 @@ class OpPluginSpec:
     name: str
     bindings: list[OpBinding]
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or "::" in self.name:
+            raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
+        bindings = list(self.bindings)
+        prefix = f"{self.name}::"
+        for binding in bindings:
+            if not isinstance(binding, OpBinding):
+                raise TypeError("OpPluginSpec.bindings must contain OpBinding values.")
+            if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
+                raise ValueError(f"impl_name must use the {prefix!r} namespace.")
+        object.__setattr__(self, "bindings", bindings)
+
     def register_impls(self, *, registry: OpRegistry) -> dict[str, type[OpImpl]]:
         """Build, validate, and register implementations without executing targets."""
         impl_classes: dict[str, type[OpImpl]] = {}
@@ -124,26 +135,6 @@ class OpPluginSpec:
             if impl_name in impl_names:
                 raise ValueError(f"Duplicate op implementation {impl_name!r}.")
             impl_names.add(impl_name)
-
-
-def collect_op_plugin_specs(plugins: list[OpPlugin]) -> list[OpPluginSpec]:
-    """Validate operator bindings and return specs ordered by plugin name."""
-    specs: dict[str, OpPluginSpec] = {}
-    for plugin in plugins:
-        name = type(plugin).plugin_name
-        if not isinstance(name, str) or not name or "::" in name:
-            raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
-        if name in specs:
-            raise ValueError(f"Duplicate plugin ID {name!r}.")
-        bindings = list(plugin.get_bindings())
-        for binding in bindings:
-            if not isinstance(binding, OpBinding):
-                raise TypeError("get_bindings() must return OpBinding values.")
-            prefix = f"{name}::"
-            if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
-                raise ValueError(f"impl_name must use the {prefix!r} namespace.")
-        specs[name] = OpPluginSpec(name, bindings)
-    return [specs[name] for name in sorted(specs)]
 
 
 class PluginOpImpl(OpImpl):
@@ -323,5 +314,4 @@ def _bind_impl_class(
 __all__ = [
     "OpBinding",
     "OpPluginSpec",
-    "collect_op_plugin_specs",
 ]

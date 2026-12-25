@@ -25,7 +25,7 @@ logger = get_logger(__name__)
 
 
 def register_turbo_models_to_swift() -> None:
-    """Install built-in and plugin model specs before Swift parses model_type."""
+    """Register all TorchTurbo models into Swift's MODEL_MAPPING."""
     from swift.model import Model, ModelGroup, ModelMeta, register_model
     from swift.model.model_meta import MODEL_MAPPING
 
@@ -64,7 +64,7 @@ def register_turbo_models_to_swift() -> None:
         )
         register_model(meta)
 
-    # Qwen4 integrations reuse the Qwen3.5 MoE loader regardless of discovery order.
+    # Run swift_template hooks in a second pass so hooks can reference other registered turbo models.
     for _, module_path in registry.iter_model_module_paths("swift_template"):
         if importlib.util.find_spec(module_path) is None:
             continue

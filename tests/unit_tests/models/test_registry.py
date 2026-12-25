@@ -230,3 +230,37 @@ def test_builtin_templates_use_the_model_package():
     spec = get_model_spec("bailing_hybrid")
     assert spec.template_package == "torchturbo.models.bailing_hybrid"
     assert spec.get_module_path("lf_template") == "torchturbo.models.bailing_hybrid.lf_template"
+
+
+def test_registering_model_while_adapter_active_raises_before_hf_registration(
+    monkeypatch, isolated_registration
+):
+    from torchturbo.registry import BaseAdapter
+    from torchturbo.registry import registry as adapter_registry
+
+    class FakeAdapter(BaseAdapter):
+        def detect(self) -> bool:
+            return True
+
+        def activate(self) -> None:
+            self._active = True
+
+        def deactivate(self) -> None:
+            self._active = False
+
+        def get_framework_version(self) -> str:
+            return "1.0"
+
+    adapter = FakeAdapter()
+    monkeypatch.setattr(adapter_registry, "_adapters", {"fake": (adapter, 0)})
+
+    adapter.activate()
+    with pytest.raises(RuntimeError, match="already active"):
+        _register_model_plugin(ExamplePlugin(SPEC))
+    AutoConfig.register.assert_not_called()
+    AutoModelForCausalLM.register.assert_not_called()
+    assert get_model_spec(SPEC.name) is None
+
+    adapter.deactivate()
+    _register_model_plugin(ExamplePlugin(SPEC))
+    assert get_model_spec(SPEC.name) is SPEC

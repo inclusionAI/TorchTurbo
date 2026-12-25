@@ -1,5 +1,4 @@
-"""torchturbo models — each model in its own directory.
-"""
+"""TorchTurbo model abstractions and shared model registry."""
 
 from ..engine.config import ParameterGroup
 from .base import TurboModel, TurboVLMModel
@@ -13,8 +12,9 @@ from .registry import (
     register_model,
 )
 
-# Auto-register built-in models
+# Auto-register built-in models and bind the ModelPlugin load hook.
 _register_builtins()
+from . import plugins as _plugins  # noqa: F401
 
 __all__ = [
     "ParameterGroup",

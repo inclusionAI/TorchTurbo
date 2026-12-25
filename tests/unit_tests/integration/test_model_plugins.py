@@ -32,27 +32,31 @@ def _check_engine(model_dir):
     from transformers import AutoConfig, AutoModelForCausalLM
 
     from unit_tests.engine.test_core import DummyBackend
-    from torchturbo.engine import EngineConfig, PluginManager, TorchTurboEngine, register_backend
+    from torchturbo.engine import (
+        EngineConfig,
+        TorchTurboEngine,
+        get_plugin_manager,
+        register_backend,
+    )
     from torchturbo.models import get_all_models, get_model, get_model_spec
-    from torchturbo.models.plugins import load_model_plugins
     from torchturbo.runtime.cpu import CpuRuntime
 
     paths = [str(PLUGIN)]
-    load_model_plugins(paths)
-    from example_vlm.model import ExampleConfig, ExampleModel
-
-    assert get_model("example_vlm") is get_model("example") is ExampleModel
-    assert get_model_spec("example").is_multimodal
-    assert "example_vlm" not in get_all_models()
-    config = AutoConfig.for_model("example_vlm")
-    assert isinstance(config, ExampleConfig)
-    assert isinstance(AutoModelForCausalLM.from_config(config), ExampleModel)
-    config.save_pretrained(model_dir)
-
     register_backend("fsdp2", DummyBackend)
     with patch("torchturbo.engine.core.get_device_runtime", CpuRuntime):
         engine = TorchTurboEngine(EngineConfig(plugin_paths=paths))
-        assert engine.plugin_manager is PluginManager.get_or_create()
+        assert engine.plugin_manager is get_plugin_manager()
+
+        from example_vlm.model import ExampleConfig, ExampleModel
+
+        assert get_model("example_vlm") is get_model("example") is ExampleModel
+        assert get_model_spec("example").is_multimodal
+        assert "example_vlm" not in get_all_models()
+        config = AutoConfig.for_model("example_vlm")
+        assert isinstance(config, ExampleConfig)
+        assert isinstance(AutoModelForCausalLM.from_config(config), ExampleModel)
+        config.save_pretrained(model_dir)
+
         model = engine.build_model(model_dir, load_weights=False)
     assert isinstance(model, ExampleModel)
     assert model.projection.weight.device.type == "cpu"

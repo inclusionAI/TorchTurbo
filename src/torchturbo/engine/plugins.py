@@ -1,7 +1,8 @@
 """Plugin contracts and the process-wide :class:`PluginManager`.
 
-Plugin files register subclasses. Callers request instances by base class
-and handle registration and errors in their own modules.
+Plugin files register :class:`Plugin` subclasses. :class:`PluginManager`
+loads bindings incrementally, runs registered load hooks for matching plugin
+types, and instantiates other plugins lazily on first lookup.
 """
 
 from __future__ import annotations
@@ -9,13 +10,14 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, TypeVar, cast
 
 if TYPE_CHECKING:
     from ..models.registry import TurboModelSpec
-    from ..ops.plugins import OpBinding
+    from ..ops.plugins import OpBinding, OpPluginSpec
 
 from ..logging import get_logger
 
@@ -23,8 +25,10 @@ logger = get_logger(__name__)
 
 
 class Plugin:
-    """Base for every ``--tt_plugin``; ``self.config`` is the bound ``plugin:config``.
-    The plugin base class identifies the interface it implements.
+    """Base for every ``--tt_plugin``.
+
+    ``self.config`` holds the optional ``plugin:config`` path; the subclass
+    type identifies which TorchTurbo plugin contract it implements.
     """
 
     plugin_name: str = ""
@@ -48,31 +52,25 @@ class _PluginBinding:
 
 
 class PluginManager:
-    """Import plugin files at startup and instantiate matching classes on demand.
+    """Import plugin files and instantiate matching classes on demand.
 
-    Use get_or_create for process-wide bindings. Direct construction makes an
-    independent manager for standalone callers.
+    Use :func:`get_plugin_manager` for the process-wide manager, which supports
+    incremental, idempotent :meth:`load` calls.
     """
 
     _instance: "PluginManager | None" = None
+    _load_hooks: list[tuple[type[Plugin], Callable[[Any], None]]] = []
 
-    def __init__(self, entries: list[str] | None = None) -> None:
-        self._bindings = self._normalize_entries(entries or [])
+    def __init__(self, entries: Sequence[str] | None = None) -> None:
+        self._bindings: dict[_PluginBinding, None] = {}
         self._plugins: dict[tuple[_PluginBinding, type[Plugin]], Plugin | None] = {}
-        for binding in self._bindings:
-            if not os.path.isfile(binding.path):
-                raise FileNotFoundError(
-                    f"--tt_plugin does not point to a file: {binding.path}"
-                )
-        for binding in self._bindings:
-            self._discover_plugins(binding)
+        if entries:
+            self.load(entries)
 
     @staticmethod
-    def _normalize_entries(entries: list[str]) -> list[_PluginBinding]:
+    def _normalize_entries(entries: Sequence[str]) -> list[_PluginBinding]:
         """Canonicalize plugin bindings and drop exact duplicates."""
-        normalized: list[_PluginBinding] = []
-        seen: set[_PluginBinding] = set()
-
+        normalized: dict[_PluginBinding, None] = {}
         for entry in entries:
             raw_plugin_path, sep, raw_config = entry.partition(":")
             plugin_path = os.path.abspath(os.path.expanduser(raw_plugin_path))
@@ -82,16 +80,14 @@ class PluginManager:
                 else None
             )
             binding = _PluginBinding(plugin_path, config)
-            if binding in seen:
+            if binding in normalized:
                 logger.warning_rank0(
-                    "Ignoring duplicate --tt_plugin binding: %s:%s",
-                    binding.path,
-                    binding.config,
+                    "Ignoring duplicate --tt_plugin binding: %s",
+                    binding.display(),
                 )
                 continue
-            normalized.append(binding)
-            seen.add(binding)
-        return normalized
+            normalized[binding] = None
+        return list(normalized)
 
     @property
     def entries(self) -> list[str]:
@@ -104,33 +100,77 @@ class PluginManager:
         return self.get_plugins(Plugin)
 
     @classmethod
-    def get_or_create(cls, entries: list[str] | None = None) -> "PluginManager":
-        """Return the process manager, creating it on first use.
+    def register_load_hook(
+        cls,
+        plugin_cls: type[_PluginT],
+        hook: Callable[[_PluginT], None],
+    ) -> None:
+        """Register ``hook`` to run once per matching plugin on load.
 
-        The first call fixes the bindings. Later calls may omit entries or
-        supply the same normalized bindings.
+        If the process-wide manager already exists, ``hook`` also runs for its
+        matching plugins.
         """
-        if cls._instance is None:
-            cls._instance = cls(entries)
-        elif entries is not None:
-            requested = cls._normalize_entries(entries)
-            if requested != cls._instance._bindings:
-                raise ValueError(
-                    "PluginManager is already configured for this process. Requested "
-                    f"plugin bindings differ: current={cls._instance.entries!r}, "
-                    f"requested={[binding.display() for binding in requested]!r}."
-                )
-        return cls._instance
+        entry = (plugin_cls, hook)
+        if entry in cls._load_hooks:
+            return
+        cls._load_hooks.append(entry)
+        if cls._instance is not None:
+            cls._instance._run_hooks(cls._instance._plugins, [entry])
 
-    def _discover_plugins(self, binding: _PluginBinding) -> None:
+    def load(self, entries: Sequence[str]) -> None:
+        """Load any new plugin bindings and run matching load hooks."""
+        new_bindings = [
+            b for b in self._normalize_entries(entries) if b not in self._bindings
+        ]
+        for binding in new_bindings:
+            if not os.path.isfile(binding.path):
+                raise FileNotFoundError(
+                    f"--tt_plugin does not point to a file: {binding.path}"
+                )
+        for binding in new_bindings:
+            pending = self._discover_plugins(binding)
+            self._run_hooks(pending, self._load_hooks)
+            self._plugins.update(pending)
+            self._bindings[binding] = None
+
+    def _discover_plugins(
+        self, binding: _PluginBinding
+    ) -> dict[tuple[_PluginBinding, type[Plugin]], Plugin | None]:
         module = self._import_plugin(binding.path)
-        for cls in vars(module).values():
-            if isinstance(cls, type) and issubclass(cls, Plugin) and cls.plugin_name:
-                self._plugins[binding, cls] = None
+        return {
+            (binding, cls): None
+            for cls in vars(module).values()
+            if isinstance(cls, type) and issubclass(cls, Plugin) and cls.plugin_name
+        }
+
+    @staticmethod
+    def _init_plugin(
+        store: dict[tuple[_PluginBinding, type[Plugin]], Plugin | None],
+        key: tuple[_PluginBinding, type[Plugin]],
+    ) -> Plugin:
+        plugin = store[key]
+        if plugin is None:
+            binding, cls = key
+            plugin = cls(config=binding.config)
+            store[key] = plugin
+            logger.info_rank0(
+                "Initialized plugin '%s' (%s)", cls.plugin_name, cls.__name__
+            )
+        return plugin
+
+    def _run_hooks(
+        self,
+        store: dict[tuple[_PluginBinding, type[Plugin]], Plugin | None],
+        hooks: Sequence[tuple[type[Plugin], Callable[[Any], None]]],
+    ) -> None:
+        for plugin_cls, hook in hooks:
+            for key in store:
+                if issubclass(key[1], plugin_cls):
+                    hook(self._init_plugin(store, key))
 
     @staticmethod
     def _import_plugin(path: str):
-        """Cache each plugin by its normalized path, independent of load order."""
+        """Import a plugin module once, keyed by normalized path."""
         plugin_dir = os.path.dirname(path)
         if plugin_dir not in sys.path:
             sys.path.insert(0, plugin_dir)
@@ -155,17 +195,18 @@ class PluginManager:
 
     def get_plugins(self, plugin_cls: type[_PluginT]) -> list[_PluginT]:
         """Return matching plugins in binding order, sharing instances across queries."""
-        matches: list[_PluginT] = []
-        for key, plugin in self._plugins.items():
-            binding, cls = key
-            if not issubclass(cls, plugin_cls):
-                continue
-            if plugin is None:
-                plugin = cls(config=binding.config)
-                self._plugins[key] = plugin
-                logger.info_rank0("Initialized plugin '%s' (%s)", cls.plugin_name, cls.__name__)
-            matches.append(cast(_PluginT, plugin))
-        return matches
+        return [
+            cast(_PluginT, self._init_plugin(self._plugins, key))
+            for key in self._plugins
+            if issubclass(key[1], plugin_cls)
+        ]
+
+
+def get_plugin_manager() -> PluginManager:
+    """Return the process-wide :class:`PluginManager`."""
+    if PluginManager._instance is None:
+        PluginManager._instance = PluginManager()
+    return PluginManager._instance
 
 
 def register_plugin(name: str) -> Callable:
@@ -204,6 +245,12 @@ class OpPlugin(Plugin):
         """Return bindings without importing or initializing device kernels."""
         raise NotImplementedError
 
+    def to_spec(self) -> OpPluginSpec:
+        """Build a validated :class:`OpPluginSpec` snapshot from this plugin."""
+        from ..ops.plugins import OpPluginSpec
+
+        return OpPluginSpec(type(self).plugin_name, self.get_bindings())
+
 
 class ModelPlugin(Plugin):
     """Contribute model classes and metadata through the model registry."""
@@ -220,7 +267,7 @@ class DatasetPrepareContext:
     encode_fn: Callable[[Mapping], dict]                         # encode function to produce input_ids
     preprocess: Callable[[Any], Any]                             # normalize datasets
     max_length: int                                              # length cap
-    show_dataset: Optional[Callable[[Any, Any], Any]] = None     # auxiluary logging function
+    show_dataset: Optional[Callable[[Any, Any], Any]] = None     # auxiliary logging function
     cache_path: Optional[str] = None                             # cache dir
     num_proc: int = 1                                            # parallel encode workers
     seed: int = 42
@@ -263,5 +310,6 @@ __all__ = [
     "DatasetPrepareContext",
     "ModelPlugin",
     "OpPlugin",
+    "get_plugin_manager",
     "register_plugin",
 ]

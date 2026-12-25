@@ -74,6 +74,7 @@ from .plugins import (
     OpPlugin,
     Plugin,
     PluginManager,
+    get_plugin_manager,
     register_plugin,
 )
 
@@ -130,12 +131,13 @@ __all__ = [
     "build_model_fqn_map",
     # Distributed
     "init_process_group_if_needed",
-    # Plugins (generic plugin lifecycle and contracts)
+    # Plugins
     "DatasetPlugin",
     "DatasetPrepareContext",
     "ModelPlugin",
     "OpPlugin",
     "Plugin",
     "PluginManager",
+    "get_plugin_manager",
     "register_plugin",
 ]
