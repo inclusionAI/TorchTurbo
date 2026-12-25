@@ -594,12 +594,17 @@ class OpDispatcher:
         query_offset: int,
         block_size: int,
         topk: int,
+        projection_dtype: torch.dtype | None = None,
         impl: str | None = None,
     ) -> torch.Tensor:
-        """Select global packed KV rows with -1 for unused slots."""
+        """Select global packed KV rows with -1 for unused slots.
+
+        Providers receive projection_dtype (default None) and may use it to
+        restore the projection precision used before RoPE.
+        """
         return self._dispatch(
             "qsa_indexer", query, keys, cu_seq_lens, query_offset=query_offset,
-            block_size=block_size, topk=topk, impl=impl,
+            block_size=block_size, topk=topk, projection_dtype=projection_dtype, impl=impl,
         )
 
     def qsa_attention(
