@@ -196,7 +196,7 @@ def test_duplicate_path_binding_is_loaded_once(module, tmp_path):
     assert manager.entries == [f"{plugin_file}:{config}"]
 
 
-def test_try_consume_runs_consumer_only_on_matching_plugins(module, tmp_path):
+def test_get_plugins_filters_by_base_class(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
         "from torchturbo.engine.plugins import DatasetPlugin, register_plugin\n"
@@ -206,25 +206,40 @@ def test_try_consume_runs_consumer_only_on_matching_plugins(module, tmp_path):
     )
     manager = module.PluginManager([plugin_file])
 
-    seen: list = []
+    datasets = manager.get_plugins(module.DatasetPlugin)
+    assert [plugin.dataset_names() for plugin in datasets] == [["a"]]
+    assert manager.get_plugins(module.OpPlugin) == []
+    assert manager.get_plugins(module.Plugin) == datasets
 
-    class _C(module.PluginConsumer):
-        def matches(self, plugin):
-            return isinstance(plugin, module.DatasetPlugin)
 
-        def consume(self, plugin):
-            seen.append(plugin.dataset_names())
+def test_lazy_instances_are_shared_across_types_and_isolated_by_binding(module, tmp_path):
+    path = _write_plugin(tmp_path, """
+from torchturbo.engine.plugins import DatasetPlugin, OpPlugin, register_plugin
 
-    class _NonMatching(module.PluginConsumer):
-        def matches(self, plugin):
-            return False
+@register_plugin("both")
+class Both(DatasetPlugin, OpPlugin):
+    calls = []
 
-        def consume(self, plugin):
-            seen.append("nope")
+    def __init__(self, config):
+        super().__init__(config)
+        self.calls.append(config)
 
-    manager.try_consume(_C())
-    manager.try_consume(_NonMatching())
-    assert seen == [["a"]]
+Alias = Both
+""")
+    configs = [str(tmp_path / name) for name in ("first.yaml", "second.yaml")]
+    manager = module.PluginManager([f"{path}:{config}" for config in configs])
+    cls = manager._import_plugin(path).Both
+    assert manager.get_plugins(module.ModelPlugin) == []
+    assert cls.calls == []
+
+    first, second = manager.get_plugins(module.OpPlugin)
+    assert first is not second
+    assert [first.config, second.config] == configs
+    assert manager.get_plugins(module.DatasetPlugin) == [first, second]
+    assert manager.get_plugins(cls) == [first, second]
+    assert manager.plugins == [first, second]
+    assert cls.calls == configs
+
 
 def test_checkpoint_export_plugin_loads_without_platform_sdk(module, tmp_path):
     plugin_file = _write_plugin(

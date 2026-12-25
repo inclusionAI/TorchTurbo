@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from torchturbo.engine.plugins import OpPlugin
 from torchturbo.runtime import DeviceRuntime
 
 from .base import OpPolicy
 from .dispatcher import OpDispatcher
-from .plugins import OpPluginSpec
+from .plugins import OpPluginSpec, collect_op_plugin_specs
 from .registry import registry
 
 _OPS: OpDispatcher | None = None
@@ -18,7 +19,7 @@ def get_or_create_ops(
     device_runtime: DeviceRuntime,
     default_policy: OpPolicy = OpPolicy.AUTO,
     overrides: Mapping[str, str] | None = None,
-    plugin_specs: list[OpPluginSpec] | None = None,
+    op_plugins: list[OpPlugin] | None = None,
 ) -> OpDispatcher:
     """Return or create the process-wide dispatcher.
 
@@ -29,22 +30,22 @@ def get_or_create_ops(
     if not isinstance(default_policy, OpPolicy):
         raise TypeError("default_policy must be an OpPolicy.")
     requested_overrides = dict(overrides or {})
-    requested_plugins = plugin_specs if plugin_specs is not None else []
+    requested_specs = collect_op_plugin_specs(op_plugins or [])
 
     if _OPS is None:
         _OPS = OpDispatcher(
             device_runtime=device_runtime,
             registry=registry,
-            plugin_specs=requested_plugins,
+            plugin_specs=requested_specs,
             default_policy=default_policy,
             overrides=requested_overrides,
         )
-        _OPS_PLUGIN_SPECS = requested_plugins.copy()
+        _OPS_PLUGIN_SPECS = requested_specs
         return _OPS
 
     conflicts: list[str] = []
-    if _OPS_PLUGIN_SPECS != requested_plugins:
-        conflicts.append(f"plugin_specs={_OPS_PLUGIN_SPECS!r} vs {requested_plugins!r}")
+    if _OPS_PLUGIN_SPECS != requested_specs:
+        conflicts.append(f"plugin_specs={_OPS_PLUGIN_SPECS!r} vs {requested_specs!r}")
     if _OPS.device_runtime.turbo_device != device_runtime.turbo_device:
         conflicts.append(
             f"device={_OPS.device_runtime.turbo_device.value!r} vs "

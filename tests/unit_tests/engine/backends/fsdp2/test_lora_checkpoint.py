@@ -17,10 +17,7 @@ from transformers import PretrainedConfig
 
 from torchturbo.engine.backends.fsdp2.checkpoint.manager import FSDP2CheckpointManager
 from torchturbo.engine.checkpoint import CheckpointFormat, layout
-from torchturbo.engine.checkpoint.coordinator import (
-    CheckpointCoordinator,
-    CheckpointExportPluginConsumer,
-)
+from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.weight_converter import BaseWeightConverter
 from torchturbo.runtime.cpu import CpuRuntime
@@ -67,7 +64,7 @@ def checkpoint_manager(tmp_path):
             EngineConfig.from_dict({"checkpoint": {"hf_export": "final"}}),
             manager,
             parallel_context=parallel_context,
-            export_plugin_consumer=CheckpointExportPluginConsumer(),
+            export_plugins=[],
         )
     finally:
         dist.destroy_process_group()

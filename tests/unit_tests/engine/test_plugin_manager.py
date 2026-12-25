@@ -9,9 +9,9 @@ from unittest.mock import Mock
 import pytest
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from torchturbo.engine.plugins import ModelPlugin, Plugin, PluginConsumer, PluginManager
+from torchturbo.engine.plugins import DatasetPlugin, ModelPlugin, PluginManager
 from torchturbo.models import get_model, get_model_spec
-from torchturbo.models.plugins import ModelPluginConsumer, load_model_plugins
+from torchturbo.models.plugins import load_model_plugins
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +51,8 @@ def _write_model_plugin(path, name: str) -> str:
 def test_model_consumer_registers_hf_classes_before_lookup(tmp_path):
     path = _write_model_plugin(tmp_path / "plugin.py", "plugin_model")
     manager = PluginManager.get_or_create([path])
-    assert isinstance(manager.plugins[0], ModelPlugin)
-
-    manager.try_consume(ModelPluginConsumer(), strict=True)
+    load_model_plugins([path])
+    assert len(manager.get_plugins(ModelPlugin)) == 1
 
     spec = get_model_spec("plugin_model")
     assert spec is not None
@@ -77,6 +76,36 @@ def test_same_filename_plugins_register_their_own_model_classes(tmp_path):
     assert get_model("first").config_class.model_type == "first"
     assert get_model("second").config_class.model_type == "second"
     assert get_model("first") is not get_model("second")
+
+
+def test_model_registration_does_not_initialize_other_plugin_types(tmp_path):
+    from torchturbo.engine.plugins import CheckpointExportPlugin
+
+    path = tmp_path / "plugin.py"
+    _write_model_plugin(path, "standalone")
+    with path.open("a") as stream:
+        stream.write(textwrap.dedent("""
+            from torchturbo.engine.plugins import CheckpointExportPlugin, DatasetPlugin
+
+            @register_plugin("dataset")
+            class Dataset(DatasetPlugin):
+                def __init__(self, config):
+                    raise ValueError("bad dataset config")
+
+            @register_plugin("export")
+            class Export(CheckpointExportPlugin):
+                def __init__(self, config):
+                    raise ValueError("bad export config")
+        """))
+
+    load_model_plugins([str(path)])
+
+    assert get_model("standalone") is not None
+    manager = PluginManager.get_or_create()
+    with pytest.raises(ValueError, match="bad dataset config"):
+        manager.get_plugins(DatasetPlugin)
+    with pytest.raises(ValueError, match="bad export config"):
+        manager.get_plugins(CheckpointExportPlugin)
 
 
 def test_lf_launcher_registers_plugin_before_adapter_activation(monkeypatch):
@@ -164,30 +193,22 @@ def test_later_conflict_preserves_first_plugin(tmp_path):
     AutoModelForCausalLM.register.assert_called_once()
 
 
-def test_custom_consumer_is_created_and_owned_by_caller(tmp_path):
-    path = tmp_path / "plugin.py"
-    path.write_text(
-        textwrap.dedent(
-            """
-            from torchturbo.engine.plugins import Plugin, register_plugin
+def test_swift_dataset_registration_skips_failed_plugin():
+    from types import SimpleNamespace
 
+    from torchturbo.adapters.msswift.plugins import DatasetPluginBridge
 
-            @register_plugin("generic")
-            class Generic(Plugin):
-                pass
-            """
-        )
-    )
-    manager = PluginManager([str(path)])
-    seen: list[Plugin] = []
+    class Broken(DatasetPlugin):
+        def dataset_names(self):
+            raise RuntimeError("bad dataset")
 
-    class Consumer(PluginConsumer):
-        def matches(self, plugin):
-            return isinstance(plugin, Plugin)
+    class Provided(DatasetPlugin):
+        def dataset_names(self):
+            return ["train"]
 
-        def consume(self, plugin):
-            seen.append(plugin)
+        def provides_dataset(self, name):
+            return True
 
-    manager.try_consume(Consumer(), strict=True)
-    manager.try_consume(Consumer(), strict=True)
-    assert seen == [manager.plugins[0], manager.plugins[0]]
+    plugin = Provided()
+    bridge = DatasetPluginBridge([Broken(), plugin])
+    assert bridge.resolve_dataset(SimpleNamespace(dataset=["train"])) == ("train", plugin)

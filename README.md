@@ -182,6 +182,10 @@ Muon supports `full` and `optimizer` CPU offload, and
 `optimizer_memory_fraction=0` selects CPU Newton-Schulz and CPU exchange. These
 paths are experimental until they are fully validated.
 
+### Plugin lifecycle
+
+TorchTurbo imports each `--tt_plugin` file at startup. Use `manager.get_plugins(DatasetPlugin)`, for example, to initialize only matching classes. Queries preserve binding order and share one instance per file, configuration and class, even across plugin interfaces. Accessing `manager.plugins` initializes all configured plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
+
 ### Model plugins
 
 Pass `--tt_plugin path/to/plugin.py` for each plugin file. In `get_model_specs()`, pass the model class directly, as in the [example plugin](tests/unit_tests/fixtures/model_plugin/plugin.py).

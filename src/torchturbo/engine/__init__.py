@@ -73,7 +73,6 @@ from .plugins import (
     ModelPlugin,
     OpPlugin,
     Plugin,
-    PluginConsumer,
     PluginManager,
     register_plugin,
 )
@@ -137,7 +136,6 @@ __all__ = [
     "ModelPlugin",
     "OpPlugin",
     "Plugin",
-    "PluginConsumer",
     "PluginManager",
     "register_plugin",
 ]

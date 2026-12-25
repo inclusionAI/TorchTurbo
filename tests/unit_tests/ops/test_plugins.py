@@ -17,8 +17,8 @@ from torchturbo.ops import (
     get_or_create_ops,
 )
 from torchturbo.ops.plugins import (
-    OpPluginConsumer,
     OpPluginSpec,
+    collect_op_plugin_specs,
 )
 from torchturbo.ops.registry import registry
 from torchturbo.runtime import TurboDevice
@@ -211,19 +211,21 @@ def test_common_loader_rejects_cross_source_overwrites():
         )
 
 
-def dispatcher(module, *bindings, **kwargs):
-    selected = list(bindings) or [binding(target=module.square)]
-
+def external_ops(bindings):
     @register_plugin("external")
     class ExternalOps(OpPlugin):
         def get_bindings(self):
-            return selected
+            return bindings
 
-    consumer = OpPluginConsumer()
-    consumer.consume(ExternalOps())
-    module.plugin = consumer.specs[0]
+    return ExternalOps()
+
+
+def dispatcher(module, *bindings, **kwargs):
+    selected = list(bindings) or [binding(target=module.square)]
+    specs = collect_op_plugin_specs([external_ops(selected)])
+    module.plugin = specs[0]
     return plugin_dispatcher(
-        consumer.specs,
+        specs,
         device_runtime=CpuRuntime(), registry=_test_registry(),
         **kwargs,
     )
@@ -240,12 +242,12 @@ def _test_registry():
 def test_plugin_metadata_uses_global_registry(plugin_module, monkeypatch):
     singleton = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(singleton, "_OPS", None)
-    spec = OpPluginSpec("external", [binding()])
+    plugin = external_ops([binding()])
     OpDispatcher(device_runtime=CpuRuntime(), registry=registry)
-    ops = get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=[spec])
+    ops = get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[plugin])
     assert ops.registry is registry
-    assert registry.get_by_impl_name("external::square") == spec.bindings[0].to_spec()
-    assert get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=[spec]) is ops
+    assert registry.get_by_impl_name("external::square") == binding().to_spec()
+    assert get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[plugin]) is ops
     torch.testing.assert_close(ops.plugin_square(torch.tensor([2.])), torch.tensor([4.]))
 
 
@@ -405,14 +407,14 @@ def test_invalid_op_identifiers_rejected(plugin_module, op_name):
         dispatcher(plugin_module, binding(op_name=op_name))
 
 
-def test_consumer_rejects_invalid_bindings():
+def test_collect_op_plugin_specs_rejects_invalid_bindings():
     @register_plugin("external")
     class InvalidOps(OpPlugin):
         def get_bindings(self):
             return ["invalid"]
 
     with pytest.raises(TypeError, match="OpBinding"):
-        OpPluginConsumer().consume(InvalidOps())
+        collect_op_plugin_specs([InvalidOps()])
 
 
 def test_setup_context_requires_backward(plugin_module):
@@ -423,27 +425,29 @@ def test_setup_context_requires_backward(plugin_module):
 def test_singleton_compares_plugins(plugin_module, monkeypatch):
     singleton = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(singleton, "_OPS", None)
-    spec = OpPluginSpec("external", [binding()])
-    specs = [spec]
-    ops = get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=specs)
-    specs.clear()
-    assert get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=[spec]) is ops
+    plugins = [external_ops([binding()])]
+    ops = get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=plugins)
+    plugins.clear()
+    equivalent = external_ops([binding()])
+    assert get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[equivalent]) is ops
     with pytest.raises(RuntimeError, match="plugin_specs"):
         get_or_create_ops(device_runtime=CpuRuntime())
-    changed = OpPluginSpec("external", [binding(target=plugin_module.detached)])
+    changed = external_ops([binding(target=plugin_module.detached)])
     with pytest.raises(RuntimeError, match="plugin_specs"):
-        get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=[changed])
+        get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[changed])
+    with pytest.raises(ValueError, match="Duplicate plugin ID"):
+        get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[equivalent, changed])
 
 
 def test_failed_initialization_keeps_registered_metadata(plugin_module, monkeypatch):
     singleton = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(singleton, "_OPS", None)
-    spec = OpPluginSpec("external", [binding()])
+    plugin = external_ops([binding()])
     with pytest.raises(RuntimeError, match="Invalid override"):
-        get_or_create_ops(device_runtime=CpuRuntime(), plugin_specs=[spec],
+        get_or_create_ops(device_runtime=CpuRuntime(), op_plugins=[plugin],
                           overrides={"plugin_square": "missing"})
     assert singleton._OPS is None
-    assert registry.get_by_impl_name("external::square") == spec.bindings[0].to_spec()
+    assert registry.get_by_impl_name("external::square") == binding().to_spec()
 
 
 def test_missing_dependency_diagnostic_survives_later_unavailable_candidate(plugin_module, caplog):
@@ -572,10 +576,8 @@ def test_duplicate_plugin_ids_and_references():
         def get_bindings(self):
             return [binding()]
 
-    consumer = OpPluginConsumer()
-    consumer.consume(ExternalOps())
     with pytest.raises(ValueError, match="Duplicate plugin ID"):
-        consumer.consume(ExternalOps())
+        collect_op_plugin_specs([ExternalOps(), ExternalOps()])
 
 
 def test_plugin_cannot_override_builtin_impl(plugin_module):
@@ -611,33 +613,21 @@ def test_availability_check_is_cached(plugin_module):
     assert len(calls) == 1
 
 
-def test_consumer_errors_propagate_in_strict_mode():
+def test_op_plugin_errors_propagate():
     @register_plugin("broken")
     class BrokenOps(OpPlugin):
         def get_bindings(self):
             raise RuntimeError("bad operator configuration")
 
-    manager = PluginManager()
-    manager._plugins = [BrokenOps()]
     with pytest.raises(RuntimeError, match="bad operator configuration"):
-        manager.try_consume(OpPluginConsumer(), strict=True)
-
-
-def test_non_operator_plugins_are_ignored():
-    from torchturbo.engine.plugins import Plugin
-
-    manager = PluginManager()
-    manager._plugins = [Plugin()]
-    consumer = OpPluginConsumer()
-    manager.try_consume(consumer, strict=True)
-    assert consumer.specs == []
+        collect_op_plugin_specs([BrokenOps()])
 
 
 def test_shared_loader_supports_multiple_plugins_and_bound_config(tmp_path):
     config = tmp_path / "operator.conf"
     config.write_text("square")
     paths = []
-    for name, priority in (("first_ops", 10), ("second_ops", 20)):
+    for name, priority in (("second_ops", 20), ("first_ops", 10)):
         path = tmp_path / f"{name}.py"
         path.write_text(
             "from pathlib import Path\n"
@@ -655,10 +645,9 @@ def test_shared_loader_supports_multiple_plugins_and_bound_config(tmp_path):
         )
         paths.append(f"{path}:{config}")
     manager = PluginManager(paths)
-    consumer = OpPluginConsumer()
-    manager.try_consume(consumer, strict=True)
-    assert [spec.name for spec in consumer.specs] == ["first_ops", "second_ops"]
-    ops = plugin_dispatcher(consumer.specs, device_runtime=CpuRuntime(), registry=OpRegistry())
+    specs = collect_op_plugin_specs(manager.get_plugins(OpPlugin))
+    assert [spec.name for spec in specs] == ["first_ops", "second_ops"]
+    ops = plugin_dispatcher(specs, device_runtime=CpuRuntime(), registry=OpRegistry())
     x = torch.tensor([3.0], requires_grad=True)
     ops.plugin_square(x).sum().backward()
     torch.testing.assert_close(x.grad, 2 * x.detach())

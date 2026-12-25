@@ -30,7 +30,7 @@ from torchturbo.engine import (
 )
 from torchturbo.engine.backend_registry import _BACKENDS
 from torchturbo.engine.backends.fsdp2.config import FSDPConfig
-from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator
 from torchturbo.engine.optimizers import (
     MuonParameterSpec,
     MuonRecipe,
@@ -256,12 +256,12 @@ def test_engine_leaves_model_registration_to_adapters(tmp_path):
         "from torchturbo.engine.plugins import ModelPlugin, register_plugin\n"
         "@register_plugin('adapter_model')\n"
         "class AdapterModel(ModelPlugin):\n"
-        "    def get_model_specs(self):\n"
-        "        raise AssertionError('Engine consumed a model plugin')\n"
+        "    def __init__(self, config):\n"
+        "        raise AssertionError('Engine initialized a model plugin')\n"
     )
     register_backend("fsdp2", DummyBackend)
     engine = TorchTurboEngine(config=EngineConfig(plugin_paths=[str(path)]))
-    assert len(engine.plugin_manager.plugins) == 1
+    assert engine.plugin_manager.entries == [str(path)]
 
 
 def test_engine_enables_configured_operator_plugin(tmp_path, monkeypatch):
@@ -1524,7 +1524,7 @@ def test_save_model_writes_dcp_state_and_exports_hf_by_policy(
         engine.config,
         engine.backend.create_checkpoint_manager(),
         parallel_context=engine.backend.get_parallel_context(),
-        export_plugin_consumer=CheckpointExportPluginConsumer(),
+        export_plugins=[],
     )
     engine.model_name_or_path = "/source"
     output_dir = str(tmp_path / "checkpoint-1")
@@ -1545,7 +1545,7 @@ def test_save_model_rejects_a_string_format_before_writing(tmp_path):
         engine.config,
         engine.backend.create_checkpoint_manager(),
         parallel_context=engine.backend.get_parallel_context(),
-        export_plugin_consumer=CheckpointExportPluginConsumer(),
+        export_plugins=[],
     )
     engine.model_name_or_path = "/source"
 

@@ -16,7 +16,7 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_leaves
 
-from torchturbo.engine.plugins import OpPlugin, Plugin, PluginConsumer
+from torchturbo.engine.plugins import OpPlugin
 from torchturbo.logging import get_logger
 from torchturbo.runtime import TurboDevice
 
@@ -126,26 +126,14 @@ class OpPluginSpec:
             impl_names.add(impl_name)
 
 
-class OpPluginConsumer(PluginConsumer):
-    """Collect operator bindings for dispatcher construction."""
-
-    def __init__(self) -> None:
-        self._specs: dict[str, OpPluginSpec] = {}
-
-    @property
-    def specs(self) -> list[OpPluginSpec]:
-        return [self._specs[name] for name in sorted(self._specs)]
-
-    def matches(self, plugin: Plugin) -> bool:
-        return isinstance(plugin, OpPlugin)
-
-    def consume(self, plugin: Plugin) -> None:
-        if not isinstance(plugin, OpPlugin):
-            raise TypeError("Expected an OpPlugin.")
+def collect_op_plugin_specs(plugins: list[OpPlugin]) -> list[OpPluginSpec]:
+    """Validate operator bindings and return specs ordered by plugin name."""
+    specs: dict[str, OpPluginSpec] = {}
+    for plugin in plugins:
         name = type(plugin).plugin_name
         if not isinstance(name, str) or not name or "::" in name:
             raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
-        if name in self._specs:
+        if name in specs:
             raise ValueError(f"Duplicate plugin ID {name!r}.")
         bindings = list(plugin.get_bindings())
         for binding in bindings:
@@ -154,7 +142,8 @@ class OpPluginConsumer(PluginConsumer):
             prefix = f"{name}::"
             if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
                 raise ValueError(f"impl_name must use the {prefix!r} namespace.")
-        self._specs[name] = OpPluginSpec(name, bindings)
+        specs[name] = OpPluginSpec(name, bindings)
+    return [specs[name] for name in sorted(specs)]
 
 
 class PluginOpImpl(OpImpl):
@@ -333,6 +322,6 @@ def _bind_impl_class(
 
 __all__ = [
     "OpBinding",
-    "OpPluginConsumer",
     "OpPluginSpec",
+    "collect_op_plugin_specs",
 ]

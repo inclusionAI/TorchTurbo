@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from torchturbo.engine.plugins import OpPlugin, register_plugin
 from torchturbo.ops import OpBinding, OpDispatcher, OpRegistry
-from torchturbo.ops.plugins import OpPluginConsumer
+from torchturbo.ops.plugins import collect_op_plugin_specs
 from torchturbo.runtime import TurboDevice
 from torchturbo.runtime.npu import NpuRuntime
 
@@ -27,11 +27,9 @@ def test_external_npu_swiglu_forward_and_backward(dtype, noncontiguous):
                 target=torch_npu.npu_swiglu, devices=(TurboDevice.NPU,),
             ),]
 
-    consumer = OpPluginConsumer()
-    consumer.consume(NpuOps())
     ops = OpDispatcher(
         device_runtime=NpuRuntime(), registry=OpRegistry(),
-        plugin_specs=consumer.specs,
+        plugin_specs=collect_op_plugin_specs([NpuOps()]),
     )
     source = torch.randn(8, 4, dtype=dtype)
     if noncontiguous:

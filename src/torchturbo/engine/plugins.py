@@ -1,8 +1,7 @@
 """Plugin contracts and the process-wide :class:`PluginManager`.
 
-``--tt_plugin`` files register ``Plugin`` subclasses.  ``PluginManager`` imports
-each plugin once and dispatches the instances to caller-created ``PluginConsumer``
-objects.  It does not import any model, operator, dataset, or checkpoint code.
+Plugin files register subclasses. Callers request instances by base class
+and handle registration and errors in their own modules.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ import os
 import sys
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, TypeVar, cast
 
 if TYPE_CHECKING:
     from ..models.registry import TurboModelSpec
@@ -25,8 +24,8 @@ logger = get_logger(__name__)
 
 class Plugin:
     """Base for every ``--tt_plugin``; ``self.config`` is the bound ``plugin:config``.
-    A plugin's contract is its base class (e.g. :class:`DatasetPlugin`); consumers
-    match plugins by ``isinstance``."""
+    The plugin base class identifies the interface it implements.
+    """
 
     plugin_name: str = ""
 
@@ -34,15 +33,7 @@ class Plugin:
         self.config: str | None = config
 
 
-class PluginConsumer:
-    """A component that uses plugins: ``matches`` recognizes the plugins it consumes,
-    ``consume`` puts a recognized plugin to use."""
-
-    def matches(self, plugin: Plugin) -> bool:
-        raise NotImplementedError
-
-    def consume(self, plugin: Plugin) -> None:
-        raise NotImplementedError
+_PluginT = TypeVar("_PluginT", bound=Plugin)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,28 +48,24 @@ class _PluginBinding:
 
 
 class PluginManager:
-    """Load plugin files once and dispatch them to calling-side consumers.
+    """Import plugin files at startup and instantiate matching classes on demand.
 
     Use get_or_create for process-wide bindings. Direct construction makes an
-    independent manager for standalone consumers.
-
-    The manager knows nothing about models, operators, datasets, or checkpoints.
-    Consumers are constructed by the module that owns a plugin contract and call
-    :meth:`try_consume`; no consumer is imported here.
+    independent manager for standalone callers.
     """
 
     _instance: "PluginManager | None" = None
 
     def __init__(self, entries: list[str] | None = None) -> None:
         self._bindings = self._normalize_entries(entries or [])
-        self._plugins: list[Plugin] = []
+        self._plugins: dict[tuple[_PluginBinding, type[Plugin]], Plugin | None] = {}
         for binding in self._bindings:
             if not os.path.isfile(binding.path):
                 raise FileNotFoundError(
                     f"--tt_plugin does not point to a file: {binding.path}"
                 )
         for binding in self._bindings:
-            self._load_binding(binding)
+            self._discover_plugins(binding)
 
     @staticmethod
     def _normalize_entries(entries: list[str]) -> list[_PluginBinding]:
@@ -113,8 +100,8 @@ class PluginManager:
 
     @property
     def plugins(self) -> list[Plugin]:
-        """Return a snapshot of the loaded plugin instances."""
-        return list(self._plugins)
+        """Instantiate all configured plugins and return a snapshot in binding order."""
+        return self.get_plugins(Plugin)
 
     @classmethod
     def get_or_create(cls, entries: list[str] | None = None) -> "PluginManager":
@@ -135,24 +122,11 @@ class PluginManager:
                 )
         return cls._instance
 
-    def _load_binding(self, binding: _PluginBinding) -> None:
+    def _discover_plugins(self, binding: _PluginBinding) -> None:
         module = self._import_plugin(binding.path)
-        seen: set[type[Plugin]] = set()
         for cls in vars(module).values():
-            if (
-                not isinstance(cls, type)
-                or not issubclass(cls, Plugin)
-                or not cls.plugin_name
-                or cls in seen
-            ):
-                continue
-            seen.add(cls)
-            self._plugins.append(cls(config=binding.config))
-            logger.info_rank0(
-                "Initialized plugin '%s' (%s)",
-                cls.plugin_name,
-                cls.__name__,
-            )
+            if isinstance(cls, type) and issubclass(cls, Plugin) and cls.plugin_name:
+                self._plugins[binding, cls] = None
 
     @staticmethod
     def _import_plugin(path: str):
@@ -179,27 +153,19 @@ class PluginManager:
             raise
         return module
 
-    def try_consume(self, consumer: PluginConsumer, *, strict: bool = False) -> None:
-        """Dispatch matching plugins to ``consumer``.
-
-        The manager does not keep a reference to the consumer; lifecycle stays
-        with the caller that created it.
-        """
-        for plugin in self._plugins:
-            if not consumer.matches(plugin):
+    def get_plugins(self, plugin_cls: type[_PluginT]) -> list[_PluginT]:
+        """Return matching plugins in binding order, sharing instances across queries."""
+        matches: list[_PluginT] = []
+        for key, plugin in self._plugins.items():
+            binding, cls = key
+            if not issubclass(cls, plugin_cls):
                 continue
-            try:
-                consumer.consume(plugin)
-            except Exception:
-                if strict:
-                    raise
-                logger.warning_rank0(
-                    "Plugin consumer %s failed on plugin '%s' (%s); skipping.",
-                    type(consumer).__name__,
-                    plugin.plugin_name,
-                    type(plugin).__name__,
-                    exc_info=True,
-                )
+            if plugin is None:
+                plugin = cls(config=binding.config)
+                self._plugins[key] = plugin
+                logger.info_rank0("Initialized plugin '%s' (%s)", cls.plugin_name, cls.__name__)
+            matches.append(cast(_PluginT, plugin))
+        return matches
 
 
 def register_plugin(name: str) -> Callable:
@@ -214,7 +180,7 @@ def register_plugin(name: str) -> Callable:
 
 
 # ---------------------------------------------------------------------------
-# Plugin API surface (consumers down-cast by plugin base class)
+# Plugin API surface
 # ---------------------------------------------------------------------------
 
 
@@ -291,7 +257,6 @@ class DatasetPlugin(Plugin):
 
 __all__ = [
     "Plugin",
-    "PluginConsumer",
     "PluginManager",
     "CheckpointExportPlugin",
     "DatasetPlugin",

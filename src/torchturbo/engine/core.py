@@ -185,7 +185,7 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        from .plugins import PluginManager
+        from .plugins import OpPlugin, PluginManager
 
         self.plugin_manager = PluginManager.get_or_create(self.config.plugin_paths)
         self.metric_tracker = MetricTracker()
@@ -208,15 +208,12 @@ class TorchTurboEngine:
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
         self._checkpoint: CheckpointCoordinator | None = None
         self._profiler: BaseProfiler | None = None
-        from ..ops.plugins import OpPluginConsumer
 
-        op_consumer = OpPluginConsumer()
-        self.plugin_manager.try_consume(op_consumer, strict=True)
         self.ops = get_or_create_ops(
             device_runtime=self.device_runtime,
             default_policy=self.config.ops.policy,
             overrides=self.config.ops.overrides,
-            plugin_specs=op_consumer.specs,
+            op_plugins=self.plugin_manager.get_plugins(OpPlugin),
         )
 
         # These are set by setup()
@@ -343,14 +340,12 @@ class TorchTurboEngine:
                 model.on_parallelized(parallel_context)
 
         if self._checkpoint is None:
-            from .checkpoint.coordinator import CheckpointExportPluginConsumer
+            from .plugins import CheckpointExportPlugin
 
-            export_plugin_consumer = CheckpointExportPluginConsumer()
-            self.plugin_manager.try_consume(export_plugin_consumer, strict=False)
             self._checkpoint = CheckpointCoordinator(
                 self.config, self.backend.create_checkpoint_manager(),
                 parallel_context=parallel_context,
-                export_plugin_consumer=export_plugin_consumer,
+                export_plugins=self.plugin_manager.get_plugins(CheckpointExportPlugin),
             )
 
         logger.info_rank0(
