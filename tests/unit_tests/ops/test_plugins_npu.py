@@ -6,8 +6,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from torchturbo.engine.plugins import OpPlugin, register_plugin
-from torchturbo.ops import OpBinding, OpDispatcher, OpRegistry
+from torchturbo.ops import OpBinding, OpDispatcher, OpPlugin, OpRegistry
+from torchturbo.plugins import register_plugin
 from torchturbo.runtime import TurboDevice
 from torchturbo.runtime.npu import NpuRuntime
 

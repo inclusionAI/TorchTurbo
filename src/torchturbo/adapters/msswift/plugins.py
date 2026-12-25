@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from ...engine.plugins import DatasetPlugin, DatasetPrepareContext
+from ...dataset.plugins import DatasetPlugin, DatasetPrepareContext
 from ...logging import get_logger
 
 

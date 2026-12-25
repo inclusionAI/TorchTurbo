@@ -184,7 +184,7 @@ paths are experimental until they are fully validated.
 
 ### Plugin lifecycle
 
-`get_plugin_manager()` returns the process-wide `PluginManager`. Calling `load()` is incremental and idempotent across `(path, config)` bindings: registered load hooks run immediately for matching plugin types (such as `ModelPlugin`), while other plugin types (`DatasetPlugin`, `OpPlugin`, `CheckpointExportPlugin`) stay uninitialized until requested via `manager.get_plugins(...)`. Queries preserve binding order and share one instance per file, configuration, and class across plugin interfaces. Accessing `manager.plugins` initializes all loaded plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
+`torchturbo.plugins.get_plugin_manager()` returns the process-wide `PluginManager`. Domain plugin contracts live in their owning packages (`torchturbo.models.ModelPlugin`, `torchturbo.ops.OpPlugin`, `torchturbo.dataset.DatasetPlugin`, `torchturbo.engine.checkpoint.CheckpointExportPlugin`; legacy plugin symbols remain re-exported from `torchturbo.engine.plugins` for compatibility). Calling `load()` is incremental and idempotent across `(path, config)` bindings: registered load hooks run immediately for matching plugin types (such as `ModelPlugin`), while other plugin types stay uninitialized until requested via `manager.get_plugins(...)`. Queries preserve binding order and share one instance per file, configuration, and class across plugin interfaces. Accessing `manager.plugins` initializes all loaded plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
 
 ### Model plugins
 

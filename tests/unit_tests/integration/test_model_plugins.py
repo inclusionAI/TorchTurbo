@@ -35,10 +35,10 @@ def _check_engine(model_dir):
     from torchturbo.engine import (
         EngineConfig,
         TorchTurboEngine,
-        get_plugin_manager,
         register_backend,
     )
     from torchturbo.models import get_all_models, get_model, get_model_spec
+    from torchturbo.plugins import get_plugin_manager
     from torchturbo.runtime.cpu import CpuRuntime
 
     paths = [str(PLUGIN)]

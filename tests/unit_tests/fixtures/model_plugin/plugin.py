@@ -1,7 +1,7 @@
 """An external model with distinct public and checkpoint names."""
 
-from torchturbo.engine import ModelPlugin, register_plugin
-from torchturbo.models import TurboModelSpec
+from torchturbo.models import ModelPlugin, TurboModelSpec
+from torchturbo.plugins import register_plugin
 
 from example_vlm.model import ExampleModel
 

@@ -9,13 +9,9 @@ from unittest.mock import Mock
 import pytest
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from torchturbo.engine.plugins import (
-    DatasetPlugin,
-    ModelPlugin,
-    PluginManager,
-    get_plugin_manager,
-)
-from torchturbo.models import get_model, get_model_spec
+from torchturbo.dataset import DatasetPlugin
+from torchturbo.models import ModelPlugin, get_model, get_model_spec
+from torchturbo.plugins import PluginManager, get_plugin_manager
 
 
 @pytest.fixture(autouse=True)
@@ -28,8 +24,8 @@ def _write_model_plugin(path, name: str) -> str:
     path.write_text(
         textwrap.dedent(
             f"""
-            from torchturbo.engine.plugins import ModelPlugin, register_plugin
-            from torchturbo.models import TurboModel, TurboModelSpec
+            from torchturbo.models import ModelPlugin, TurboModel, TurboModelSpec
+            from torchturbo.plugins import register_plugin
             from transformers import PretrainedConfig, PreTrainedModel
 
 
@@ -83,13 +79,14 @@ def test_same_filename_plugins_register_their_own_model_classes(tmp_path):
 
 
 def test_model_registration_does_not_initialize_other_plugin_types(tmp_path):
-    from torchturbo.engine.plugins import CheckpointExportPlugin
+    from torchturbo.engine.checkpoint import CheckpointExportPlugin
 
     path = tmp_path / "plugin.py"
     _write_model_plugin(path, "standalone")
     with path.open("a") as stream:
         stream.write(textwrap.dedent("""
-            from torchturbo.engine.plugins import CheckpointExportPlugin, DatasetPlugin
+            from torchturbo.dataset import DatasetPlugin
+            from torchturbo.engine.checkpoint import CheckpointExportPlugin
 
             @register_plugin("dataset")
             class Dataset(DatasetPlugin):
@@ -187,8 +184,8 @@ def test_activate_before_plugin_load_notifies_lf_adapter(monkeypatch, tmp_path):
         textwrap.dedent(
             """
             from transformers import PretrainedConfig, PreTrainedModel
-            from torchturbo.engine.plugins import ModelPlugin, register_plugin
-            from torchturbo.models import TurboModel, TurboModelSpec
+            from torchturbo.models import ModelPlugin, TurboModel, TurboModelSpec
+            from torchturbo.plugins import register_plugin
 
             class LateConfig(PretrainedConfig):
                 model_type = "late_model"
@@ -330,3 +327,21 @@ def test_swift_dataset_registration_skips_failed_plugin():
     plugin = Provided()
     bridge = DatasetPluginBridge([Broken(), plugin])
     assert bridge.resolve_dataset(SimpleNamespace(dataset=["train"])) == ("train", plugin)
+
+
+def test_engine_plugins_compat_reexports():
+    import torchturbo.engine as engine_pkg
+    import torchturbo.engine.plugins as compat
+    from torchturbo.dataset.plugins import DatasetPlugin as CanonicalDatasetPlugin
+    from torchturbo.dataset.plugins import DatasetPrepareContext
+    from torchturbo.engine.checkpoint.plugins import CheckpointExportPlugin
+    from torchturbo.ops.plugins import OpPlugin
+    from torchturbo.plugins import Plugin, register_plugin
+
+    assert compat.Plugin is engine_pkg.Plugin is Plugin
+    assert compat.PluginManager is engine_pkg.PluginManager is PluginManager
+    assert compat.register_plugin is engine_pkg.register_plugin is register_plugin
+    assert compat.OpPlugin is engine_pkg.OpPlugin is OpPlugin
+    assert compat.DatasetPlugin is engine_pkg.DatasetPlugin is CanonicalDatasetPlugin
+    assert compat.DatasetPrepareContext is engine_pkg.DatasetPrepareContext is DatasetPrepareContext
+    assert compat.CheckpointExportPlugin is CheckpointExportPlugin

@@ -8,16 +8,17 @@ from types import ModuleType
 import pytest
 import torch
 
-from torchturbo.engine.plugins import OpPlugin, PluginManager, register_plugin
 from torchturbo.ops import (
     OpBinding,
     OpDispatcher,
+    OpPlugin,
     OpPolicy,
     OpRegistry,
     get_or_create_ops,
 )
 from torchturbo.ops.plugins import OpPluginSpec
 from torchturbo.ops.registry import registry
+from torchturbo.plugins import PluginManager, register_plugin
 from torchturbo.runtime import TurboDevice
 from torchturbo.runtime.cpu import CpuRuntime
 
@@ -627,9 +628,9 @@ def test_shared_loader_supports_multiple_plugins_and_bound_config(tmp_path):
         path = tmp_path / f"{name}.py"
         path.write_text(
             "from pathlib import Path\n"
-            "from torchturbo.engine.plugins import OpPlugin, register_plugin\n"
             "import torch\n"
-            "from torchturbo.ops import OpBinding\n"
+            "from torchturbo.ops import OpBinding, OpPlugin\n"
+            "from torchturbo.plugins import register_plugin\n"
             "from torchturbo.runtime import TurboDevice\n"
             f"@register_plugin('{name}')\n"
             "class ExternalOps(OpPlugin):\n"

@@ -1,11 +1,19 @@
-"""Bind ModelPlugin loading to the shared model registry."""
+"""Model plugin contract and registration hook."""
 
 from __future__ import annotations
 
 import inspect
 
-from ..engine.plugins import ModelPlugin, PluginManager
+from ..plugins import Plugin, PluginManager
 from .registry import TurboModelSpec, _register_models
+
+
+class ModelPlugin(Plugin):
+    """Contribute model classes and metadata through the model registry."""
+
+    def get_model_specs(self) -> list[TurboModelSpec]:
+        """Return model classes and metadata for registration."""
+        raise NotImplementedError
 
 
 def _register_model_plugin(plugin: ModelPlugin) -> None:
@@ -21,3 +29,5 @@ def _register_model_plugin(plugin: ModelPlugin) -> None:
 
 
 PluginManager.register_load_hook(ModelPlugin, _register_model_plugin)
+
+__all__ = ["ModelPlugin"]

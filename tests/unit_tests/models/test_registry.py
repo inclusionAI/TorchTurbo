@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 
-from torchturbo.engine.plugins import ModelPlugin
 from torchturbo.models import (
+    ModelPlugin,
     TurboModelSpec,
     TurboModel,
     registry,

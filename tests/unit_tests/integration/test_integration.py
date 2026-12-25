@@ -82,7 +82,8 @@ class TestActivate:
     @pytest.mark.parametrize("detected", [[], ["fake"], ["fake", "other"]])
     def test_auto_activation_loads_plugins_only_for_one_adapter(self, monkeypatch, detected):
         import torchturbo
-        from torchturbo.engine import args, plugins
+        from torchturbo import plugins
+        from torchturbo.engine import args
 
         monkeypatch.delenv("TORCH_TURBO_DISABLE", raising=False)
         monkeypatch.setattr(torchturbo.FrameworkDetector, "detect_all", lambda: detected)
@@ -107,7 +108,8 @@ class TestActivate:
 
     def test_activation_without_args_loads_stored_plugins(self, monkeypatch):
         import torchturbo
-        from torchturbo.engine import args, plugins
+        from torchturbo import plugins
+        from torchturbo.engine import args
 
         stored = args.TorchTurboArgs(plugins=["stored.py"])
         monkeypatch.setattr(args, "_current_torchturbo_args", stored)

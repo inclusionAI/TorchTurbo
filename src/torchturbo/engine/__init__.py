@@ -67,14 +67,12 @@ from .optimizers import (
     OptimizerPlan,
     OptimizerRecipe,
 )
-from .plugins import (
-    DatasetPlugin,
-    DatasetPrepareContext,
-    ModelPlugin,
-    OpPlugin,
+# Legacy plugin re-exports; import from torchturbo.plugins or owning packages.
+from ..dataset.plugins import DatasetPlugin, DatasetPrepareContext
+from ..ops import OpPlugin
+from ..plugins import (
     Plugin,
     PluginManager,
-    get_plugin_manager,
     register_plugin,
 )
 
@@ -134,10 +132,8 @@ __all__ = [
     # Plugins
     "DatasetPlugin",
     "DatasetPrepareContext",
-    "ModelPlugin",
     "OpPlugin",
     "Plugin",
     "PluginManager",
-    "get_plugin_manager",
     "register_plugin",
 ]
