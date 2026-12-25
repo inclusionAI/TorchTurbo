@@ -1,14 +1,13 @@
 """TorchTurbo distributed training engine.
 
-Importing torchturbo registers built-in adapters, backends, and models.
-
-Launchers explicitly activate a framework adapter after parsing TorchTurbo
-arguments. Model plugins are loaded and registered before adapter activation.
+Importing torchturbo discovers built-in adapters, backends, and models.
+Call :func:`activate` to enable a framework adapter and load configured plugins.
 """
 
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 from .logging import get_logger
 from .detector import FrameworkDetector
@@ -24,7 +23,6 @@ from .engine import (
     MixedPrecisionPolicy,
     OpsConfig,
     ParameterGroup,
-    TorchTurboArgs,
     TorchTurboEngine,
     get_available_backends,
     register_backend,
@@ -33,10 +31,12 @@ from .registry import (
     BaseAdapter,
     BasePatch,
     get_adapter,
-    get_all_adapters as get_all_adapters,
     register_adapter,
 )
 from .utils.transformers_utils import patch_dynamic_module_loading
+
+if TYPE_CHECKING:
+    from .engine import TorchTurboArgs
 
 
 __version__ = "0.1.0"
@@ -117,23 +117,23 @@ def detect_all() -> list[str]:
 def activate(
     name: str | None = None, *, tt_args: TorchTurboArgs | None = None
 ) -> BaseAdapter | None:
-    """Activate one adapter.
+    """Activate one adapter and load configured plugins.
 
     Args:
         name: Adapter name. If omitted, activate only when detection finds
             exactly one framework and auto-activation is enabled.
-        tt_args: Parsed launcher arguments to store for framework callbacks.
-            Only explicitly supplied arguments trigger model plugin loading.
+        tt_args: Optional parsed launcher arguments to store for framework
+            callbacks. When omitted, previously stored args (via
+            :func:`set_torchturbo_args`) are still used for plugin loading.
 
     Returns:
         The selected adapter, or None if auto-activation was skipped.
-        Repeated activation leaves the active adapter and its arguments intact.
 
     Raises:
         ValueError: If the requested adapter is unknown.
     """
-    from .engine.args import set_torchturbo_args
-    from .models.plugins import load_model_plugins
+    from .engine.args import get_torchturbo_args, set_torchturbo_args
+    from .engine.plugins import get_plugin_manager
 
     if name is not None:
         adapter = get_adapter(name)
@@ -159,14 +159,17 @@ def activate(
         if adapter is None:
             return None
 
+    if tt_args is not None:
+        set_torchturbo_args(tt_args)
+    args = get_torchturbo_args()
+    if args is not None and args.plugins:
+        get_plugin_manager().load(args.plugins)
+
     if adapter.is_active:
         return adapter
 
     logger.info_rank0("Activating adapter for %r", name)
     patch_dynamic_module_loading()
-    if tt_args is not None:
-        set_torchturbo_args(tt_args)
-        load_model_plugins(tt_args.plugins)
     adapter.activate()
     return adapter
 
@@ -174,5 +177,5 @@ def activate(
 # Discovery at import time, activation is explicit (see ``activate``).
 _discover_builtin_adapters()
 
-# Register built-in models
-from . import models as _models_pkg  # noqa: F401 - trggers _register_builtins()
+# Register built-in models and model plugin load hook
+from . import models as _models_pkg  # noqa: F401

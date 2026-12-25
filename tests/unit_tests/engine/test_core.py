@@ -250,18 +250,39 @@ def dummy_engine():
     return TorchTurboEngine()
 
 
-def test_engine_leaves_model_registration_to_adapters(tmp_path):
-    path = tmp_path / "adapter_model.py"
+def test_engine_registers_configured_model_plugin(
+    tmp_path, monkeypatch, isolated_model_registry
+):
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from torchturbo.models import get_model
+
+    monkeypatch.setattr(AutoConfig, "register", Mock())
+    monkeypatch.setattr(AutoModelForCausalLM, "register", Mock())
+    path = tmp_path / "engine_model.py"
     path.write_text(
-        "from torchturbo.engine.plugins import ModelPlugin, register_plugin\n"
-        "@register_plugin('adapter_model')\n"
-        "class AdapterModel(ModelPlugin):\n"
+        "from transformers import PretrainedConfig, PreTrainedModel\n"
+        "from torchturbo.engine.plugins import DatasetPlugin, ModelPlugin, register_plugin\n"
+        "from torchturbo.models import TurboModel, TurboModelSpec\n"
+        "class EngineModelConfig(PretrainedConfig):\n"
+        "    model_type = 'engine_model'\n"
+        "class EngineModel(TurboModel, PreTrainedModel):\n"
+        "    config_class = EngineModelConfig\n"
+        "@register_plugin('engine_model')\n"
+        "class EngineModelPlugin(ModelPlugin):\n"
+        "    def get_model_specs(self):\n"
+        "        return [TurboModelSpec(name='engine_model', model_cls=EngineModel)]\n"
+        "@register_plugin('unused_dataset')\n"
+        "class UnusedDataset(DatasetPlugin):\n"
         "    def __init__(self, config):\n"
-        "        raise AssertionError('Engine initialized a model plugin')\n"
+        "        raise AssertionError('Engine initialized an unrelated dataset plugin')\n"
     )
     register_backend("fsdp2", DummyBackend)
     engine = TorchTurboEngine(config=EngineConfig(plugin_paths=[str(path)]))
     assert engine.plugin_manager.entries == [str(path)]
+    assert get_model("engine_model") is not None
+    AutoConfig.register.assert_called_once()
+    AutoModelForCausalLM.register.assert_called_once()
 
 
 def test_engine_enables_configured_operator_plugin(tmp_path, monkeypatch):

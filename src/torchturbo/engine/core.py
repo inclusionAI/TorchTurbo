@@ -185,9 +185,10 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        from .plugins import OpPlugin, PluginManager
+        from .plugins import OpPlugin, get_plugin_manager
 
-        self.plugin_manager = PluginManager.get_or_create(self.config.plugin_paths)
+        self.plugin_manager = get_plugin_manager()
+        self.plugin_manager.load(self.config.plugin_paths)
         self.metric_tracker = MetricTracker()
         self._mfu_estimator: Any = None
 
@@ -213,7 +214,9 @@ class TorchTurboEngine:
             device_runtime=self.device_runtime,
             default_policy=self.config.ops.policy,
             overrides=self.config.ops.overrides,
-            op_plugins=self.plugin_manager.get_plugins(OpPlugin),
+            plugin_specs=[
+                p.to_spec() for p in self.plugin_manager.get_plugins(OpPlugin)
+            ],
         )
 
         # These are set by setup()
@@ -312,10 +315,9 @@ class TorchTurboEngine:
         from ..models.registry import get_model, validate_model_class
 
         model_type = getattr(config, "model_type", None)
-        turbo_model_cls = get_model(model_type) if model_type else None
-        if turbo_model_cls is None:
-            validate_model_class(model_cls, model_type)
-            turbo_model_cls = model_cls
+        turbo_cls = get_model(model_type) if model_type else None
+        turbo_model_cls = turbo_cls if turbo_cls is not None else model_cls
+        validate_model_class(turbo_model_cls, model_type)
 
         with turbo_model_cls.init_context(config, engine_config=self.config):
             logger.info_rank0("Building model on meta device: %s", model_name_or_path)

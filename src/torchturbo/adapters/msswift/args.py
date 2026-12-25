@@ -26,7 +26,7 @@ reference*.
 
 This module imports ``swift.arguments`` (heavy) at top level. It is imported
 lazily — only from the msswift ``pipeline`` on the turbo-swift code path
-(activated via ``torchturbo.activate("msswift", tt_args=tt_args)``) — so it never fires on a
+(activated via ``torchturbo.activate("msswift", tt_args=tt_args)``) -- so it never fires on a
 plain ``import torchturbo``.
 """
 

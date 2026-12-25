@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from pkgutil import iter_modules
+from typing import Any
 
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
 
@@ -50,7 +51,7 @@ class _ModelRegistrationError(ValueError):
     """Registration failures must stop built-in model discovery."""
 
 
-# Both lookup keys point to the same record. Enumerate by canonical name only.
+# Keyed by both name and model_type; enumerate by name to avoid duplicates.
 _MODELS: dict[str, tuple[TurboModelSpec, str]] = {}
 
 
@@ -75,14 +76,14 @@ def _check_model_keys(keys: Iterable[tuple[str, str]], origin: str) -> None:
             pending[key] = name
 
 
-def validate_model_class(model_cls: type, model_type: str | None = None) -> None:
-    """Check the shared contract for registered and explicitly supplied classes."""
+def validate_model_class(model_cls: Any, model_type: str | None = None) -> None:
+    """Validate that ``model_cls`` subclasses both ``TurboModel`` and ``PreTrainedModel``."""
     from transformers import PreTrainedModel
 
     if not isinstance(model_cls, type) or not issubclass(model_cls, TurboModel):
         context = f" for model_type={model_type!r}" if model_type else ""
         raise TypeError(
-            f"TorchTurboEngine requires a TurboModel subclass. Got {model_cls!r}{context}."
+            f"TorchTurbo requires a TurboModel subclass. Got {model_cls!r}{context}."
         )
     if not issubclass(model_cls, PreTrainedModel):
         raise TypeError(
@@ -122,6 +123,12 @@ def _register_models(
         _MODELS[model.name] = _MODELS[model.model_type] = (model, origin)
         logger.debug("Registered model %r from %s", model.name, origin)
 
+    from ..registry import get_all_adapters
+
+    for adapter in get_all_adapters().values():
+        if adapter.is_active:
+            adapter.on_models_registered(models)
+
 
 def register_model(
     name: str,
@@ -129,7 +136,7 @@ def register_model(
     auto_class: type | None = None,
     exist_ok: bool = True,
 ) -> Callable[[type[TurboModel]], type[TurboModel]]:
-    """Register a built-in class directly while its decorator is running."""
+    """Decorator that registers a built-in TurboModel class."""
 
     def decorator(model_cls: type[TurboModel]) -> type[TurboModel]:
         if config_cls is not model_cls.config_class or config_cls.model_type != name:
@@ -150,7 +157,7 @@ def register_model(
 
 
 def get_model_spec(name_or_type: str) -> TurboModelSpec | None:
-    """Look up resolved metadata by name or config model type."""
+    """Look up a model spec by registered name or config model_type."""
     entry = _MODELS.get(name_or_type)
     return entry[0] if entry is not None else None
 
@@ -160,10 +167,18 @@ def get_all_model_specs() -> dict[str, TurboModelSpec]:
     return {key: model for key, (model, _) in _MODELS.items() if key == model.name}
 
 
-def iter_model_module_paths(module_name: str) -> Iterator[tuple[str, str]]:
+def iter_model_module_paths(
+    module_name: str,
+    specs: Iterable[TurboModelSpec] | None = None,
+) -> Iterator[tuple[str, str]]:
     """Yield each distinct module path with the first model name that uses it."""
+    items = (
+        ((spec.name, spec) for spec in specs)
+        if specs is not None
+        else get_all_model_specs().items()
+    )
     seen: set[str] = set()
-    for name, spec in get_all_model_specs().items():
+    for name, spec in items:
         path = spec.get_module_path(module_name)
         if path is not None and path not in seen:
             seen.add(path)
@@ -206,4 +221,5 @@ __all__ = [
     "get_model_spec",
     "iter_model_module_paths",
     "register_model",
+    "validate_model_class",
 ]

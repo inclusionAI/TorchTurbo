@@ -184,7 +184,7 @@ paths are experimental until they are fully validated.
 
 ### Plugin lifecycle
 
-TorchTurbo imports each `--tt_plugin` file at startup. Use `manager.get_plugins(DatasetPlugin)`, for example, to initialize only matching classes. Queries preserve binding order and share one instance per file, configuration and class, even across plugin interfaces. Accessing `manager.plugins` initializes all configured plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
+`get_plugin_manager()` returns the process-wide `PluginManager`. Calling `load()` is incremental and idempotent across `(path, config)` bindings: registered load hooks run immediately for matching plugin types (such as `ModelPlugin`), while other plugin types (`DatasetPlugin`, `OpPlugin`, `CheckpointExportPlugin`) stay uninitialized until requested via `manager.get_plugins(...)`. Queries preserve binding order and share one instance per file, configuration, and class across plugin interfaces. Accessing `manager.plugins` initializes all loaded plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
 
 ### Model plugins
 
@@ -194,7 +194,7 @@ Pass `--tt_plugin path/to/plugin.py` for each plugin file. In `get_model_specs()
 TurboModelSpec(name="example", model_cls=ExampleModel, template_package="example_vlm")
 ```
 
-During activation, TorchTurbo reads the configuration class from `ExampleModel.config_class` and the checkpoint type from `ExampleModel.config_class.model_type`. The public name can differ from the checkpoint type. TorchTurbo defaults to `AutoModelForCausalLM` and identifies multimodal models by their `TurboVLMModel` base class. Pass a different Hugging Face class with `auto_class` when needed.
+When loaded, TorchTurbo reads the configuration class from `ExampleModel.config_class` and the checkpoint type from `ExampleModel.config_class.model_type`. The public name can differ from the checkpoint type. TorchTurbo defaults to `AutoModelForCausalLM` and identifies multimodal models by their `TurboVLMModel` base class. Pass a different Hugging Face class with `auto_class` when needed.
 
 For built-in models, place optional framework hooks beside `model.py`. For plugins, set `template_package` to the name of an importable Python package. Omit this field if the plugin needs no hooks.
 
@@ -219,7 +219,7 @@ Platform dependency scripts are available in `scripts/runs/deps/`, while model-s
 
 When training is launched through an entry point provided by TorchTurbo, the training framework is invoked as a dependency.
 
-Both `scripts/runs/run_lf.py` and `scripts/runs/run_swift.py` call `torchturbo.activate(name, tt_args=tt_args)` with the `TorchTurboArgs` object returned by `parse_torchturbo_args()`. Activation stores the arguments and registers models from `--tt_plugin` before starting the selected adapter. Custom launchers must pass `tt_args` on the first call to `activate()` to load model plugins. Calling `set_torchturbo_args()` alone does not load them.
+Both `scripts/runs/run_lf.py` and `scripts/runs/run_swift.py` call `torchturbo.activate(name, tt_args=tt_args)` with the `TorchTurboArgs` object returned by `parse_torchturbo_args()`. Activation stores the arguments (or reuses args previously stored via `set_torchturbo_args()`), loads `--tt_plugin` entries via `get_plugin_manager().load()`, and activates the selected adapter. Active adapters also receive subsequent model registrations (for example via `TorchTurboEngine(EngineConfig(plugin_paths=...))`).
 
 The LlamaFactory launcher activates `llamafactory_v0` before importing `run_exp()`. The ms-swift launcher activates `msswift` before Swift parses `--model_type`.
 

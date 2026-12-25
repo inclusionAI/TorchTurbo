@@ -16,6 +16,7 @@ per-vendor registrations.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import importlib.util
 
 from ...logging import get_logger
@@ -24,16 +25,22 @@ from ...models import registry
 logger = get_logger(__name__)
 
 
-def register_turbo_models_to_swift() -> None:
-    """Install built-in and plugin model specs before Swift parses model_type."""
+def register_turbo_models_to_swift(
+    specs: Sequence[registry.TurboModelSpec] | None = None,
+) -> None:
+    """Register the given model specs (or all registered models) into Swift's MODEL_MAPPING."""
     from swift.model import Model, ModelGroup, ModelMeta, register_model
     from swift.model.model_meta import MODEL_MAPPING
 
     from .loader import get_turbo_model_loader
 
-    specs = registry.get_all_model_specs()
-    for name, spec in specs.items():
-        model_type = f"turbo_{name}"
+    spec_list = (
+        list(registry.get_all_model_specs().values())
+        if specs is None
+        else list(specs)
+    )
+    for spec in spec_list:
+        model_type = f"turbo_{spec.name}"
 
         # Inherit the *native* swift ModelMeta for this model where possible, so
         # turbo's ``turbo_<name>`` registration keeps swift's own per-model
@@ -64,8 +71,8 @@ def register_turbo_models_to_swift() -> None:
         )
         register_model(meta)
 
-    # Qwen4 integrations reuse the Qwen3.5 MoE loader regardless of discovery order.
-    for _, module_path in registry.iter_model_module_paths("swift_template"):
+    # Run swift_template hooks in a second pass so hooks can reference other registered turbo models.
+    for _, module_path in registry.iter_model_module_paths("swift_template", spec_list):
         if importlib.util.find_spec(module_path) is None:
             continue
         integration = importlib.import_module(module_path)
@@ -73,7 +80,7 @@ def register_turbo_models_to_swift() -> None:
         if register is not None:
             register()
 
-    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(specs))
+    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(spec_list))
 
 
 def register_turbo_trainers_to_swift() -> None:

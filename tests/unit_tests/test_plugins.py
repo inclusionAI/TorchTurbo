@@ -256,3 +256,39 @@ def test_checkpoint_export_plugin_loads_without_platform_sdk(module, tmp_path):
     assert isinstance(plugin, module.CheckpointExportPlugin)
     plugin.on_hf_export(str(tmp_path))
     assert plugin.export_dir == str(tmp_path)
+
+
+def test_load_hook_runs_only_for_matching_plugins_and_replays_on_default(module, tmp_path):
+    path = _write_plugin(
+        tmp_path,
+        "from torchturbo.engine.plugins import DatasetPlugin, ModelPlugin, register_plugin\n"
+        "@register_plugin('m')\n"
+        "class M(ModelPlugin):\n"
+        "    def get_model_specs(self): return []\n"
+        "@register_plugin('d')\n"
+        "class D(DatasetPlugin):\n"
+        "    def __init__(self, config):\n"
+        "        raise AssertionError('DatasetPlugin must stay lazy')\n",
+    )
+    seen = []
+    manager = module.get_plugin_manager()
+    manager.load([path])
+    module.PluginManager.register_load_hook(module.ModelPlugin, seen.append)
+    assert len(seen) == 1
+    assert isinstance(seen[0], module.ModelPlugin)
+
+    # Re-loading the same binding does not re-trigger the hook.
+    manager.load([path])
+    assert len(seen) == 1
+
+
+def test_duplicate_binding_warning_omits_none_config(module, tmp_path, monkeypatch):
+    plugin_file = _write_plugin(tmp_path, "MARKER = 1\n")
+    warnings = []
+    monkeypatch.setattr(
+        module.logger,
+        "warning_rank0",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    module.PluginManager([plugin_file, plugin_file])
+    assert warnings == [f"Ignoring duplicate --tt_plugin binding: {plugin_file}"]

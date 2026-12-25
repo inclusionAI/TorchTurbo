@@ -54,7 +54,7 @@ def main():
 
     tt_args, remaining_argv = parse_torchturbo_args(sys.argv[1:])
 
-    # Activation loads model plugins and patches run_exp before we import it.
+    # Activate adapter (loads configured plugins and patches run_exp) before importing run_exp.
     torchturbo.activate("llamafactory_v0", tt_args=tt_args)
 
     # Auto-inject dataset_dir if not explicitly provided

@@ -230,3 +230,45 @@ def test_builtin_templates_use_the_model_package():
     spec = get_model_spec("bailing_hybrid")
     assert spec.template_package == "torchturbo.models.bailing_hybrid"
     assert spec.get_module_path("lf_template") == "torchturbo.models.bailing_hybrid.lf_template"
+
+
+def test_active_adapters_notified_on_model_registration(monkeypatch, isolated_registration):
+    from torchturbo.registry import BaseAdapter
+    from torchturbo.registry import registry as adapter_registry
+
+    class SecondConfig(PretrainedConfig):
+        model_type = "after_deactivate"
+
+    class SecondModel(Model):
+        config_class = SecondConfig
+
+    seen: list[list[str]] = []
+
+    class FakeAdapter(BaseAdapter):
+        def detect(self) -> bool:
+            return True
+
+        def activate(self) -> None:
+            self._active = True
+
+        def deactivate(self) -> None:
+            self._active = False
+
+        def get_framework_version(self) -> str:
+            return "1.0"
+
+        def on_models_registered(self, specs) -> None:
+            seen.append([spec.name for spec in specs])
+
+    adapter = FakeAdapter()
+    monkeypatch.setattr(adapter_registry, "_adapters", {"fake": (adapter, 0)})
+
+    adapter.activate()
+    _register_model_plugin(ExamplePlugin(SPEC))
+    assert seen == [[SPEC.name]]
+
+    adapter.deactivate()
+    _register_model_plugin(
+        ExamplePlugin(TurboModelSpec(name="after_deactivate", model_cls=SecondModel))
+    )
+    assert seen == [[SPEC.name]]
