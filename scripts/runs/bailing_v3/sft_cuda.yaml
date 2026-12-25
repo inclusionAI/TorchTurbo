@@ -1,0 +1,19 @@
+engine_config:
+  backend: fsdp2
+  parallel_plan:
+    sp_size: 1
+    ep_size: 1
+  mixed_precision: bf16
+  moe:
+    z_loss_coeff: 0.0000029
+  activation_checkpointing:
+    use_reentrant: true
+  loss_chunk:
+    enabled: true
+    chunk_size: 1024
+  mfu:
+    enabled: true
+  mtp:
+    enabled: false
+  checkpoint:
+    hf_export: final
