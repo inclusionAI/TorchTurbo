@@ -124,6 +124,10 @@ class TopKRouter(Router):
         self.enable_expert_bias = (
             self.config.moe_router_enable_expert_bias and not self.use_hash_routing
         )
+        # The Engine enables this gate when Expert Bias feedback is configured.
+        # The per-forward ``accumulate_tokens_per_expert`` argument still
+        # controls checkpoint replay de-duplication.
+        self.enable_expert_token_counting = self.enable_expert_bias
         if self.enable_expert_bias:
             self.register_buffer(
                 "expert_bias",
@@ -160,6 +164,73 @@ class TopKRouter(Router):
         if hasattr(self, "expert_bias") and self.expert_bias is not None:
             if self.expert_bias.dtype != torch.float32:
                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
+
+    def reset_local_tokens_per_expert(self) -> None:
+        """Clear transient counts without changing the router bias."""
+        counts = self._buffers.get("local_tokens_per_expert")
+        if counts is not None:
+            counts.zero_()
+
+    def get_local_tokens_per_expert(self) -> torch.Tensor:
+        """Return this rank's accumulated valid-route count per global expert."""
+        counts = self._buffers.get("local_tokens_per_expert")
+        if counts is None:
+            return torch.zeros_like(self.expert_bias, dtype=torch.float32)
+        return counts.float()
+
+    @torch.no_grad()
+    def update_expert_bias(
+        self,
+        token_counts_per_expert: torch.Tensor | None,
+        rate: float,
+        zero_mean: bool,
+    ) -> None:
+        """Apply one global-batch feedback update and clear transient counts."""
+        self._maintain_float32_expert_bias()
+        if token_counts_per_expert is not None:
+            self.expert_bias.add_(
+                (token_counts_per_expert.mean() - token_counts_per_expert).sign(),
+                alpha=rate,
+            )
+        if zero_mean:
+            self.expert_bias.sub_(self.expert_bias.mean())
+        self.reset_local_tokens_per_expert()
+
+    def _accumulate_local_tokens_per_expert(
+        self,
+        expert_indices: torch.Tensor,
+        padding_mask: torch.Tensor | None,
+        accumulate_tokens_per_expert: bool,
+    ) -> None:
+        """Accumulate the routes produced by this forward once."""
+        if not (
+            self.training
+            and self.enable_expert_token_counting
+            and accumulate_tokens_per_expert
+            and torch.is_grad_enabled()
+        ):
+            return
+
+        with torch.no_grad():
+            valid_routes = mask_padding_tokens(
+                torch.ones_like(expert_indices), padding_mask
+            )
+            tokens_per_expert = expert_indices.new_zeros(self.num_experts)
+            tokens_per_expert.scatter_add_(
+                0,
+                expert_indices.reshape(-1),
+                valid_routes.reshape(-1),
+            )
+            tokens_per_expert = tokens_per_expert.float()
+            counts = self._buffers.get("local_tokens_per_expert")
+            if counts is None:
+                self.register_buffer(
+                    "local_tokens_per_expert",
+                    torch.zeros_like(tokens_per_expert),
+                    persistent=False,
+                )
+                counts = self.local_tokens_per_expert
+            counts.add_(tokens_per_expert)
 
     def _token_aux_loss(
         self,
@@ -226,6 +297,7 @@ class TopKRouter(Router):
         self,
         logits: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply router z-loss through the MoE loss autoscaler."""
         z_loss_coeff = self.config.moe_z_loss_coeff
@@ -267,6 +339,11 @@ class TopKRouter(Router):
             "z_loss": (z_loss / z_loss_coeff).detach(),
             "z_loss_scaled": z_loss.detach(),
         }
+        if z_loss_grad_scale is not None:
+            # Keep the reported z-loss as the routed-token mean. Only the
+            # backward contribution is rescaled to the supervised-token
+            # denominator used by the language-model loss.
+            z_loss = z_loss * (total_num_tokens * z_loss_grad_scale)
         return MoEAuxLossAutoScaler.apply(logits, z_loss)
 
     def pop_metrics(self) -> dict[str, torch.Tensor]:
@@ -280,6 +357,7 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Top-k routing function
 
@@ -300,7 +378,11 @@ class TopKRouter(Router):
         if self.use_hash_routing and input_ids is None:
             raise ValueError("Hash routing requires input_ids.")
 
-        logits = self.apply_z_loss(logits, padding_mask=padding_mask)
+        logits = self.apply_z_loss(
+            logits,
+            padding_mask=padding_mask,
+            z_loss_grad_scale=z_loss_grad_scale,
+        )
 
         if self.routing_type == "none":
             # A naive top-k routing without load balancing
@@ -338,25 +420,11 @@ class TopKRouter(Router):
                 probs, aux_scores, aux_routing_map,
             )
 
-        # Count each training forward once. Evaluation and the reentrant first
-        # pass run without grad; non-reentrant recomputation disables counting.
-        if (
-            self.enable_expert_bias
-            and accumulate_tokens_per_expert
-            and torch.is_grad_enabled()
-        ):
-            with torch.no_grad():
-                valid_routes = mask_padding_tokens(torch.ones_like(expert_indices), padding_mask)
-                tokens_per_expert = expert_indices.new_zeros(self.num_experts).scatter_add_(
-                    0, expert_indices.flatten(), valid_routes.flatten(),
-                ).float()
-                if not hasattr(self, "local_tokens_per_expert"):
-                    self.register_buffer(
-                        "local_tokens_per_expert",
-                        torch.zeros_like(tokens_per_expert),
-                        persistent=False,
-                    )
-                self.local_tokens_per_expert.add_(tokens_per_expert)
+        self._accumulate_local_tokens_per_expert(
+            expert_indices,
+            padding_mask,
+            accumulate_tokens_per_expert,
+        )
 
         return probs, routing_map, expert_indices
 
@@ -366,6 +434,7 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
+        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Forward pass of the router.
@@ -378,7 +447,11 @@ class TopKRouter(Router):
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(
-            logits, input_ids, padding_mask, accumulate_tokens_per_expert
+            logits,
+            input_ids,
+            padding_mask,
+            accumulate_tokens_per_expert,
+            z_loss_grad_scale,
         )
 
         return probs, routing_map, expert_indices, logits

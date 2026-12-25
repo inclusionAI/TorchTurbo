@@ -13,10 +13,11 @@ import torch.nn.functional as F
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
-from ...engine import CPUOffloadMode
+from ...engine import CPUOffloadMode, ParameterGroup
 from ...engine.distributed import assert_finite
 from ...engine.checkpoint import CheckpointFormat
 from ...engine.checkpoint.layout import validate_output_dir
+from ...engine.plugins import DatasetPlugin
 from ...logging import get_logger
 from . import engine_registry
 
@@ -95,6 +96,11 @@ class TurboTrainerMixin:
         )
         return reached_max_steps or self.control.should_training_stop
 
+    @property
+    def _uses_plugin_stream(self) -> bool:
+        """Whether the dataset plugin owns sampling and batch production."""
+        return self._plugin_dataloader is not None
+
     def _save_optimizer_and_scheduler(self, output_dir: str) -> None:
         engine = engine_registry.get_engine()
         engine.save_optimizer_and_scheduler(
@@ -104,8 +110,34 @@ class TurboTrainerMixin:
             output_dir,
         )
 
+    def _save_checkpoint(self, model, trial):
+        """Finalize plugin state after Swift/HF completes the checkpoint save."""
+        super()._save_checkpoint(model, trial)
+
+        if not self._uses_plugin_stream or self.args.save_only_model:
+            return
+        if self._dataset_plugin is None:
+            raise RuntimeError("A dataset plugin is required for dataset state checkpoints")
+
+        from transformers.trainer import PREFIX_CHECKPOINT_DIR
+
+        checkpoint_dir = os.path.join(
+            self._get_output_dir(trial=trial),
+            f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}",
+        )
+        self._dataset_plugin.save_state(
+            self.train_dataset,
+            checkpoint_dir,
+            self.state.global_step,
+        )
+
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         engine = engine_registry.get_engine()
+        if self._uses_plugin_stream:
+            self._dataset_plugin.load_state(
+                self.train_dataset,
+                resume_from_checkpoint,
+            )
         engine.load_from_checkpoint(self.model, resume_from_checkpoint)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
@@ -118,14 +150,65 @@ class TurboTrainerMixin:
                 checkpoint,
             )
 
+    @staticmethod
+    def _make_engine_metrics_callback(engine):
+        """Build the callback that advances Engine metrics at trainer boundaries."""
+        from transformers import TrainerCallback
+
+        class EngineMetricsCallback(TrainerCallback):
+            def on_train_begin(self, args, state, control, **kwargs):
+                engine.reset_metrics()
+                return control
+
+            def on_step_end(self, args, state, control, **kwargs):
+                engine.finish_step()
+                return control
+
+        return EngineMetricsCallback()
+
+    @staticmethod
+    def _make_expert_bias_callback(engine):
+        """Build the callback that updates Router feedback before each optimizer step."""
+        from transformers import TrainerCallback
+
+        class ExpertBiasCallback(TrainerCallback):
+            def on_pre_optimizer_step(self, args, state, control, **kwargs):
+                engine.update_expert_bias()
+                return control
+
+        return ExpertBiasCallback()
+
     def __init__(self, *args, **kwargs):
         # Routed plugin collator handed over by the pipeline; pop before super so
         # the swift/HF base never sees it.
         self._plugin_collator = kwargs.pop('plugin_collator', None)
+        self._dataset_plugin: DatasetPlugin | None = kwargs.pop('dataset_plugin', None)
+        self._plugin_dataloader = None
+        if self._dataset_plugin is not None:
+            dataset = kwargs['train_dataset']
+            template = kwargs['template']
+            training_args = kwargs['args']
+            self._plugin_dataloader = self._dataset_plugin.get_dataloader(dataset)
+            if self._uses_plugin_stream:
+                if training_args.max_steps <= 0:
+                    raise ValueError("Set a positive --max_steps for a stateful data stream")
+                if template.packing:
+                    logger.warning_rank0(
+                        "Ignoring Swift packing for dataset plugin '%s': "
+                        "the stateful stream owns packing.",
+                        self._dataset_plugin.plugin_name,
+                    )
+                template.packing = False
+                training_args.ignore_data_skip = True
+            elif isinstance(dataset[0], list):
+                template.packing = template.padding_free = True
         super().__init__(*args, **kwargs)
         engine = engine_registry.get_engine_or_none()
         if engine is None:
             return
+        # Router policy is initialized after the Trainer receives the prepared
+        # model, independently of optimizer construction.
+        expert_bias_controller = engine.prepare_expert_bias()
 
         # Resolve GA here (not in get_train_dataloader) so the HF/swift
         # "Running training" summary shows the SP-compensated value instead
@@ -135,6 +218,27 @@ class TurboTrainerMixin:
                 self.args.gradient_accumulation_steps
             )
         )
+
+        if self._uses_plugin_stream or engine.config.moe.requires_supervised_token_count:
+            # HF only computes and forwards ``num_items_in_batch`` when this
+            # flag is enabled. TorchTurbo needs the world-summed count before
+            # its SP loss normalization, so validate the HF reduction policy
+            # and enable the flag at the adapter boundary.
+            if self.args.world_size > 1 and not self.args.average_tokens_across_devices:
+                raise ValueError(
+                    "Global loss token counts require average_tokens_across_devices=True"
+                )
+            parallelism = getattr(self.accelerator, "parallelism_config", None)
+            if parallelism is not None and parallelism.non_data_parallel_size > 1:
+                raise ValueError(
+                    "Accelerate TP/CP is incompatible with TorchTurbo token normalization"
+                )
+            self.model_accepts_loss_kwargs = True
+        self._metrics_callback = self._make_engine_metrics_callback(engine)
+        self.add_callback(self._metrics_callback)
+        if expert_bias_controller is not None:
+            self._expert_bias_callback = self._make_expert_bias_callback(engine)
+            self.add_callback(self._expert_bias_callback)
 
         install_accelerator_overrides(self, engine)
 
@@ -196,8 +300,12 @@ class TurboTrainerMixin:
         try:
             return super().train(*args, **kwargs)
         finally:
-            if profiling_enabled or memory_snapshot_steps is not None:
-                engine.stop_profiling()
+            try:
+                if self._dataset_plugin is not None:
+                    self._dataset_plugin.close(self.train_dataset)
+            finally:
+                if profiling_enabled or memory_snapshot_steps is not None:
+                    engine.stop_profiling()
 
     def _make_torchturbo_profiling_callback(self):
         """HF ``TrainerCallback`` that advances TorchTurbo profiling per step.
@@ -231,7 +339,13 @@ class TurboTrainerMixin:
 
         engine = engine_registry.get_engine()
         if engine.config.optimizer.name is not None:
-            self.optimizer = engine.prepare_optimizer()
+            parameter_lrs = {
+                group: rate for group, rate in (
+                    (ParameterGroup.VISION_TOWER, vars(self.args).get("vit_lr")),
+                    (ParameterGroup.MULTI_MODAL_PROJECTOR, vars(self.args).get("aligner_lr")),
+                ) if rate is not None
+            }
+            self.optimizer = engine.prepare_optimizer(parameter_lrs=parameter_lrs)
             return self.optimizer
 
         optimizer_cls, optimizer_kwargs = self.get_optimizer_cls_and_kwargs(self.args)
@@ -347,6 +461,10 @@ class TurboTrainerMixin:
         super().save_model(output_dir, _internal_call=_internal_call)
 
     def get_train_dataloader(self, skip_batches=0):
+        if self._uses_plugin_stream:
+            if skip_batches:
+                raise ValueError("Do not skip batches after restoring a stateful data stream")
+            return self._plugin_dataloader
         engine = engine_registry.get_engine_or_none()
         if engine is None or self.train_dataset is None:
             return super().get_train_dataloader(skip_batches=skip_batches)

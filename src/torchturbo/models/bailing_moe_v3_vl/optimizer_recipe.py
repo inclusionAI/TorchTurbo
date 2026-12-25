@@ -12,13 +12,14 @@ from torchturbo.engine.optimizers import (
     MuonParameterOverride,
     MuonParameterSpec,
     MuonRecipe,
+    Owned,
 )
 
 from .modeling_bailing_moe_v3_vl import BailingMoeV3MultiLatentAttention
 
 
 def get_muon_recipe(model: nn.Module) -> MuonRecipe:
-    """Describe text attention layouts while keeping vision parameters on AdamW.
+    """Describe text attention layouts and vision matrices for Muon.
 
     MLA and KDA final projections contain one contiguous matrix per head;
     scalar gates use AdamW. Low-rank input projections keep the default whole
@@ -33,8 +34,7 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
     query_projection = "q_proj" if text_config.q_lora_rank is None else "q_b_proj"
     kda_gate_suffix = "proj" if text_config.no_kda_lora else "b_proj"
     parameter_overrides: dict[str, MuonParameterOverride] = {
-        "model.visual.**": ExcludeFromMuon(),
-        "linear_proj.**": ExcludeFromMuon(),
+        "model.visual.pos_embed.weight": MuonParameterSpec(compute_placement=Owned()),
     }
     qk_clip_specs: dict[str, MLAQKClipSpec] = {}
     for layer_index, layer in enumerate(model.model.layers):
@@ -56,6 +56,7 @@ def get_muon_recipe(model: nn.Module) -> MuonRecipe:
                 v_head_dim=text_config.v_head_dim,
             )
         else:
+            # Keep weight decay from shifting the KDA time scale and gate offset.
             projections = [
                 "q_proj",
                 "k_proj",

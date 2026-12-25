@@ -88,6 +88,7 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
             assert spec.compute_placement == Owned()
 
     attention = "model.layers.0.attention"
+    assert "model.layers.0.input_layernorm.weight" in plan.adamw_decay_fqns
     for projection in ("q_proj", "k_proj", "v_proj"):
         _assert_per_head(plan, model, f"{attention}.{projection}.weight", (8, 16))
     for gate in ("f", "g"):
@@ -99,7 +100,7 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
         if not no_kda_lora:
             spec = plan.parameter_specs[f"{attention}.{gate}_a_proj.weight"]
             assert spec.compute_placement == Owned()
-    assert f"{attention}.b_proj.weight" in adamw_fqns
+    assert f"{attention}.b_proj.weight" in plan.adamw_decay_fqns
     assert plan.parameter_specs[
         f"{attention}.o_proj.weight"
     ].compute_placement == Owned()
@@ -115,7 +116,7 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
         assert layer.spec.v_head_dim == 6
 
 
-def test_muon_keeps_visual_projector_and_embeddings_on_adamw():
+def test_muon_trains_visual_and_projector_matrices_but_keeps_embeddings_on_adamw():
     model = TurboBailingMoeV3VLForConditionalGeneration(make_config())
 
     plan = _plan(model)
@@ -126,7 +127,11 @@ def test_muon_keeps_visual_projector_and_embeddings_on_adamw():
         if name.startswith(("model.visual.", "linear_proj."))
     }
     assert visual_fqns
-    assert visual_fqns <= adamw_fqns
+    for name in visual_fqns:
+        if model.get_parameter(name).ndim == 2:
+            assert name in plan.parameter_specs
+        else:
+            assert name in adamw_fqns
     assert {"model.word_embeddings.weight", "lm_head.weight"} <= adamw_fqns
     assert plan.qk_clip_plan is None
     for fqn in (

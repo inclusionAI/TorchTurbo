@@ -6,7 +6,7 @@ import dataclasses
 import json
 import os
 import socket
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Iterator, Optional
 
 import math
@@ -21,7 +21,8 @@ from .backend_registry import get_available_backends, get_backend
 from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
 from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
-from .config import EngineConfig, FreezePolicy
+from .config import EngineConfig, FreezePolicy, ParameterGroup
+from .loss_normalization import compute_supervised_token_normalizer
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
 from .optimizers.lr_scheduler import create_lr_scheduler
@@ -166,6 +167,8 @@ class TorchTurboEngine:
         engine = TorchTurboEngine({"backend": "fsdp2", "mixed_precision": "bf16"})
 
         # Setup
+        engine.prepare_model("/path/to/model")
+        engine.prepare_expert_bias()
         engine.prepare_optimizer(
             optimizer_cls=torch.optim.AdamW,
             lr=1e-4,
@@ -189,7 +192,6 @@ class TorchTurboEngine:
         from .plugins import PluginManager
 
         self.plugin_manager = PluginManager(list(self.config.plugin_paths))
-        self.metric_tracker = MetricTracker()
         self._mfu_estimator: Any = None
 
         # Select distributed backend before configuring process-wide state.
@@ -203,6 +205,7 @@ class TorchTurboEngine:
 
         # Resolve the process-wide device runtime before backend construction.
         self.device_runtime = get_device_runtime()
+        self.metric_tracker = MetricTracker(self.device_runtime.device)
         if self.config.use_deterministic_algorithms:
             self.device_runtime.use_deterministic_algorithms()
         NumaAffinityBinder(self.config.runtime.numa_binding.mode).bind()
@@ -222,6 +225,7 @@ class TorchTurboEngine:
         self.model: nn.Module | None = None
         self.model_name_or_path: str | None = None
         self.optimizer: torch.optim.Optimizer | None = None
+        self.expert_bias_controller: Any = None
         self.lr_scheduler: Any = None
         self.parallel_plan: Any = None
 
@@ -624,6 +628,34 @@ class TorchTurboEngine:
         return self.backend.get_parallel_context()
 
     # ------------------------------------------------------------------
+    # Router policy
+    # ------------------------------------------------------------------
+
+    def prepare_expert_bias(self) -> Any:
+        """Prepare Expert Bias feedback for the prepared model."""
+        if self.model is None:
+            raise RuntimeError("No model prepared. Call engine.prepare_model() first.")
+        if self.expert_bias_controller is not None:
+            return self.expert_bias_controller
+
+        from .expert_bias import prepare_expert_bias_controller
+
+        moe = self.config.moe
+        get_collectives = getattr(self.backend, "get_expert_bias_collectives", None)
+        self.expert_bias_controller = prepare_expert_bias_controller(
+            self.model,
+            update_rate=moe.expert_bias_update_rate,
+            zero_mean=moe.expert_bias_zero_mean,
+            collectives=get_collectives() if get_collectives is not None else None,
+        )
+        return self.expert_bias_controller
+
+    def update_expert_bias(self) -> None:
+        """Apply Expert Bias feedback after a logical training step."""
+        if self.expert_bias_controller is not None:
+            self.expert_bias_controller.update_expert_bias()
+
+    # ------------------------------------------------------------------
     # Optimizer & LR scheduler
     # ------------------------------------------------------------------
 
@@ -641,6 +673,8 @@ class TorchTurboEngine:
     def prepare_optimizer(
         self,
         optimizer_cls: type | None = None,
+        *,
+        parameter_lrs: Mapping[ParameterGroup, float] | None = None,
         **kwargs: Any,
     ) -> torch.optim.Optimizer:
         """Resolve an optimizer plan and receive the backend's complete optimizer."""
@@ -669,11 +703,23 @@ class TorchTurboEngine:
                     optimizer_config.weight_decay,
                 )
                 recipe = self.model.get_optimizer_recipe(optimizer_name)
+                rates_by_id = {}
+                if parameter_lrs:
+                    for group, parameters in self.model.get_parameter_groups().items():
+                        if group in parameter_lrs:
+                            for _, parameter in parameters:
+                                rates_by_id[id(parameter)] = parameter_lrs[group]
+                rates_by_name = {
+                    name: rates_by_id[id(parameter)]
+                    for name, parameter in self.model.named_parameters()
+                    if id(parameter) in rates_by_id
+                }
                 plan = MuonPlan(
                     self.model,
                     recipe=recipe,
                     config=optimizer_config,
                     model_fqn_map=self.backend.get_model_fqn_map(),
+                    parameter_lrs=rates_by_name,
                 )
             else:
                 raise NotImplementedError(
@@ -1077,6 +1123,7 @@ class TorchTurboEngine:
         model: nn.Module,
         inputs: Any,
         gradient_accumulation_steps: int,
+        num_items_in_batch: int | torch.Tensor | None = None,
     ) -> None:
         """Inject MoE runtime inputs and update the training aux-loss scale."""
         from ..models.modules.moe.moe_layer import BaseMoELayer
@@ -1090,12 +1137,25 @@ class TorchTurboEngine:
         from ..models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 
         if model.training:
-            aux_loss_scale = 1.0 / gradient_accumulation_steps
-            MoEAuxLossAutoScaler.set_loss_scale(aux_loss_scale)
+            MoEAuxLossAutoScaler.set_loss_scale(1.0 / gradient_accumulation_steps)
 
-        runtime_inputs = model.get_moe_runtime_inputs(
-            inputs, self._get_parallel_context()
-        )
+        parallel_context = self._get_parallel_context()
+        runtime_inputs = model.get_moe_runtime_inputs(inputs, parallel_context)
+        if model.training and torch.is_grad_enabled() and self.config.moe.requires_supervised_token_count:
+            if num_items_in_batch is None:
+                raise ValueError(
+                    "moe.z_loss_normalization='supervised_tokens' requires a world-summed "
+                    "num_items_in_batch for the entire optimizer step"
+                )
+            normalizer = compute_supervised_token_normalizer(
+                num_items_in_batch, parallel_context["sp"]["sp_size"]
+            )
+            if normalizer <= 0:
+                raise ValueError("The global optimizer step has no supervised tokens")
+            # The step denominator already includes all microbatches. Cancel
+            # the shared autoscaler's 1/GA for z-loss alone.
+            runtime_inputs.z_loss_grad_scale = gradient_accumulation_steps / normalizer
+
         for module in moe_layers:
             module.set_runtime_inputs(runtime_inputs)
 
@@ -1104,7 +1164,7 @@ class TorchTurboEngine:
         model: nn.Module,
         inputs: Any,
         return_outputs: bool = False,
-        num_items_in_batch: int | None = None,
+        num_items_in_batch: int | torch.Tensor | None = None,
         gradient_accumulation_steps: int = 1,
         **kwargs,
     ):
@@ -1113,24 +1173,52 @@ class TorchTurboEngine:
         Packed SFT batches contain one token row and validated cu/max metadata.
         Sequence boundaries reach the models only as ``cu_seq_lens_q/k``;
         batches carrying ``attention_mask`` are rejected.
+        For ``supervised_tokens`` z-loss, pass the same world-summed supervised
+        token count (including SP replicas) to every microbatch in a step.
         """
+        dataset_name = inputs.pop("dataset_name", None)
+        collect_loss_stats = (
+            model.training
+            and dataset_name is not None
+            and bool(self.metric_tracker.loss_groups)
+        )
+        if collect_loss_stats:
+            if dataset_name not in self.metric_tracker.loss_groups:
+                raise ValueError(f"Dataset source {dataset_name!r} is not a registered loss group")
+            kwargs["collect_loss_stats"] = True
         inputs = model.on_prepare_inputs(inputs)
         inputs = self.backend.prepare_inputs(model, inputs)
         if model.training:
             self._record_micro(inputs)
         self._prepare_moe_runtime(
-            model, inputs, gradient_accumulation_steps
+            model, inputs, gradient_accumulation_steps, num_items_in_batch
         )
         result = self.backend.compute_loss(
             model,
             inputs,
-            return_outputs,
+            return_outputs or collect_loss_stats,
             num_items_in_batch=num_items_in_batch,
             **kwargs,
         )
+        if collect_loss_stats:
+            self.metric_tracker.record_loss(
+                dataset_name, result[1].loss_stats,
+                sp_rank=self.get_sp_info()["sp_rank"],
+            )
         if return_outputs:
-            self._record_mtp_outputs(result[1], gradient_accumulation_steps)
-        return result
+            self._record_mtp_outputs(
+                result[1], gradient_accumulation_steps,
+                record_main_loss=not collect_loss_stats,
+            )
+        return result[0] if collect_loss_stats and not return_outputs else result
+
+    def reset_metrics(self) -> None:
+        """Discard pending metrics before starting or restarting training."""
+        self.metric_tracker.clear()
+
+    def finish_step(self) -> None:
+        """Publish step metrics after the complete accumulation cycle."""
+        self.metric_tracker.finish_step()
 
     def collect_metrics(self, model: nn.Module) -> None:
         """Collect metrics currently pending on ``model``."""
@@ -1189,7 +1277,11 @@ class TorchTurboEngine:
     # ------------------------------------------------------------------
 
     def _record_mtp_outputs(
-        self, outputs: Any, gradient_accumulation_steps: int
+        self,
+        outputs: Any,
+        gradient_accumulation_steps: int,
+        *,
+        record_main_loss: bool = True,
     ) -> None:
         """Record MTP losses stamped on ``outputs`` into ``metric_tracker``.
 
@@ -1210,7 +1302,7 @@ class TorchTurboEngine:
         metrics["mtp_loss/avg"] = (sum(mtp_loss) / len(mtp_loss)) * scale
 
         main_loss = getattr(outputs, "main_loss", None)
-        if main_loss is not None:
+        if main_loss is not None and record_main_loss:
             metrics["mtp_loss/main"] = main_loss * scale
         scaled_loss = getattr(outputs, "mtp_loss_scaled", None)
         if scaled_loss is not None:

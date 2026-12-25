@@ -1409,9 +1409,10 @@ class FSDPDistributedMuon(Optimizer):
         )
 
     def _validate_groups(self) -> None:
-        if len(self.param_groups) != 1:
-            raise ValueError("FSDPDistributedMuon requires exactly one parameter group")
-        group = self.param_groups[0]
+        for group in self.param_groups:
+            self._validate_group(group)
+
+    def _validate_group(self, group: dict[str, Any]) -> None:
         ns_steps = group["ns_steps"]
         coefficients = group["ns_coefficients"]
         if (

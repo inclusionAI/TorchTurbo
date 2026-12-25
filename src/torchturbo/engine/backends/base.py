@@ -177,6 +177,18 @@ class BaseBackend(ABC):
     ) -> Optimizer:
         """Return a validated optimizer with all plan-defined step hooks installed."""
 
+    def get_expert_bias_collectives(self) -> Any | None:
+        """Return the backend reduction used by the Engine's bias controller."""
+        moe = getattr(self.config, "moe", None)
+        if moe is not None and (
+            getattr(moe, "expert_bias_update_rate", 0.0)
+            or getattr(moe, "expert_bias_zero_mean", False)
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not provide expert-bias collectives"
+            )
+        return None
+
     def offload_optimizer(self) -> None:
         """Release prepared optimizer device resources at a cleared-gradient boundary."""
         raise NotImplementedError(

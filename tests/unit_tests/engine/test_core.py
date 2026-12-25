@@ -177,10 +177,7 @@ class DummyBackend(BaseBackend):
     def create_checkpoint_manager(self):
         return self._checkpoint
 
-    def prepare_optimizer(
-        self,
-        plan,
-    ):
+    def prepare_optimizer(self, plan):
         name = plan.optimizer_name
         groups = [
             group.get_optimizer_param_group()
@@ -715,6 +712,65 @@ class TestEngineSetup:
         ):
             engine.prepare_optimizer()
 
+    @pytest.mark.parametrize("groups", [(), ("nlp_sft",)])
+    def test_dataset_name_alone_keeps_ordinary_loss_reporting(self, dummy_engine, groups):
+        engine = dummy_engine
+        engine.metric_tracker.set_loss_groups(groups)
+
+        def compute_loss(model, inputs, return_outputs=False, **kwargs):
+            assert "dataset_name" not in inputs
+            assert "collect_loss_stats" not in kwargs
+            assert return_outputs
+            return torch.tensor(6.5), SimpleNamespace(
+                main_loss=torch.tensor(2.0), mtp_loss=[torch.tensor(3.0)]
+            )
+
+        engine.backend.compute_loss = compute_loss
+        engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="nlp_sft"),
+            return_outputs=True,
+        )
+        engine.finish_step()
+        logs = {"loss": 6.5}
+        engine.report_metrics(logs, lambda value: value.reshape(1))
+        assert logs == {
+            "loss": 6.5, "mtp_loss/main": 2.0, "mtp_loss/0": 3.0, "mtp_loss/avg": 3.0,
+        }
+
+    def test_grouped_loss_metadata_stays_out_of_model_inputs(self, dummy_engine):
+        engine = dummy_engine
+        engine.metric_tracker.set_loss_groups(("new_sft_data", "nlp_sft"))
+
+        def compute_loss(model, inputs, return_outputs=False, **kwargs):
+            assert "dataset_name" not in inputs
+            assert kwargs["collect_loss_stats"] is True
+            outputs = SimpleNamespace(
+                main_loss=torch.tensor(2.0), mtp_loss=[torch.tensor(3.0)],
+                mtp_loss_scaled=torch.tensor(0.3), loss_stats=torch.tensor([20.0, 4.0]),
+            )
+            return torch.tensor(6.5), outputs
+
+        engine.backend.compute_loss = compute_loss
+        loss = engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="new_sft_data"),
+            gradient_accumulation_steps=2,
+        )
+        assert loss.item() == 6.5
+        assert "mtp_loss/main" not in engine.metric_tracker.totals
+        engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="nlp_sft"),
+            return_outputs=True, gradient_accumulation_steps=2,
+        )
+        assert "mtp_loss/main" not in engine.metric_tracker.totals
+        engine.finish_step()
+        logs = {"loss": 6.5}
+        engine.report_metrics(logs, lambda value: value.reshape(1))
+        assert logs["loss"] == 6.5
+        assert logs["mtp_loss/main"] == 5.0
+        assert logs["loss_token_mean/new_sft_data"] == 5.0
+        assert logs["loss_pack_mean/nlp_sft"] == 5.0
+        assert "loss_total" not in logs
+
     def test_compute_loss_defers_eval_metrics_until_explicit_collect(
         self, dummy_engine
     ):
@@ -748,7 +804,7 @@ class TestEngineSetup:
         engine.report_metrics(logs, lambda value: value.reshape(1))
         assert logs == {"test_metric": 2.0}
 
-    def test_compute_loss_sets_moe_runtime_inputs(self):
+    def test_compute_loss_sets_moe_runtime_inputs(self, monkeypatch):
         calls = []
 
         class RuntimeMoELayer(BaseMoELayer):
@@ -797,7 +853,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel()
         padding_mask = torch.tensor([[False, True]])
         prepared_padding_mask = torch.tensor([[False, True, True]])
@@ -805,7 +861,26 @@ class TestEngineSetup:
         engine.compute_loss(model, _minimal_packed_inputs(padding_mask=padding_mask))
 
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
+
+        engine.config.moe.z_loss_normalization = "supervised_tokens"
+        engine.compute_loss(model, _minimal_packed_inputs())  # Zero coefficient.
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
+        engine.config.moe.z_loss_coeff = 0.1
+        with pytest.raises(ValueError, match="num_items_in_batch"):
+            engine.compute_loss(model, _minimal_packed_inputs())
+        monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 1.0)
+        with pytest.raises(ValueError, match="no supervised tokens"):
+            engine.compute_loss(model, _minimal_packed_inputs(), num_items_in_batch=torch.tensor(0))
+        engine.compute_loss(
+            model, _minimal_packed_inputs(), num_items_in_batch=8, gradient_accumulation_steps=2,
+        )
+        assert model.moe._runtime_inputs.z_loss_grad_scale == 0.25
+        assert MoEAuxLossAutoScaler.loss_scale == 0.5
+        engine.compute_loss(model.eval(), _minimal_packed_inputs())
+        assert model.moe._runtime_inputs.z_loss_grad_scale is None
 
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
@@ -873,7 +948,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel().train(training)
 
         engine.compute_loss(

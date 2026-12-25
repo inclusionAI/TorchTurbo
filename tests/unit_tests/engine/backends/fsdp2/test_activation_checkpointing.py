@@ -103,6 +103,7 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         activation_func=torch.nn.functional.silu, moe_router_dtype="fp32",
         moe_router_topk=1 if on_input else 2,
         moe_router_score_function="sigmoid", moe_apply_probs_on_input=on_input,
+        moe_router_enable_expert_bias=True,
         moe_aux_loss_coeff=0.2, moe_z_loss_coeff=0.3,
     )
     submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
@@ -162,6 +163,11 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
                 y.float().square().sum().backward()
         else:
             sum(y.float().square().sum() for y in expected).backward()
+        # Replaying a checkpointed layer must count each valid token once.
+        torch.testing.assert_close(
+            candidate.router.get_local_tokens_per_expert(),
+            reference.router.get_local_tokens_per_expert(),
+        )
         for output, ref_output in zip(outputs, expected, strict=True):
             torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
         for x, ref_x in zip(inputs, ref_inputs, strict=True):
