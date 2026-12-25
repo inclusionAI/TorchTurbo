@@ -73,6 +73,7 @@ class DeviceWorkspace:
         self,
         device_runtime: DeviceRuntime,
         memory_fraction: float,
+        largest_state_bytes: int = 0,
     ) -> None:
         """Reserve temporary device storage from currently free memory."""
         self._storage: torch.Tensor | None = None
@@ -82,6 +83,13 @@ class DeviceWorkspace:
         device = device_runtime.device
         free_memory, _ = device_runtime.memory_info()
         capacity = int(free_memory * memory_fraction)
+        if device_runtime.turbo_device is TurboDevice.CUDA:
+            second_base = self.align(capacity // 2)
+            if min(second_base, capacity - second_base) < largest_state_bytes:
+                cached = device_runtime.memory_reserved() - device_runtime.memory_allocated()
+                budget = int((free_memory + cached) * memory_fraction)
+                required = self.align(largest_state_bytes) + largest_state_bytes
+                capacity = min(required, budget)
         capacity = self._reduce_capacity_to_minimum(capacity, device)
         if capacity < self._ALIGNMENT_BYTES:
             raise RuntimeError(
@@ -167,13 +175,19 @@ class AdamWSwapMixin:
         self._checkpoint_meshes: dict[DeviceMesh, DeviceMesh] = {}
         self._opt_states_initialization()
 
-    def _acquire_workspace(self) -> DeviceWorkspace | None:
+    def _acquire_workspace(self, params_with_groups) -> DeviceWorkspace | None:
         """Allocate the per-step workspace for AdamW state staging."""
+        largest_state_bytes = 0
+        if self.device_runtime.turbo_device is TurboDevice.CUDA:
+            for param, _ in params_with_groups:
+                moment = self.param_to_cpu_states_map[param]["exp_avg"]
+                largest_state_bytes = max(largest_state_bytes, moment.nbytes)
         self.release_workspace()
         self.device_runtime.synchronize()
         workspace = DeviceWorkspace(
             self.device_runtime,
             self.optimizer_memory_fraction,
+            largest_state_bytes,
         )
         self.workspace = workspace if workspace.is_available else None
         return self.workspace
@@ -251,7 +265,7 @@ class AdamWSwapMixin:
         )
 
     def _step_on_device(self, params_with_groups) -> None:
-        if self._acquire_workspace() is None:
+        if self._acquire_workspace(params_with_groups) is None:
             raise RuntimeError(
                 "workspace is unavailable; AdamW device update requires a "
                 "CUDA/NPU runtime"
