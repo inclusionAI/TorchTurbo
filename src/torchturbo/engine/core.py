@@ -20,7 +20,7 @@ from ..logging import get_logger
 from .backend_registry import get_available_backends, get_backend
 from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
-from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+from .checkpoint.coordinator import CheckpointCoordinator
 from .config import EngineConfig, FreezePolicy
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
@@ -32,8 +32,7 @@ from torchturbo.adapters.rl.packed import (
     prepare_packed_mb_inputs,
     shifted_packed_tensor,
 )
-from ..ops import get_or_create_ops
-from ..ops.plugins import OpPluginConsumer
+from ..ops import OpPlugin, get_or_create_ops
 from ..runtime import (
     BaseProfiler,
     NumaAffinityBinder,
@@ -186,9 +185,10 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        from .plugins import PluginManager
+        from ..plugins import get_plugin_manager
 
-        self.plugin_manager = PluginManager(list(self.config.plugin_paths))
+        self.plugin_manager = get_plugin_manager()
+        self.plugin_manager.load(self.config.plugin_paths)
         self.metric_tracker = MetricTracker()
         self._mfu_estimator: Any = None
 
@@ -209,13 +209,14 @@ class TorchTurboEngine:
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
         self._checkpoint: CheckpointCoordinator | None = None
         self._profiler: BaseProfiler | None = None
-        op_consumer = OpPluginConsumer()
-        self.plugin_manager.try_consume(op_consumer, strict=True)
+
         self.ops = get_or_create_ops(
             device_runtime=self.device_runtime,
             default_policy=self.config.ops.policy,
             overrides=self.config.ops.overrides,
-            plugin_specs=op_consumer.specs,
+            plugin_specs=[
+                p.to_spec() for p in self.plugin_manager.get_plugins(OpPlugin)
+            ],
         )
 
         # These are set by setup()
@@ -311,28 +312,13 @@ class TorchTurboEngine:
         # This bypasses AutoModelForCausalLM.from_config entirely, avoiding
         # the type(config) mismatch that occurs when the config object was
         # created from a remote config class (e.g. via trust_remote_code).
-        from transformers import PreTrainedModel
-
-        from ..models.base import TurboModel
-        from ..models.registry import get_model
+        from ..models.registry import get_model, validate_model_class
 
         model_type = getattr(config, "model_type", None)
         turbo_cls = get_model(model_type) if model_type else None
-
         turbo_model_cls = turbo_cls if turbo_cls is not None else model_cls
-        if not isinstance(turbo_model_cls, type) or not issubclass(
-            turbo_model_cls, TurboModel
-        ):
-            raise TypeError(
-                "TorchTurboEngine requires a TurboModel subclass. "
-                f"Got {getattr(turbo_model_cls, '__name__', turbo_model_cls)!r} "
-                f"for model_type={model_type!r}."
-            )
-        if not issubclass(turbo_model_cls, PreTrainedModel):
-            raise TypeError(
-                "TorchTurboModel classes must also inherit transformers.PreTrainedModel. "
-                f"Got {turbo_model_cls.__name__}."
-            )
+        validate_model_class(turbo_model_cls, model_type)
+
         with turbo_model_cls.init_context(config, engine_config=self.config):
             logger.info_rank0("Building model on meta device: %s", model_name_or_path)
             with torch.device("meta"):
@@ -356,12 +342,12 @@ class TorchTurboEngine:
                 model.on_parallelized(parallel_context)
 
         if self._checkpoint is None:
-            export_plugin_consumer = CheckpointExportPluginConsumer()
-            self.plugin_manager.try_consume(export_plugin_consumer)
+            from .checkpoint.plugins import CheckpointExportPlugin
+
             self._checkpoint = CheckpointCoordinator(
                 self.config, self.backend.create_checkpoint_manager(),
                 parallel_context=parallel_context,
-                export_plugin_consumer=export_plugin_consumer,
+                export_plugins=self.plugin_manager.get_plugins(CheckpointExportPlugin),
             )
 
         logger.info_rank0(

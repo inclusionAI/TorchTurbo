@@ -182,7 +182,23 @@ Muon supports `full` and `optimizer` CPU offload, and
 `optimizer_memory_fraction=0` selects CPU Newton-Schulz and CPU exchange. These
 paths are experimental until they are fully validated.
 
-To register a LlamaFactory template for a model, add an `lf_template.py` file to the model directory. When an adapter is activated, it scans registered models and automatically calls the corresponding `register()` function.
+### Plugin lifecycle
+
+`torchturbo.plugins.get_plugin_manager()` returns the process-wide `PluginManager`. Domain plugin contracts live in their owning packages (`torchturbo.models.ModelPlugin`, `torchturbo.ops.OpPlugin`, `torchturbo.dataset.DatasetPlugin`, `torchturbo.engine.checkpoint.CheckpointExportPlugin`; legacy plugin symbols remain re-exported from `torchturbo.engine.plugins` for compatibility). Calling `load()` is incremental and idempotent across `(path, config)` bindings: registered load hooks run immediately for matching plugin types (such as `ModelPlugin`), while other plugin types stay uninitialized until requested via `manager.get_plugins(...)`. Queries preserve binding order and share one instance per file, configuration, and class across plugin interfaces. Accessing `manager.plugins` initializes all loaded plugins. Keep expensive setup in the constructor or a plugin method to defer it until needed.
+
+### Model plugins
+
+Pass `--tt_plugin path/to/plugin.py` for each plugin file. In `get_model_specs()`, pass the model class directly, as in the [example plugin](tests/unit_tests/fixtures/model_plugin/plugin.py).
+
+```python
+TurboModelSpec(name="example", model_cls=ExampleModel, template_package="example_vlm")
+```
+
+When loaded, TorchTurbo reads the configuration class from `ExampleModel.config_class` and the checkpoint type from `ExampleModel.config_class.model_type`. The public name can differ from the checkpoint type. TorchTurbo defaults to `AutoModelForCausalLM` and identifies multimodal models by their `TurboVLMModel` base class. Pass a different Hugging Face class with `auto_class` when needed.
+
+For built-in models, place optional framework hooks beside `model.py`. For plugins, set `template_package` to the name of an importable Python package. Omit this field if the plugin needs no hooks.
+
+ms-swift looks for `swift_template.py` and LlamaFactory looks for `lf_template.py`. Each adapter skips an absent module and calls its optional `register()` hook when present. LlamaFactory also collects patches from `get_patches()` before calling `register()`.
 
 ## Quick Start
 
@@ -203,8 +219,9 @@ Platform dependency scripts are available in `scripts/runs/deps/`, while model-s
 
 When training is launched through an entry point provided by TorchTurbo, the training framework is invoked as a dependency.
 
-The LlamaFactory entry point, `scripts/runs/run_lf.py`, explicitly activates `llamafactory_v0` and then calls LlamaFactory's `run_exp()`.    
-The ms-swift entry point, `scripts/runs/run_swift.py`, parses TorchTurbo arguments and activates the `msswift` plugin before dispatching the selected stage.
+Both `scripts/runs/run_lf.py` and `scripts/runs/run_swift.py` call `torchturbo.activate(name, tt_args=tt_args)` with the `TorchTurboArgs` object returned by `parse_torchturbo_args()`. Activation stores the arguments (or reuses args previously stored via `set_torchturbo_args()`), loads `--tt_plugin` entries via `get_plugin_manager().load()`, and activates the selected adapter. Active adapters also receive subsequent model registrations (for example via `TorchTurboEngine(EngineConfig(plugin_paths=...))`).
+
+The LlamaFactory launcher activates `llamafactory_v0` before importing `run_exp()`. The ms-swift launcher activates `msswift` before Swift parses `--model_type`.
 
 See the [training guide](docs/runs/README_NPU.md) for common preparation steps and model-specific examples.
 
@@ -396,7 +413,7 @@ DeepSeek-V4 MTP and DSpark do not yet support `mtp.detach_heads`.
 2. In `model.py`, inherit from `TurboModel` for language models or `TurboVLMModel` for multimodal models, and register the class with `@register_model()`.
 3. Define the default parallel strategy in `parallel_plan.py` and return it from the class method `get_default_parallel_plan()`.
 4. Add `configuration_*.py` and `modeling_*.py` if needed.
-5. Add `lf_template.py` or `swift_template.py` when the corresponding framework requires model-specific registration.
+5. Add `lf_template.py` or `swift_template.py` to the model package for each framework that needs custom hooks.
 6. Override hooks such as `on_parallelized()` or `on_materialized()` only when the model needs setup at those lifecycle points.
 7. Add launch scripts under `scripts/runs/<model>/` and a run guide under `docs/runs/<model>/`.
 

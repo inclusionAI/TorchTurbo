@@ -30,7 +30,7 @@ from torchturbo.engine import (
 )
 from torchturbo.engine.backend_registry import _BACKENDS
 from torchturbo.engine.backends.fsdp2.config import FSDPConfig
-from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator
 from torchturbo.engine.optimizers import (
     MuonParameterSpec,
     MuonRecipe,
@@ -233,7 +233,7 @@ class RecordingProfiler:
 
 
 @pytest.fixture(autouse=True)
-def _clean_engine_state(monkeypatch):
+def _clean_engine_state(monkeypatch, isolated_plugin_manager):
     saved = dict(_BACKENDS)
     ops_module = importlib.import_module("torchturbo.ops.ops")
     monkeypatch.setattr(ops_module, "_OPS", None)
@@ -250,12 +250,52 @@ def dummy_engine():
     return TorchTurboEngine()
 
 
-def test_engine_enables_configured_operator_plugin(tmp_path):
+def test_engine_registers_configured_model_plugin(
+    tmp_path, monkeypatch, isolated_model_registry
+):
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from torchturbo.models import get_model
+
+    monkeypatch.setattr(AutoConfig, "register", Mock())
+    monkeypatch.setattr(AutoModelForCausalLM, "register", Mock())
+    path = tmp_path / "engine_model.py"
+    path.write_text(
+        "from transformers import PretrainedConfig, PreTrainedModel\n"
+        "from torchturbo.dataset import DatasetPlugin\n"
+        "from torchturbo.models import ModelPlugin, TurboModel, TurboModelSpec\n"
+        "from torchturbo.plugins import register_plugin\n"
+        "class EngineModelConfig(PretrainedConfig):\n"
+        "    model_type = 'engine_model'\n"
+        "class EngineModel(TurboModel, PreTrainedModel):\n"
+        "    config_class = EngineModelConfig\n"
+        "@register_plugin('engine_model')\n"
+        "class EngineModelPlugin(ModelPlugin):\n"
+        "    def get_model_specs(self):\n"
+        "        return [TurboModelSpec(name='engine_model', model_cls=EngineModel)]\n"
+        "@register_plugin('unused_dataset')\n"
+        "class UnusedDataset(DatasetPlugin):\n"
+        "    def __init__(self, config):\n"
+        "        raise AssertionError('Engine initialized an unrelated dataset plugin')\n"
+    )
+    register_backend("fsdp2", DummyBackend)
+    engine = TorchTurboEngine(config=EngineConfig(plugin_paths=[str(path)]))
+    assert engine.plugin_manager.entries == [str(path)]
+    assert get_model("engine_model") is not None
+    AutoConfig.register.assert_called_once()
+    AutoModelForCausalLM.register.assert_called_once()
+
+
+def test_engine_enables_configured_operator_plugin(tmp_path, monkeypatch):
+    from torchturbo.ops.registry import registry
+
+    monkeypatch.setattr(registry, "_specs", registry._specs.copy())
+    monkeypatch.setattr(registry, "_specs_by_impl", registry._specs_by_impl.copy())
     path = tmp_path / "engine_ops_plugin.py"
     path.write_text(
-        "from torchturbo.engine.plugins import OpPlugin, register_plugin\n"
+        "from torchturbo.ops import OpBinding, OpPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "import torch\n"
-        "from torchturbo.ops import OpBinding\n"
         "from torchturbo.runtime import TurboDevice\n"
         "@register_plugin('engine_test')\n"
         "class EngineOps(OpPlugin):\n"
@@ -427,11 +467,12 @@ class TestEngineSetup:
         engine.config = EngineConfig()
         engine.model = previous_model = TinyModel()
         engine.model_name_or_path = "previous_model"
-        engine.plugin_manager = Mock()
+        from torchturbo.plugins import PluginManager
+
+        engine.plugin_manager = PluginManager()
         engine.parallel_plan = None
         engine._checkpoint = None
         engine.backend = Mock(spec=BaseBackend)
-        engine.plugin_manager = Mock()
         checkpoint_manager = Mock(spec=BaseCheckpointManager)
         checkpoint_manager.load_hf.side_effect = checkpoint_load
         engine.backend.prepare_model.side_effect = backend_prepare
@@ -1505,7 +1546,7 @@ def test_save_model_writes_dcp_state_and_exports_hf_by_policy(
         engine.config,
         engine.backend.create_checkpoint_manager(),
         parallel_context=engine.backend.get_parallel_context(),
-        export_plugin_consumer=CheckpointExportPluginConsumer(),
+        export_plugins=[],
     )
     engine.model_name_or_path = "/source"
     output_dir = str(tmp_path / "checkpoint-1")
@@ -1526,7 +1567,7 @@ def test_save_model_rejects_a_string_format_before_writing(tmp_path):
         engine.config,
         engine.backend.create_checkpoint_manager(),
         parallel_context=engine.backend.get_parallel_context(),
-        export_plugin_consumer=CheckpointExportPluginConsumer(),
+        export_plugins=[],
     )
     engine.model_name_or_path = "/source"
 

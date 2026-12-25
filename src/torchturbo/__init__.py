@@ -1,29 +1,13 @@
-"""torchturbo — optimized distributed training engine.
+"""TorchTurbo distributed training engine.
 
-Importing torchturbo discovers the built-in adapters and backends (importing the
-package side-effects nothing beyond registration). Adapter **activation is
-explicit**: callers opt into a framework by naming it::
-
-    import torchturbo
-    torchturbo.activate("llamafactory_v0")   # or "msswift"
-
-This avoids the wrong adapter activating in a dev image that has both
-LlamaFactory and ms-swift installed — availability-based detection can't tell
-which one a process is about to run, because torchturbo is imported *before*
-the framework is loaded. Each launcher opts in unambiguously:
-``scripts/runs/run_lf.py`` calls ``activate("llamafactory_v0")``; the swift
-launchers (``run_swift.py`` / the offline tokenizers) call
-``activate("msswift")``.
-
-Extra engine config via env vars::
-
-    TORCH_TURBO_PREFETCH_STRATEGY=auto TORCH_TURBO_FORWARD_PREFETCH_DEPTH=2 \\
-        llamafactory-cli train config.yaml
+Importing torchturbo discovers built-in adapters, backends, and models.
+Call :func:`activate` to enable a framework adapter and load configured plugins.
 """
 
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 from .logging import get_logger
 from .detector import FrameworkDetector
@@ -47,10 +31,12 @@ from .registry import (
     BaseAdapter,
     BasePatch,
     get_adapter,
-    get_all_adapters,
     register_adapter,
 )
 from .utils.transformers_utils import patch_dynamic_module_loading
+
+if TYPE_CHECKING:
+    from .engine import TorchTurboArgs
 
 
 __version__ = "0.1.0"
@@ -114,7 +100,7 @@ def _discover_builtin_adapters() -> None:
     ):
         try:
             importlib.import_module(module_name)
-        except Exception as e:
+        except Exception:
             logger.warning_rank0("Failed to import adapter %s", module_name, exc_info=True)
 
 
@@ -128,64 +114,68 @@ def detect_all() -> list[str]:
     return FrameworkDetector.detect_all()
 
 
-def activate(name: str | None = None) -> BaseAdapter | None:
-    """Activate one adapter.
+def activate(
+    name: str | None = None, *, tt_args: TorchTurboArgs | None = None
+) -> BaseAdapter | None:
+    """Activate one adapter and load configured plugins.
 
-    Adapter activation is **explicit** — ``import torchturbo`` no longer
-    activates anything. Callers opt in by naming the framework (see module
-    docstring). Idempotent: re-activating an already-active adapter is a no-op.
+    Args:
+        name: Adapter name. If omitted, activate only when detection finds
+            exactly one framework and auto-activation is enabled.
+        tt_args: Optional parsed launcher arguments to store for framework
+            callbacks. When omitted, previously stored args (via
+            :func:`set_torchturbo_args`) are still used for plugin loading.
 
-    * ``name`` given (the supported path): activate that adapter. Raises
-      ``ValueError`` if no adapter is registered under *name*. This is what
-      launchers use — ``run_lf.py`` calls ``activate("llamafactory_v0")``; the
-      swift launchers call ``activate("msswift")``.
-    * ``name`` ``None`` (convenience, not the recommended path): activate only
-      when detection is unambiguous — exactly one adapter reports its framework
-      present. In a multi-framework install this refuses to guess and returns
-      ``None``; name the adapter explicitly instead.
+    Returns:
+        The selected adapter, or None if auto-activation was skipped.
 
-    Activating an adapter also patches Transformers remote-code loading, so
-    launchers must activate before loading models or processors.
+    Raises:
+        ValueError: If the requested adapter is unknown.
     """
+    from .engine.args import get_torchturbo_args, set_torchturbo_args
+    from .plugins import get_plugin_manager
+
     if name is not None:
         adapter = get_adapter(name)
         if adapter is None:
             raise ValueError(f"No adapter registered for {name!r}")
-        logger.info_rank0("Activating adapter for %r", name)
-        patch_dynamic_module_loading()
-        adapter.activate()
-        return adapter
+    else:
+        if os.environ.get("TORCH_TURBO_DISABLE", "").lower() in ("1", "true", "yes"):
+            logger.info_rank0("torchturbo disabled via TORCH_TURBO_DISABLE env var.")
+            return None
 
-    if os.environ.get("TORCH_TURBO_DISABLE", "").lower() in ("1", "true", "yes"):
-        logger.info_rank0("torchturbo disabled via TORCH_TURBO_DISABLE env var.")
-        return None
-
-    detected = FrameworkDetector.detect_all()
-    if len(detected) == 1:
-        framework = detected[0]
-        adapter = get_adapter(framework)
+        detected = FrameworkDetector.detect_all()
+        if not detected:
+            return None
+        if len(detected) > 1:
+            logger.info_rank0(
+                "Multiple frameworks detected (%s); skipping auto-activation. "
+                "Activate the intended adapter explicitly.",
+                ", ".join(detected),
+            )
+            return None
+        name = detected[0]
+        adapter = get_adapter(name)
         if adapter is None:
             return None
-        logger.info_rank0("Auto-activating adapter for %r", framework)
-        patch_dynamic_module_loading()
-        adapter.activate()
+
+    if tt_args is not None:
+        set_torchturbo_args(tt_args)
+    args = get_torchturbo_args()
+    if args is not None and args.plugins:
+        get_plugin_manager().load(args.plugins)
+
+    if adapter.is_active:
         return adapter
 
-    if len(detected) > 1:
-        # Both frameworks installed: availability can't tell which one this
-        # process will run, and torchturbo is imported before the framework is
-        # loaded, so there is no reliable automatic signal. Stay inactive and
-        # let the launcher activate its own adapter explicitly.
-        logger.info_rank0(
-            "Multiple frameworks detected (%s); skipping auto-activation — "
-            "activate the intended adapter explicitly (e.g. via the launcher).",
-            ", ".join(detected),
-        )
-    return None
+    logger.info_rank0("Activating adapter for %r", name)
+    patch_dynamic_module_loading()
+    adapter.activate()
+    return adapter
 
 
 # Discovery at import time, activation is explicit (see ``activate``).
 _discover_builtin_adapters()
 
-# Register built-in models
-from . import models as _models_pkg  # noqa: F401 - trggers _register_builtins()
+# Register built-in models and model plugin load hook
+from . import models as _models_pkg  # noqa: F401

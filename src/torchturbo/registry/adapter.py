@@ -7,10 +7,14 @@ system can check compatibility automatically.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from ..logging import get_logger
 from .patch import BasePatch
+
+if TYPE_CHECKING:
+    from ..models.registry import TurboModelSpec
 
 
 logger = get_logger(__name__)
@@ -55,6 +59,12 @@ class BaseAdapter(ABC):
 
     def __init__(self) -> None:
         self._patches: list[BasePatch] = []
+        self._active = False
+
+    @property
+    def is_active(self) -> bool:
+        """Whether this adapter has completed activation."""
+        return self._active
 
     @abstractmethod
     def detect(self) -> bool:
@@ -71,6 +81,9 @@ class BaseAdapter(ABC):
     def deactivate(self) -> None:
         """Undo patches (calls ``revert_patches``)."""
         self.revert_patches()
+
+    def on_models_registered(self, specs: Sequence[TurboModelSpec]) -> None:
+        """Handle models registered while this adapter is active."""
 
     def add_patch(self, patch: BasePatch) -> None:
         """Register a patch."""

@@ -1,7 +1,7 @@
 """External operator declarations and integration APIs.
 
-Plugin authors use OpBinding with engine.plugins.OpPlugin. The other exported
-symbols support framework integration. Adapter classes are implementation details.
+Plugin authors use OpBinding with OpPlugin. The other exported symbols support
+framework integration. Adapter classes are implementation details.
 """
 
 from __future__ import annotations
@@ -16,8 +16,8 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_leaves
 
-from torchturbo.engine.plugins import OpPlugin, Plugin, PluginConsumer
 from torchturbo.logging import get_logger
+from torchturbo.plugins import Plugin
 from torchturbo.runtime import TurboDevice
 
 from .base import OpImpl, OpImplKind, OpSpec
@@ -83,10 +83,22 @@ class OpBinding:
 
 @dataclass(frozen=True, slots=True)
 class OpPluginSpec:
-    """Operator configuration collected from an Engine plugin."""
+    """Operator configuration collected from an :class:`OpPlugin`."""
 
     name: str
     bindings: list[OpBinding]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or "::" in self.name:
+            raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
+        bindings = list(self.bindings)
+        prefix = f"{self.name}::"
+        for binding in bindings:
+            if not isinstance(binding, OpBinding):
+                raise TypeError("OpPluginSpec.bindings must contain OpBinding values.")
+            if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
+                raise ValueError(f"impl_name must use the {prefix!r} namespace.")
+        object.__setattr__(self, "bindings", bindings)
 
     def register_impls(self, *, registry: OpRegistry) -> dict[str, type[OpImpl]]:
         """Build, validate, and register implementations without executing targets."""
@@ -126,35 +138,16 @@ class OpPluginSpec:
             impl_names.add(impl_name)
 
 
-class OpPluginConsumer(PluginConsumer):
-    """Collect operator bindings for dispatcher construction."""
+class OpPlugin(Plugin):
+    """Supply external operator bindings through the shared plugin lifecycle."""
 
-    def __init__(self) -> None:
-        self._specs: dict[str, OpPluginSpec] = {}
+    def get_bindings(self) -> list[OpBinding]:
+        """Return bindings without importing or initializing device kernels."""
+        raise NotImplementedError
 
-    @property
-    def specs(self) -> list[OpPluginSpec]:
-        return [self._specs[name] for name in sorted(self._specs)]
-
-    def matches(self, plugin: Plugin) -> bool:
-        return isinstance(plugin, OpPlugin)
-
-    def consume(self, plugin: Plugin) -> None:
-        if not isinstance(plugin, OpPlugin):
-            raise TypeError("Expected an OpPlugin.")
-        name = type(plugin).plugin_name
-        if not isinstance(name, str) or not name or "::" in name:
-            raise ValueError("Operator plugin name must be non-empty and cannot contain '::'.")
-        if name in self._specs:
-            raise ValueError(f"Duplicate plugin ID {name!r}.")
-        bindings = list(plugin.get_bindings())
-        for binding in bindings:
-            if not isinstance(binding, OpBinding):
-                raise TypeError("get_bindings() must return OpBinding values.")
-            prefix = f"{name}::"
-            if not binding.impl_name.startswith(prefix) or binding.impl_name == prefix:
-                raise ValueError(f"impl_name must use the {prefix!r} namespace.")
-        self._specs[name] = OpPluginSpec(name, bindings)
+    def to_spec(self) -> OpPluginSpec:
+        """Build a validated :class:`OpPluginSpec` snapshot from this plugin."""
+        return OpPluginSpec(type(self).plugin_name, self.get_bindings())
 
 
 class PluginOpImpl(OpImpl):
@@ -333,6 +326,6 @@ def _bind_impl_class(
 
 __all__ = [
     "OpBinding",
-    "OpPluginConsumer",
+    "OpPlugin",
     "OpPluginSpec",
 ]

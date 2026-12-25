@@ -16,23 +16,32 @@ per-vendor registrations.
 
 from __future__ import annotations
 
-import importlib
+from collections.abc import Sequence
+import importlib.util
 
 from ...logging import get_logger
-from ...models.base import TurboVLMModel
-from ...models.registry import get_all_models
+from ...models import registry
 
 logger = get_logger(__name__)
 
 
-def register_turbo_models_to_swift() -> None:
+def register_turbo_models_to_swift(
+    specs: Sequence[registry.TurboModelSpec] | None = None,
+) -> None:
+    """Register the given model specs (or all registered models) into Swift's MODEL_MAPPING."""
     from swift.model import Model, ModelGroup, ModelMeta, register_model
     from swift.model.model_meta import MODEL_MAPPING
 
     from .loader import get_turbo_model_loader
 
-    for name, model_cls in get_all_models().items():
-        model_type = f"turbo_{name}"
+    spec_list = (
+        list(registry.get_all_model_specs().values())
+        if specs is None
+        else list(specs)
+    )
+    for spec in spec_list:
+        model_type = f"turbo_{spec.name}"
+
         # Inherit the *native* swift ModelMeta for this model where possible, so
         # turbo's ``turbo_<name>`` registration keeps swift's own per-model
         # conventions (template, requires, tags, is_multimodal, ...) AND — most
@@ -47,36 +56,31 @@ def register_turbo_models_to_swift() -> None:
         # the native loader class to ``TurboModelLoader``, which delegates
         # ``get_processor`` (and the rest) to it and only overrides ``get_model``
         # with the turbo engine. See ``loader.py``.
-        native_meta = MODEL_MAPPING.get(name)
-        native_loader_cls = getattr(native_meta, "loader", None) if native_meta else None
-
-        loader_cls = get_turbo_model_loader(native_loader_cls)
+        native_meta = MODEL_MAPPING.get(spec.model_type)
+        template = native_meta.template if native_meta else None
         meta = ModelMeta(
             model_type=model_type,
-            model_groups=[ModelGroup([Model()], template=getattr(native_meta, "template", None))
-                          if native_meta else ModelGroup([Model()])],
-            loader=loader_cls,
-            template=getattr(native_meta, "template", None),
+            model_groups=[ModelGroup([Model()], template=template)],
+            loader=get_turbo_model_loader(native_meta.loader if native_meta else None),
+            template=template,
             architectures=[],
-            is_multimodal=isinstance(model_cls, type) and issubclass(model_cls, TurboVLMModel),
-            requires=getattr(native_meta, "requires", []) if native_meta else [],
-            tags=list(getattr(native_meta, "tags", [])) if native_meta else [],
-            task_type=getattr(native_meta, "task_type", "causal_lm") if native_meta else "causal_lm",
+            is_multimodal=spec.is_multimodal,
+            requires=list(native_meta.requires) if native_meta else [],
+            tags=list(native_meta.tags) if native_meta else [],
+            task_type=native_meta.task_type if native_meta else "causal_lm",
         )
-        register_model(meta, exist_ok=True)
+        register_model(meta)
 
-        # Optional per-model swift template (a ``swift_template.py`` next to the
-        # model).  Models without one just rely on the user-supplied --template.
-        try:
-            mod = importlib.import_module(f"torchturbo.models.{name}.swift_template")
-            if hasattr(mod, "register"):
-                mod.register()
-        except ImportError:
-            pass
-        except Exception:
-            logger.debug_rank0("swift_template registration failed for %r", name, exc_info=True)
+    # Run swift_template hooks in a second pass so hooks can reference other registered turbo models.
+    for _, module_path in registry.iter_model_module_paths("swift_template", spec_list):
+        if importlib.util.find_spec(module_path) is None:
+            continue
+        integration = importlib.import_module(module_path)
+        register = vars(integration).get("register")
+        if register is not None:
+            register()
 
-    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(get_all_models()))
+    logger.info_rank0("Registered %d turbo models into swift MODEL_MAPPING", len(spec_list))
 
 
 def register_turbo_trainers_to_swift() -> None:

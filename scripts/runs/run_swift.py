@@ -28,10 +28,9 @@ if __name__ == '__main__':
     stage, argv = _extract_stage(argv)
 
     # Shared tt parser strips all --tt_*; swift sees only its own args.
-    from torchturbo.engine.args import parse_torchturbo_args, set_torchturbo_args
+    from torchturbo.engine.args import parse_torchturbo_args
 
     tt_args, swift_argv = parse_torchturbo_args(argv)
-    set_torchturbo_args(tt_args)
 
     sys.argv = [sys.argv[0]] + swift_argv
 
@@ -40,6 +39,6 @@ if __name__ == '__main__':
     # Activate msswift (registers models/trainers, swaps pipeline globals) before main() resolves its pipeline global.
     import torchturbo
 
-    torchturbo.activate("msswift")
+    torchturbo.activate("msswift", tt_args=tt_args)
 
     main()

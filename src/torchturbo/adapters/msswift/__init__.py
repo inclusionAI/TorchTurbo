@@ -1,10 +1,16 @@
-"""ms-swift adapter"""
+"""ms-swift adapter for TorchTurbo."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from ...logging import get_logger
 from ...registry import BaseAdapter, register_adapter
 from .compat import get_swift_version, is_swift_supported
+
+if TYPE_CHECKING:
+    from ...models.registry import TurboModelSpec
 
 logger = get_logger(__name__)
 
@@ -17,10 +23,6 @@ class MSSwiftAdapter(BaseAdapter):
 
     framework_name = "msswift"
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._active = False
-
     def get_framework_version(self) -> str:
         return get_swift_version()
 
@@ -28,7 +30,7 @@ class MSSwiftAdapter(BaseAdapter):
         return is_swift_supported()
 
     def activate(self) -> None:
-        """Register turbo models/trainers + swap stage pipeline globals (idempotent)."""
+        """Register models/trainers and swap stage pipeline globals (idempotent)."""
         if self._active:
             return
         import importlib
@@ -52,8 +54,15 @@ class MSSwiftAdapter(BaseAdapter):
         logger.info_rank0("ms-swift adapter activated (turbo models/trainers registered)")
 
     def deactivate(self) -> None:
+        """Clear adapter state."""
         from . import engine_registry
 
         engine_registry.clear()
         self._active = False
         logger.info_rank0("ms-swift adapter deactivated")
+
+    def on_models_registered(self, specs: Sequence[TurboModelSpec]) -> None:
+        """Register newly added models into Swift's MODEL_MAPPING."""
+        from .model_registry import register_turbo_models_to_swift
+
+        register_turbo_models_to_swift(specs)

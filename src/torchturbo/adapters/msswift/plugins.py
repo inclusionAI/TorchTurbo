@@ -1,34 +1,11 @@
-"""Swift adapter's plugin host: installs ``--tt_plugin`` plugins and dispatches each to a
-kind-specific bridge (``DatasetPluginBridge``)."""
+"""Route dataset plugins to Swift registration or dataset preparation."""
 
 from __future__ import annotations
 
 from typing import Callable, Optional
 
-from ...engine.plugins import (
-    DatasetPlugin,
-    DatasetPrepareContext,
-    PluginConsumer,
-    PluginManager,
-)
+from ...dataset.plugins import DatasetPlugin, DatasetPrepareContext
 from ...logging import get_logger
-
-
-class SwiftPluginHost(PluginConsumer):
-    """Consumes turbo plugins: each ``DatasetPlugin`` is routed to the
-    :class:`DatasetPluginBridge`."""
-
-    def __init__(self) -> None:
-        self.dataset_bridge = DatasetPluginBridge()
-
-    def matches(self, plugin) -> bool:
-        return isinstance(plugin, DatasetPlugin)
-
-    def consume(self, plugin) -> None:
-        self.dataset_bridge.add(plugin)
-
-    def install_plugins(self, manager: PluginManager) -> None:
-        manager.try_consume(self)
 
 
 class DatasetPluginBridge:
@@ -44,11 +21,19 @@ class DatasetPluginBridge:
         "content_tag": "content_key",
     }
 
-    def __init__(self) -> None:
-        # name -> plugin for every provided dataset
-        self._provided: dict[str, object] = {}
+    def __init__(self, plugins: list[DatasetPlugin]) -> None:
+        self._provided: dict[str, DatasetPlugin] = {}
+        for plugin in plugins:
+            try:
+                self._add(plugin)
+            except Exception:
+                get_logger(__name__).warning_rank0(
+                    "Failed to register dataset plugin %r. Skipping.",
+                    plugin.plugin_name,
+                    exc_info=True,
+                )
 
-    def add(self, plugin) -> None:
+    def _add(self, plugin: DatasetPlugin) -> None:
         names = plugin.dataset_names()
         provides = [n for n in names if plugin.provides_dataset(n)]
         raws = [n for n in names if n not in provides]
@@ -127,7 +112,7 @@ class DatasetPluginBridge:
             return None
         return route[1].get_collate_fn()
 
-    def resolve_dataset(self, args) -> Optional[tuple[str, object]]:
+    def resolve_dataset(self, args) -> Optional[tuple[str, DatasetPlugin]]:
         """Return ``(name, plugin)`` for the dataset to take over; ``None`` keeps the
         native path. ``args.dataset`` naming a provided dataset wins; with no dataset
         or val_dataset named, a lone provided dataset takes over; several are
@@ -228,4 +213,4 @@ class DatasetPluginBridge:
         return MessagesPreprocessor(**kwargs, columns=dict(column_map))
 
 
-__all__ = ["SwiftPluginHost", "DatasetPluginBridge"]
+__all__ = ["DatasetPluginBridge"]

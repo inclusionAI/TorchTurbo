@@ -12,12 +12,12 @@ import torch.nn as nn
 from torchturbo.logging import get_logger
 
 from ..optimizers import OptimizersContainer
-from ..plugins import CheckpointExportPlugin, Plugin, PluginConsumer
 from ..utils import is_peft_adapter_param
 from . import layout
 from .distributed import collective_check, rank_zero_call
 from .format import CheckpointFormat, ComponentStatus
 from .metadata import build_metadata, load_metadata, save_metadata, validate_peft_configs
+from .plugins import CheckpointExportPlugin
 
 if TYPE_CHECKING:
     from torch.optim import Optimizer
@@ -30,38 +30,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-class CheckpointExportPluginConsumer(PluginConsumer):
-    """Register export plugins and notify them on global rank zero."""
-
-    def __init__(self) -> None:
-        self._export_plugins: list[CheckpointExportPlugin] = []
-
-    def matches(self, plugin: Plugin) -> bool:
-        return isinstance(plugin, CheckpointExportPlugin)
-
-    def consume(self, plugin: Plugin) -> None:
-        if not isinstance(plugin, CheckpointExportPlugin):
-            raise TypeError("Expected a CheckpointExportPlugin.")
-        self._export_plugins.append(plugin)
-
-    def notify_hf_export(self, export_dir: str) -> None:
-        """Notify plugins after an HF export, waiting on all ranks."""
-        if not self._export_plugins:
-            return
-
-        def notify() -> None:
-            for plugin in self._export_plugins:
-                try:
-                    plugin.on_hf_export(export_dir)
-                except Exception:
-                    logger.warning_rank0(
-                        "HF export plugin %s failed for %s; continuing training.",
-                        type(plugin).__name__, export_dir, exc_info=True,
-                    )
-
-        rank_zero_call(notify)
-
-
 class CheckpointCoordinator:
     """Coordinate checkpoint policy above a backend checkpoint manager."""
 
@@ -71,9 +39,9 @@ class CheckpointCoordinator:
         manager: BaseCheckpointManager,
         *,
         parallel_context: dict[str, Any],
-        export_plugin_consumer: CheckpointExportPluginConsumer,
+        export_plugins: list[CheckpointExportPlugin],
     ) -> None:
-        self._export_plugin_consumer = export_plugin_consumer
+        self._export_plugins = export_plugins
         self._config = config
         self._manager = manager
         self._parallel_context = parallel_context
@@ -147,10 +115,27 @@ class CheckpointCoordinator:
                     weight_converter=self._weight_converter(model, source_path),
                     lora_export_mode=lora_export_mode,
                 )
-                self._export_plugin_consumer.notify_hf_export(
+                self._notify_hf_export(
                     os.path.join(output_dir, layout.HF_MODEL_DIR)
                 )
         return formats
+
+    def _notify_hf_export(self, export_dir: str) -> None:
+        """Notify plugins after an HF export, waiting on all ranks."""
+        if not self._export_plugins:
+            return
+
+        def notify() -> None:
+            for plugin in self._export_plugins:
+                try:
+                    plugin.on_hf_export(export_dir)
+                except Exception:
+                    logger.warning_rank0(
+                        "HF export plugin %s failed for %s; continuing training.",
+                        type(plugin).__name__, export_dir, exc_info=True,
+                    )
+
+        rank_zero_call(notify)
 
     def load_model(
         self,
