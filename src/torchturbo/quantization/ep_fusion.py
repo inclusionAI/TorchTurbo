@@ -23,6 +23,7 @@ class EPRoute:
     """Per-forward metadata. Checkpoint replay must not overwrite a live route."""
 
     projection: ClassVar[type[torch.autograd.Function]]
+    excluded_layouts: ClassVar[tuple[tuple[int, int], ...]] = ()
     group: dist.ProcessGroup
     hcom: str
     send: list[int]
@@ -119,8 +120,11 @@ def _eligible(layer: MoELayer, gmm_type: type, route_type: type[EPRoute]) -> boo
     experts = layer.experts
     if (
         not isinstance(dispatcher, MoEAlltoAllTokenDispatcher)
-        or dispatcher.ep_size != 8
+        # Both CANN directions bound the peer-by-expert split lists to 256.
+        or dispatcher.ep_size not in (2, 4, 8, 16, 32, 64, 128, 256)
         or not 0 < dispatcher.num_local_experts <= 32
+        or dispatcher.ep_size * dispatcher.num_local_experts > 256
+        or (dispatcher.ep_size, dispatcher.num_local_experts) in route_type.excluded_layouts
         or not 2 <= layer.config.moe_router_topk <= 8
         or layer.config.moe_apply_probs_on_input
         or not isinstance(experts, GroupedMLP)

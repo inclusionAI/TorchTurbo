@@ -30,7 +30,7 @@ class TorchAOMXFP8GroupedMatmul(OpImpl):
     def __call__(
         self, x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, *, recipe: MXFP8LinearConfig,
     ) -> torch.Tensor:
-        """Multiply [M, K] by packed [E, K, N] using cumulative expert offsets."""
+        """Multiply [M, K] by [E*K, N] or [E, K, N] using cumulative offsets."""
         from torchao.mxfp8 import mx_quant_group_gemm
 
         return mx_quant_group_gemm(

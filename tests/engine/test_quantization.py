@@ -22,7 +22,7 @@ def test_disabled_or_no_targets_preserves_the_model():
 
 
 @pytest.mark.parametrize("format", ["hif8", "e4m3"])
-def test_fp8_preserves_weights_and_filters_canonical_names(format):
+def test_fp8_preserves_weights_and_filters_canonical_names(format, monkeypatch):
     pytest.importorskip("torchao_ascend" if find_spec("torchao_ascend") else "torchao_npu")
     experts = GroupedMLP(2, False, MoEConfig(hidden_size=64, moe_ffn_hidden_size=128))
     model = nn.ModuleDict({
@@ -57,6 +57,20 @@ def test_fp8_preserves_weights_and_filters_canonical_names(format):
         assert model["dense"]._quant_config.block_size == 32
         assert experts.fc1_linear.grouped_gemm.recipe is model["dense"]._quant_config
         assert experts.fc2_linear.grouped_gemm.recipe is model["dense"]._quant_config
+
+    def check_weight(hidden, weight, offsets):
+        if format == "e4m3":
+            assert weight is fc.weight
+        else:
+            assert weight.shape == (2, fc.in_features, fc.out_features)
+        return hidden @ weight.view(2, fc.in_features, fc.out_features)[0]
+
+    for fc in (experts.fc1_linear, experts.fc2_linear):
+        monkeypatch.setattr(fc.grouped_gemm, "forward", check_weight)
+        hidden = torch.ones(3, fc.in_features, dtype=fc.weight.dtype)
+        fc(hidden, torch.tensor([3, 0])).sum().backward()
+        assert fc.weight.grad is not None
+        assert fc.weight.grad[fc.in_features:].count_nonzero() == 0
 
 
 def test_virtual_experts_rejected_before_dense_conversion():
@@ -109,6 +123,22 @@ def test_ep_fusion_eligibility(monkeypatch):
     for fc in (experts.fc1_linear, experts.fc2_linear):
         fc.grouped_gemm.recipe = recipe
     assert _eligible(layer, nn.Identity, _MXRoute)
+    for size, local, supported in (
+        (2, 16, True), (4, 32, True), (8, 32, True), (16, 16, True),
+        (32, 8, True), (64, 4, True), (128, 2, True), (256, 1, True),
+        (1, 32, False), (3, 16, False), (4, 33, False), (8, 0, False),
+        (16, 17, False), (16, 32, False), (256, 2, False), (512, 1, False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher, "ep_size", size)
+            patch.setattr(dispatcher, "num_local_experts", local)
+            for route in (_HiFloat8Route, _MXRoute):
+                assert _eligible(layer, nn.Identity, route) is supported, (size, local, route)
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher, "ep_size", 2)
+        patch.setattr(dispatcher, "num_local_experts", 32)
+        assert _eligible(layer, nn.Identity, _HiFloat8Route)
+        assert not _eligible(layer, nn.Identity, _MXRoute)
     for attr, value in (("quant_format", "W4A8"), ("block_size", 16), ("enable_fsdp_low_precision_all_gather", True)):
         with monkeypatch.context() as patch:
             patch.setattr(recipe, attr, value)

@@ -80,7 +80,10 @@ def test_fp8_projections(monkeypatch, format, dgrad, wgrad, counts):
             assert layer.weight.grad.view(3, layer.in_features, -1)[1].count_nonzero().item() == 0
 
 
-@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="Run with torchrun --nproc-per-node=8")
+@pytest.mark.skipif(
+    int(os.getenv("WORLD_SIZE", "1")) not in (2, 4, 8, 16, 32, 64, 128, 256),
+    reason="Run with torchrun using a supported EP group size",
+)
 @pytest.mark.parametrize("format", ["hif8", "e4m3"])
 def test_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch, format):
     """Compare the whole routed MLP, including dX, dW, router gradients and replay."""
@@ -97,10 +100,12 @@ def test_ep_fusion_matches_unfused_block(npu_shmem_env, monkeypatch, format):
     monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
     get_or_create_ops(device_runtime=runtime)
     rank = dist.get_rank(group)
+    size = dist.get_world_size(group)
+    local_experts = 16 if size == 2 and format == "e4m3" else min(32, 256 // size)
     torch.manual_seed(458 + rank)
     config = MoEConfig(
         hidden_size=2048, moe_ffn_hidden_size=512, gated_linear_unit=True, activation_func=F.silu,
-        expert_model_parallel_size=8, num_moe_experts=256, moe_router_topk=8,
+        expert_model_parallel_size=size, num_moe_experts=local_experts * size, moe_router_topk=8,
     )
     spec = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
     block = MoELayer(config, group, spec).to("npu", torch.bfloat16)

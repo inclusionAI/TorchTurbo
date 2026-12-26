@@ -22,5 +22,8 @@ def convert(
     if linears:
         quantize_(model, recipe, filter_fn=lambda module, fqn: fqn in linears)
     for module in experts.values():
-        module.fc1_linear.grouped_gemm = MXFP8GroupedGemm(recipe)
-        module.fc2_linear.grouped_gemm = MXFP8GroupedGemm(recipe)
+        for projection in (module.fc1_linear, module.fc2_linear):
+            # TorchAO detaches only the quantization branch of a Parameter.
+            # A view would also track the dual-axis quantizer in autograd.
+            projection.use_packed_weight = True
+            projection.grouped_gemm = MXFP8GroupedGemm(recipe)

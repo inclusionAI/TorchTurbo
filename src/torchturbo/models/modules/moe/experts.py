@@ -42,6 +42,7 @@ class NativeGroupedLinear(torch.nn.Module):
     def __init__(self, num_experts: int, in_features: int, out_features: int, dtype: torch.dtype):
         super().__init__()
         self.grouped_gemm: torch.nn.Module | None = None
+        self.use_packed_weight = False
         self.in_features = in_features
         self.out_features = out_features
         self.weight = Parameter(torch.empty(num_experts * in_features, out_features, dtype=dtype))
@@ -52,12 +53,16 @@ class NativeGroupedLinear(torch.nn.Module):
         wgrad_counts: torch.Tensor | None = None,
         wgrad_store: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
-        if weight is None:
-            weight = self.weight.view(-1, self.in_features, self.out_features)
         if self.grouped_gemm is not None and hidden.shape[0]:
+            if weight is None:
+                weight = self.weight
+                if not self.use_packed_weight:
+                    weight = weight.view(-1, self.in_features, self.out_features)
             # Both training recipes use cumulative offsets, including empty groups.
             offsets = counts.to(device=hidden.device, dtype=torch.int64, non_blocking=True).cumsum(0)
             return self.grouped_gemm(hidden, weight, offsets)
+        if weight is None:
+            weight = self.weight.view(-1, self.in_features, self.out_features)
         return grouped_linear(
             hidden, counts, weight=weight,
             wgrad_store=wgrad_store if self.weight.requires_grad else None,

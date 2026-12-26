@@ -320,6 +320,47 @@ def test_workspace_adamw_matches_adamw(monkeypatch):
         )
 
 
+@requires_cpu_fused_adamw
+@pytest.mark.parametrize("capacity", [64, 512])
+@pytest.mark.parametrize("pin_oom", [False, True])
+def test_workspace_chunking_and_pin_fallback(monkeypatch, capacity, pin_oom):
+    def init(self, runtime, fraction):
+        self._storage = torch.empty(capacity, dtype=torch.uint8)
+
+    monkeypatch.setattr(DeviceWorkspace, "__init__", init)
+    torch.manual_seed(17)
+    params = [torch.nn.Parameter(torch.randn(n)) for n in (4, 35, 3)]
+    refs = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    reference = torch.optim.AdamW(_clone_groups(refs), fused=True)
+    empty_like = torch.empty_like
+    attempts = []
+
+    def allocate(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            attempts.append(True)
+            if pin_oom and len(attempts) == 2:
+                raise torch.OutOfMemoryError("pinned allocation failed")
+        return empty_like(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_like", allocate)
+        optimizer = _offload_adamw(_clone_groups(params))
+    assert len(attempts) == (2 if pin_oom else 6)
+    for _ in range(3):
+        for param, ref in zip(params, refs):
+            param.grad = torch.randn_like(param)
+            ref.grad = param.grad.clone()
+        reference.step()
+        optimizer.step()
+        for param, ref in zip(params, refs):
+            torch.testing.assert_close(param, ref, rtol=0, atol=0)
+            for key in ("step", "exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(
+                    optimizer.state[param][key], reference.state[ref][key],
+                    rtol=0, atol=0,
+                )
+
+
 def test_prepare_optimizer_rejects_unsupported_optimizer():
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.fsdp_config = FSDPConfig(

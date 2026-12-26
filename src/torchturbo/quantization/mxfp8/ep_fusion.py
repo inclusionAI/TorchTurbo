@@ -79,6 +79,9 @@ class _MXProjection(torch.autograd.Function):
 
 class _MXRoute(EPRoute):
     projection = _MXProjection
+    # CANN 9.3 on 950DT can hang in AlltoAllV + MX GMM with permute_out
+    # during checkpoint replay at (EP size, local experts) = (2, 32).
+    excluded_layouts = ((2, 32),)
 
     @staticmethod
     def recipe(gmm: torch.nn.Module):

@@ -165,6 +165,7 @@ class AdamWSwapMixin:
         self.workspace: DeviceWorkspace | None = None
         self._workspace_adamw_logged = False
         self._checkpoint_meshes: dict[DeviceMesh, DeviceMesh] = {}
+        self._pin_states = optimizer_memory_fraction > 0
         self._opt_states_initialization()
 
     def _acquire_workspace(self) -> DeviceWorkspace | None:
@@ -190,6 +191,18 @@ class AdamWSwapMixin:
             capacity_mib,
         )
 
+    def _allocate_moment(self, param: Tensor) -> Tensor:
+        if self._pin_states:
+            try:
+                return torch.empty_like(param, device="cpu", pin_memory=True)
+            except torch.OutOfMemoryError:
+                self._pin_states = False
+                logger.warning(
+                    "AdamWSwap exhausted pinned memory. Using pageable CPU "
+                    "memory and synchronous copies for the remaining states."
+                )
+        return torch.empty_like(param, device="cpu", pin_memory=False)
+
     def _opt_states_initialization(self) -> None:
         """Zero the swap state and publish it under ``self.state``, to avoid
         the helper faking a zero-grad / lr-0 ``step()``, which would decay the
@@ -199,11 +212,7 @@ class AdamWSwapMixin:
             for param in group["params"]:
                 local_param = param.to_local() if isinstance(param, DTensor) else param
                 cpu_state = {
-                    key: torch.empty_like(
-                        local_param,
-                        device="cpu",
-                        pin_memory=self.optimizer_memory_fraction > 0,
-                    ).zero_()
+                    key: self._allocate_moment(local_param).zero_()
                     for key in self.state_keys
                 }
                 step = torch.zeros(
@@ -230,9 +239,12 @@ class AdamWSwapMixin:
         states: list[dict[str, torch.Tensor]],
         steps: list[torch.Tensor],
         group: dict,
+        *,
+        increment_step: bool = True,
     ) -> None:
-        for step in steps:
-            step.add_(1)
+        if increment_step:
+            for step in steps:
+                step.add_(1)
         beta1, beta2 = group["betas"]
         torch._fused_adamw_(
             params,
@@ -288,20 +300,28 @@ class AdamWSwapMixin:
         if not params_with_groups:
             return None
 
-        param, _ = max(
-            params_with_groups,
-            key=lambda item: self.param_to_state_bytes_map[item[0]],
-        )
-        if self._workspace_state_fits(self.param_to_cpu_states_map[param]):
-            return None
-
-        state_bytes = self.param_to_state_bytes_map[param]
-        return (
-            f"optimizer state for parameter '{self._parameter_name(param)}' "
-            "does not fit in the per-step workspace "
-            f"({state_bytes} bytes required per state pair, "
-            f"workspace={self.workspace.capacity_bytes} bytes)"
-        )
+        # Validate all oversized shards before any rank mutates its parameters.
+        capacity = self._chunk_bytes
+        for param, _ in params_with_groups:
+            if self.param_to_state_bytes_map[param] <= capacity * 2:
+                continue
+            local = param.to_local() if isinstance(param, DTensor) else param
+            grad = param.grad
+            if isinstance(grad, DTensor):
+                grad = grad.to_local()
+            if (
+                capacity < local.element_size()
+                or not local.is_contiguous()
+                or grad is None
+                or not grad.is_contiguous()
+            ):
+                return (
+                    f"optimizer state for parameter '{self._parameter_name(param)}' "
+                    "does not fit in the per-step workspace and cannot be "
+                    "chunked: need contiguous shards and space for one state pair "
+                    f"(workspace={self.workspace.capacity_bytes} bytes)"
+                )
+        return None
 
     def _parameter_name(self, param: torch.Tensor) -> str:
         return self.param_to_name_map.get(param, "<unnamed parameter>")
@@ -311,14 +331,37 @@ class AdamWSwapMixin:
     ) -> torch.Tensor:
         return wrap_cpu_state(tensor, param, self._checkpoint_meshes)
 
-    def _workspace_state_fits(self, state: dict[str, torch.Tensor]) -> bool:
+    @property
+    def _chunk_bytes(self) -> int:
         assert self.workspace is not None
         second_base = self.workspace.align(self.workspace.capacity_bytes // 2)
-        capacities = (second_base, self.workspace.capacity_bytes - second_base)
-        return all(
-            state[key].numel() * state[key].element_size() <= capacity
-            for key, capacity in zip(self.state_keys, capacities)
-        )
+        return min(second_base, self.workspace.capacity_bytes - second_base)
+
+    def _step_chunked(self, param: Tensor, group: dict) -> None:
+        """Stream a large contiguous shard through the two workspace halves."""
+        assert self.workspace is not None
+        local = param.to_local() if isinstance(param, DTensor) else param
+        grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+        width = self._chunk_bytes // local.element_size()
+        second = self.workspace.align(self.workspace.capacity_bytes // 2)
+        cpu = self.param_to_cpu_states_map[param]
+        for start in range(0, local.numel(), width):
+            part = slice(start, start + width)
+            host = {key: cpu[key].view(-1)[part] for key in self.state_keys}
+            state = {
+                key: self.workspace.view_like(offset, host[key])
+                for key, offset in zip(self.state_keys, (0, second))
+            }
+            for key in self.state_keys:
+                state[key].copy_(host[key], non_blocking=self._pin_states)
+            self.device_runtime.synchronize()
+            self._run_adamw(
+                [local.view(-1)[part]], [grad.view(-1)[part]], [state],
+                [self.param_to_step_map[param]], group, increment_step=start == 0,
+            )
+            for key in self.state_keys:
+                host[key].copy_(state[key], non_blocking=self._pin_states)
+            self.device_runtime.synchronize()
 
     def _stage_workspace_batch(self, params_with_groups, index: int):
         assert self.workspace is not None
@@ -398,20 +441,15 @@ class AdamWSwapMixin:
                 params_with_groups, index
             )
             if not entries:
-                param = params_with_groups[index][0]
-                state_bytes = self.param_to_state_bytes_map[param]
-                raise RuntimeError(
-                    "optimizer state for parameter "
-                    f"'{self._parameter_name(param)}' does not fit in the "
-                    "per-step workspace "
-                    f"({state_bytes} bytes required per state pair, "
-                    f"workspace={self.workspace.capacity_bytes} bytes)"
-                )
+                self._step_chunked(*params_with_groups[index])
+                index += 1
+                continue
 
             for param, _, state in entries:
                 for key in self.state_keys:
                     state[key].copy_(
-                        self.param_to_cpu_states_map[param][key], non_blocking=True
+                        self.param_to_cpu_states_map[param][key],
+                        non_blocking=self._pin_states,
                     )
             self.device_runtime.synchronize()
 
@@ -420,7 +458,7 @@ class AdamWSwapMixin:
             for param, _, state in entries:
                 for key in self.state_keys:
                     self.param_to_cpu_states_map[param][key].copy_(
-                        state[key], non_blocking=True
+                        state[key], non_blocking=self._pin_states
                     )
             self.device_runtime.synchronize()
             index = next_index
