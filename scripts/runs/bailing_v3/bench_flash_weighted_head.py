@@ -15,7 +15,11 @@ from torchturbo.runtime import get_device_runtime
 parser = argparse.ArgumentParser(description="Check CUDA chunk loss and an optional weighted CE prototype.")
 parser.add_argument("--flash", action="store_true", help="Compare native and experimental CE at chunk 512")
 parser.add_argument("--model", type=Path, required=True, help="Local Ling-3.0-tiny model snapshot")
+parser.add_argument("--candidate-chunk", type=int, choices=(256, 512), default=512)
+parser.add_argument("--unweighted", action="store_true", help="Omit token weights for binary label masks")
 args = parser.parse_args()
+if args.flash and (args.unweighted or args.candidate_chunk != 512):
+    parser.error("--flash requires weighted loss and chunk 512")
 device = "cuda"
 torch.cuda.set_device(0)
 torch.cuda.set_per_process_memory_fraction(0.25, 0)
@@ -40,7 +44,7 @@ def apply_chunk(hidden: torch.Tensor, labels: torch.Tensor, scale: torch.Tensor,
     start = time.perf_counter()
     value, _ = chunk_loss(
         [hidden], [labels], lm_head=weight, normalizers=[(labels != -100).sum()],
-        loss_scaling_factors=[1.0], loss_scale=[scale], chunk_size=chunk,
+        loss_scaling_factors=[1.0], loss_scale=None if args.unweighted else [scale], chunk_size=chunk,
     )
     value.backward()
     torch.cuda.synchronize()
@@ -85,7 +89,7 @@ for length in (2048, 4096):
                 return apply_chunk(hidden, labels, scale, 512)
         return apply_chunk(hidden, labels, scale, int(arm))
 
-    arms = ("512", "flash") if args.flash else ("1024", "512")
+    arms = ("512", "flash") if args.flash else ("1024", str(args.candidate_chunk))
     runs = {arm: [] for arm in arms}
     for arm in arms:
         for _ in range(3):

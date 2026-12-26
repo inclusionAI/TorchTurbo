@@ -13,18 +13,28 @@ export PYTHONPATH="$script_dir/../../../src${PYTHONPATH:+:$PYTHONPATH}"
 : "${MODEL:?Set MODEL to the pinned model directory}"
 : "${PEAK_BF16_TFLOPS:?Set the dense BF16 peak per card}"
 unset RESUME_FROM_CHECKPOINT
+baseline_config=$TT_CONFIG
+candidate_config=$TT_CONFIG
+candidate_chunk=512
 case "${1:-chunk}" in
     chunk) baseline_chunk=1024; baseline_threads=1; candidate_threads=1 ;;
     chunk4) baseline_chunk=1024; baseline_threads=4; candidate_threads=4 ;;
     threads) baseline_chunk=512; baseline_threads=1; candidate_threads=4 ;;
-    *) echo "Usage: $0 [chunk|chunk4|threads]" >&2; exit 2 ;;
+    native256)
+        baseline_chunk=1024; candidate_chunk=256
+        baseline_threads=4; candidate_threads=4
+        candidate_config=${NATIVE_CONFIG:?Set NATIVE_CONFIG to the native prefetch YAML}
+        ;;
+    *) echo "Usage: $0 [chunk|chunk4|threads|native256]" >&2; exit 2 ;;
 esac
 
 mkdir -- "$RESULTS"
 for pair in baseline-1 candidate-1 candidate-2 baseline-2 baseline-3 candidate-3; do
+    export TT_CONFIG="$baseline_config"
     export LOSS_CHUNK_SIZE="$baseline_chunk" OMP_NUM_THREADS="$baseline_threads" MKL_NUM_THREADS="$baseline_threads"
     if [[ $pair == candidate-* ]]; then
-        export LOSS_CHUNK_SIZE=512 OMP_NUM_THREADS="$candidate_threads" MKL_NUM_THREADS="$candidate_threads"
+        export TT_CONFIG="$candidate_config"
+        export LOSS_CHUNK_SIZE="$candidate_chunk" OMP_NUM_THREADS="$candidate_threads" MKL_NUM_THREADS="$candidate_threads"
     fi
     export OUTPUT_DIR="$RESULTS/$pair/run"
     export TORCHTURBO_BENCHMARK_DIR="$RESULTS/$pair/ranks"

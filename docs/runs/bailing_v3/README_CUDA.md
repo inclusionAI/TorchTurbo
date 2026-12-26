@@ -331,6 +331,74 @@ used real output-head weights and synthetic hidden states. These figures
 explain why chunking remains useful for the head itself, while the full
 Trainer measurement is needed to quantify the end-to-end gain.
 
+### Additional 4096 experiment with pageable CPU offload
+
+This comparison changes both prefetch and chunk size. Compare only
+within this table. Both arms used the same two RTX 4090s across NUMA
+nodes, four OMP/MKL threads per rank, NCCL P2P disabled, and a per-rank
+CUDA allocator limit of 0.48 of device memory. After pinned allocation
+errors, both arms used an isolated copy with FSDP2
+`CPUOffloadPolicy(pin_memory=False)`. The YAML switch below exposes
+that setting for full offload. It defaults to true. Neither arm used
+the experimental token CE override.
+
+| Prefetch / chunk | Peak allocated / reserved (GiB) | Median step (s) | Effective tokens/s | Est. MFU / HFU |
+| --- | ---: | ---: | ---: | ---: |
+| auto / 1024 | 3.512 / 8.152 | 50.86 | 155.59 | 0.344% / 0.458% |
+| native / 256 | 2.652 / 6.842 | 43.26 | 183.18 | 0.405% / 0.539% |
+
+The median steady-state allocated peak fell 24.47%. The throughput
+median rose 17.73%, but the [six run records](4096-pageable.csv)
+show substantial host variability. Each run processed 398,539 measured
+tokens over steps 21–70 with matching per-rank input digests. These
+peaks exclude initialization and checkpoint saves. A short screen
+(two warmup and four measured steps) gave 3.215 GiB for auto / 256
+and 3.512 GiB for native / 1024. Neither change alone reproduced the
+combined reduction in that screen.
+
+Start with the full-offload YAML above. Set
+`engine_config.backend_config.cpu_offload.pin_memory: false` in both
+copies. Add `prefetch_strategy: native` alongside `cpu_offload` in
+the second copy only. To match the allocator cap, call
+`torch.cuda.set_per_process_memory_fraction(0.48, local_rank)` in
+each worker before model initialization.
+
+```bash
+export SEQ_LEN=4096 TT_CONFIG="$PWD/pageable.yaml" NATIVE_CONFIG="$PWD/pageable-native.yaml"
+RESULTS="$PWD/pageable-4096" bash scripts/runs/bailing_v3/benchmark_cuda.sh native256
+probe=scripts/runs/bailing_v3/bench_flash_weighted_head.py
+python "$probe" --model "$MODEL" --candidate-chunk 256 --unweighted
+python "$probe" --model "$MODEL" --candidate-chunk 256
+```
+
+With fixed real head weights and synthetic masked BF16 inputs at
+2048 and 4096, comparing 256 against 1024 with and without token
+weights gave maximum relative loss error 2.17e-7, hidden gradient
+relative L2 0.00732 and head gradient relative L2 0.0000444.
+This checks the loss and output projection only.
+
+For recovery, repeat the two launch commands under "Launch and resume"
+with a fresh results directory, `TT_CONFIG="$NATIVE_CONFIG"`,
+`SEQ_LEN=4096`, `LOSS_CHUNK_SIZE=256` and four OMP/MKL threads per rank.
+The 110-step schedule stopped after saving a 94,739,357,696-byte
+native checkpoint at step 100 on a temporary RAM filesystem. On restart
+both ranks reported Trainer and scheduler step 100 and nonempty AdamW
+first and second moments (15,786,779,712 FP32 elements combined per rank).
+Steps 1–100 and 101–110 were contiguous with finite loss, gradient norm
+and learning rate. Selected entries from the Trainer logs follow.
+
+| Step | Loss | Gradient norm | Learning rate |
+| ---: | ---: | ---: | ---: |
+| 100 | 0.49147713 | 1.40150607 | 3.2e-7 |
+| 101 | 0.52834445 | 1.49593675 | 2.8e-7 |
+| 110 | 0.54356170 | 1.39895785 | 1.0e-7 |
+
+An earlier attempt ran out of device memory during the first resumed
+backward pass when a separate process occupied the GPU. The complete
+rerun passed on its first restart. NCCL warned about process-group
+cleanup on exit. This tests recovery and finite updates, without a
+bitwise comparison to uninterrupted training.
+
 ### Full checkpoint recovery at sequence length 2048
 
 Both chunk settings saved full training state at optimizer step 100 and
@@ -459,6 +527,31 @@ bound on the opportunity before dependencies and buffer costs.
 
 ### Output-head MFU experiments
 
+For an experimental full SFT comparison, merge the following into the
+existing engine configuration for the candidate only. Keep the baseline's
+chunk size, CPU threads, offload, packing, and seed fixed to isolate CE.
+
+With ms-swift's binary `ignore_empty_think` mask, the default template
+can encode the mask in the labels and omit `loss_scale`. This selects
+the existing sum reduction even when the override is registered. For
+the weighted-path experiment, pass `--is_binary_loss_scale false` to
+**both** launch commands on versions supporting that option. Verify
+matching inputs and explicit token weights on each rank, then confirm
+that the candidate executes the unreduced kernel during training.
+Report this experiment separately from default-template comparisons.
+
+```yaml
+engine_config:
+  ops:
+    overrides:
+      cross_entropy_loss: flash_attn_token_ce
+```
+
+This override uses FlashAttention for unreduced FP32 token losses with
+integer class targets. The existing loss code still applies the token
+weights and normalizer. Remove the override to restore auto dispatch.
+The isolated results below do not establish an end-to-end speedup.
+
 Run the isolated weighted-loss prototype in a fresh Python process with
 one visible CUDA device and the same model snapshot.
 
@@ -480,8 +573,12 @@ before considering a change to the provider.
 The weighted cross-entropy prototype targets the per-token reduction path.
 It reduced isolated output-head time by 15.1% at 2048 tokens and 15.8% at
 4096 tokens in the probe with real weights and synthetic BF16 inputs.
-Whole-step impact and interaction with the weight-gradient path require
-separate measurements.
+In a separate 2048-token full SFT screen with explicit weights, chunk
+512 and pageable offload on both arms (two warmup and four measured
+steps), native unreduced CE gave 79.35 tokens/s and 2.889 GiB allocated.
+The override gave 84.77 tokens/s and 2.877 GiB. Instrumentation counted
+22 and 23 unreduced calls on the two ranks. One short pair cannot
+establish a repeatable whole-step improvement.
 
 ### AI use in this work
 

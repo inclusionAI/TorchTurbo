@@ -484,7 +484,8 @@ def test_default_policy_wraps_module_list_children(monkeypatch):
     ]
 
 
-def test_global_cpu_offload_applies_to_all_fsdp_units(monkeypatch):
+@pytest.mark.parametrize("pin_memory", [True, False])
+def test_global_cpu_offload_applies_to_all_fsdp_units(monkeypatch, pin_memory):
     calls = []
 
     def fake_fully_shard(module, mesh, **kwargs):
@@ -500,6 +501,7 @@ def test_global_cpu_offload_applies_to_all_fsdp_units(monkeypatch):
     backend.mixed_precision = types.SimpleNamespace(value="no")
     backend.reshard_after_forward = True
     backend.fsdp_config = fsdp_config(full_offload=True)
+    backend.fsdp_config.cpu_offload.pin_memory = pin_memory
     backend.rank = 0
     backend.logger = types.SimpleNamespace(info=lambda *args, **kwargs: None)
 
@@ -509,7 +511,7 @@ def test_global_cpu_offload_applies_to_all_fsdp_units(monkeypatch):
     backend._shard_model(model, resolve_plan(model))
 
     assert [call[0] for call in calls] == ["L1", "L0", "root"]
-    assert all("offload_policy" in kwargs for _, kwargs in calls)
+    assert all(kwargs["offload_policy"].pin_memory is pin_memory for _, kwargs in calls)
 
 
 def test_carves_tail_unit_with_reshard_false_and_root(monkeypatch):

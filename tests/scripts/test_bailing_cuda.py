@@ -1,7 +1,9 @@
 """Offline checks for the CUDA SFT report reducer."""
 
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -9,6 +11,23 @@ import pytest
 
 
 METRICS = Path(__file__).resolve().parents[2] / "scripts/runs/bailing_v3/benchmark_cuda_metrics.py"
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_native256_switches_config_per_arm(tmp_path):
+    driver = METRICS.with_name("benchmark_cuda.sh")
+    (tmp_path / driver.name).write_bytes(driver.read_bytes().replace(b"\r\n", b"\n"))
+    (tmp_path / "swift_sft_cuda.sh").write_bytes(
+        b'echo "$TT_CONFIG $LOSS_CHUNK_SIZE $OMP_NUM_THREADS $MKL_NUM_THREADS"\n'
+    )
+    env = dict(os.environ, RESULTS="runs", MODEL="model", PYTHON="true",
+               PEAK_BF16_TFLOPS="165.2", TT_CONFIG="base", NATIVE_CONFIG="native")
+    result = subprocess.run(
+        [shutil.which("bash"), driver.name, "native256"], cwd=tmp_path, env=env,
+        check=True, capture_output=True, text=True,
+    )
+    base, candidate = "base 1024 4 4", "native 256 4 4"
+    assert result.stdout.splitlines() == [base, candidate, candidate, base, base, candidate]
 
 
 def make_run(directory: Path, allocated: int, delay: float = 1.0) -> Path:

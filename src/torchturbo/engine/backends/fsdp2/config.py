@@ -67,8 +67,12 @@ class CPUOffloadConfig:
     enabled: Optional[bool] = None
     mode: CPUOffloadMode = CPUOffloadMode.FULL
     optimizer_memory_fraction: float = 0.8
+    # Passed only to FSDP's full CPU offload policy.
+    pin_memory: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.pin_memory, bool):
+            raise ValueError("cpu_offload.pin_memory must be a boolean")
         if self.enabled is None:
             return
         if isinstance(self.enabled, str):

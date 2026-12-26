@@ -649,6 +649,23 @@ engine_config:
     assert offload.mode.value == "optimizer"
 
 
+@pytest.mark.parametrize("setting, expected", [("", True), ("pin_memory: false", False)])
+def test_full_offload_pin_memory(tmp_path, setting, expected):
+    path = _write(
+        tmp_path, "cfg.yaml",
+        f"""\
+engine_config:
+  backend_config:
+    cpu_offload:
+      enabled: true
+      mode: full
+      {setting}
+""",
+    )
+    cfg = build_from_args(TorchTurboArgs(config_path=path))
+    assert cfg.backend_config.cpu_offload.pin_memory is expected
+
+
 @pytest.mark.parametrize("enabled", ["true", "false"])
 def test_yaml_cpu_offload_parses_string_enabled(tmp_path, enabled):
     path = _write(

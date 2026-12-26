@@ -52,3 +52,40 @@ class FlashAttnCrossEntropyLoss(OpImpl):
         if loss.dim() > 0:
             loss = loss.sum()
         return loss
+
+
+@register_op(
+    op_name="cross_entropy_loss",
+    impl_name="flash_attn_token_ce",
+    kind=OpImplKind.CUSTOM,
+    priority=-1,  # Keep auto selection on the existing provider.
+    devices=(TurboDevice.CUDA,),
+)
+class FlashAttnTokenCE(FlashAttnCrossEntropyLoss):
+    """Opt in to unreduced Flash CE for weighted language-model targets."""
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        reduction: str = "sum",
+        ignore_index: int = -100,
+    ):
+        if (
+            reduction != "none"
+            or logits.ndim != 2
+            or logits.dtype != torch.float32
+            or labels.ndim != 1
+            or labels.dtype != torch.long
+        ):
+            return super().__call__(
+                logits, labels, reduction=reduction, ignore_index=ignore_index
+            )
+
+        from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
+
+        losses, _ = cross_entropy_loss(
+            logits, labels.contiguous(), ignore_index=ignore_index
+        )
+        return losses

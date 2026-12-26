@@ -1218,6 +1218,7 @@ def _validate_config_file(data: Mapping[str, Any], parents: tuple[str, ...] = ()
             "backend_config.cpu_offload.enabled",
             "backend_config.cpu_offload.mode",
             "backend_config.cpu_offload.optimizer_memory_fraction",
+            "backend_config.cpu_offload.pin_memory",
             "freeze_policy.patterns",
         }
     )
