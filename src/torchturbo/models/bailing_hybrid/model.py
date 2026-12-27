@@ -45,6 +45,11 @@ class TurboBailingMoeV3ForCausalLM(TurboModel, BailingMoeV3ForCausalLM):
     def __init__(self, config: BailingMoeV3Config) -> None:
         self._pre_init_patches(config)
         super().__init__(config)
+        # Bailing appends MTP layers to model.layers instead of a standalone mtp module.
+        self.mtp_module_names = tuple(
+            f"model.layers.{i}"
+            for i in range(self.model.config.num_hidden_layers, len(self.model.layers))
+        )
 
     @classmethod
     def get_default_parallel_plan(cls, **kwargs):

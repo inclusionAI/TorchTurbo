@@ -378,7 +378,7 @@ Most environment variables have corresponding higher-priority `--tt_*` CLI argum
 | Batch size | `--tt_gbs` |
 | Memory | `--tt_gradient_checkpointing` / `--tt_ac_use_reentrant` / `--tt_cpu_offload` |
 | Prefetching | `--tt_prefetch_strategy` / `--tt_prefetch_direction` / `--tt_forward_prefetch_depth` / `--tt_backward_prefetch_depth` |
-| MTP / MoE loss | `--tt_enable_mtp` / `--tt_mtp_loss_scaling_factor` / `--tt_mtp_log_loss` / `--tt_moe_aux_loss_coeff` / `--tt_moe_z_loss_coeff` / `--tt_enable_chunk_loss` / `--tt_loss_chunk_size` |
+| MTP / MoE loss | `--tt_enable_mtp` / `--tt_mtp_loss_scaling_factor` / `--tt_mtp_log_loss` / `--tt_moe_aux_loss_coeff` / `--tt_moe_z_loss_coeff` / `--tt_enable_chunk_loss` / `--tt_loss_chunk_size` / `--tt_mtp_detach_heads` |
 | DeepSeek-V4 DSpark (needs MTP and a DSpark checkpoint) | `--tt_enable_dspark` / `--tt_dspark_loss_scaling_factor` / `--tt_dspark_num_anchors` / `--tt_dspark_loss_decay_gamma` / `--tt_dspark_ce_loss_alpha` / `--tt_dspark_l1_loss_alpha` / `--tt_dspark_confidence_loss_alpha` |
 | VLM freezing | `--tt_freeze_vision_tower` / `--tt_freeze_multi_modal_projector` / `--tt_freeze_language_model` |
 | Diffusion models (LLaDA2) | `--tt_cap_lambda` / `--tt_bd_mask_low` / `--tt_bd_mask_high` / `--tt_bd_block_size` |
@@ -388,6 +388,7 @@ Most environment variables have corresponding higher-priority `--tt_*` CLI argum
 DeepSeek-V4 MTP and DSpark jointly train the backbone and draft modules, including
 the shared embedding and output head. DSpark stops gradients through its reference
 distributions while allowing gradients through the backbone context features.
+DeepSeek-V4 MTP and DSpark do not yet support `mtp.detach_heads`.
 
 ## Adding a New Model
 

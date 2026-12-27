@@ -44,14 +44,18 @@ RUN bash -c "source /usr/local/Ascend/ascend-toolkit/set_env.sh \
         /tmp/shmem/LICENSE /tmp/shmem/Third_Party_Open_Source_Software* ${SHMEM_HOME_PATH}/ \
     && test -s ${SHMEM_HOME_PATH}/shmem/lib/libshmem.so \
     && rm -rf /tmp/shmem"
+COPY patches/ /tmp/torchturbo-patches/
 # flash-linear-attention: built in-image from the fla-org/flash-linear-attention
-# main branch at commit 954438d1.
+# main branch at commit 620fe8dd with
+# patches/flash-linear-attention/0001-hccl_fix_uboverflow.patch, which fixes
+# intermittent HCCL segfaults and KDA backward compile failures.
 # Pin transformers below 5.25 because transformers 5.25+ installs
 # kernels 0.19.1 as a hard dependency, which conflicts with
 # swift_deps.sh's dependencies.
 RUN git clone https://github.com/fla-org/flash-linear-attention.git /tmp/flash-linear-attention \
-    && git -C /tmp/flash-linear-attention checkout 954438d1 \
-    && sed -i 's/^__version__ = "0.6.0"$/__version__ = "0.6.0+main.954438d1"/' /tmp/flash-linear-attention/fla/__init__.py \
+    && git -C /tmp/flash-linear-attention checkout 620fe8dd \
+    && git -C /tmp/flash-linear-attention apply /tmp/torchturbo-patches/flash-linear-attention/0001-hccl_fix_uboverflow.patch \
+    && sed -i 's/^__version__ = "0.6.0"$/__version__ = "0.6.0+fix0001"/' /tmp/flash-linear-attention/fla/__init__.py \
     && pip install "transformers==5.23.0" /tmp/flash-linear-attention \
     && rm -rf /tmp/flash-linear-attention
 # Disable mimalloc to avoid MADV_FREE reclaiming DMA-written pages.
@@ -68,17 +72,20 @@ RUN git clone --branch v2.10.0 --depth 1 --recurse-submodules --shallow-submodul
     && pip install dist/torch-*.whl --force-reinstall --no-deps \
     && cd / \
     && rm -rf /tmp/pytorch
-# Build fla-npu v26.10.0-feature for Ascend A3 from source
-# at commit ccaed06323db64bb635ab90c8c95db473587592e.
+# Build fla-npu v26.10.0.post1 for Ascend A3 from source at commit
+# ec7585b32cfd63cbf1734a11ba51a99cb94b7361 with
+# patches/flash-linear-attention-npu/0001-kda_fix_forward_rounding.patch,
+# which fixes a rounding error in the KDA forward kernel.
 RUN bash -c "source /usr/local/Ascend/ascend-toolkit/set_env.sh \
     && git clone https://github.com/flashserve/flash-linear-attention-npu.git /tmp/flash-linear-attention-npu \
-    && git -C /tmp/flash-linear-attention-npu checkout ccaed06323db64bb635ab90c8c95db473587592e \
+    && git -C /tmp/flash-linear-attention-npu checkout ec7585b32cfd63cbf1734a11ba51a99cb94b7361 \
+    && git -C /tmp/flash-linear-attention-npu apply /tmp/torchturbo-patches/flash-linear-attention-npu/0001-kda_fix_forward_rounding.patch \
     && cd /tmp/flash-linear-attention-npu \
     && python -m pip install --no-cache-dir 'setuptools>=70.1' wheel -r requirements.txt \
-    && FLA_NPU_SOC=ascend910_93 FLA_NPU_LOCAL_VERSION=feature python scripts/build_wheel.py \
+    && FLA_NPU_SOC=ascend910_93 FLA_NPU_LOCAL_VERSION=post1.fix0001 python scripts/build_wheel.py \
     && python -m pip install --force-reinstall --no-cache-dir --no-deps dist/flash_linear_attention_npu_a3-*.whl \
     && cd / \
-    && rm -rf /tmp/flash-linear-attention-npu"
+    && rm -rf /tmp/flash-linear-attention-npu /tmp/torchturbo-patches"
 # Install other packages
 RUN pip install py-spy==0.4.2
 

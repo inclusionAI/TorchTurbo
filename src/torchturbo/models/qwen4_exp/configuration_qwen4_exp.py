@@ -132,6 +132,8 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     indexer_compress_ratio: int | None = None
     norm_topk_prob: bool = True
     output_gate_type: str | None = None
+    mtp_num_hidden_layers: int = 0
+    mtp: dict | None = None
 
     def __post_init__(self, **kwargs):
         self.ple_layer_ids = [] if self.ple_layer_ids is None else sorted(set(self.ple_layer_ids))
@@ -305,6 +307,16 @@ class Qwen4ExpConfig(PreTrainedConfig):
             self.text_config = self.sub_configs["text_config"]()
 
         super().__post_init__(**kwargs)
+
+    @property
+    def num_nextn_predict_layers(self) -> int:
+        return self.text_config.mtp_num_hidden_layers
+
+    @num_nextn_predict_layers.setter
+    def num_nextn_predict_layers(self, value: int) -> None:
+        self.text_config.mtp_num_hidden_layers = value
+        if self.text_config.mtp:
+            self.text_config.mtp = {**self.text_config.mtp, "num_hidden_layers": value}
 
 
 __all__ = ["Qwen4ExpConfig", "Qwen4ExpTextConfig", "Qwen4ExpVisionConfig"]

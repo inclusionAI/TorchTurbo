@@ -44,7 +44,8 @@ def apply_chunk(hidden: torch.Tensor, labels: torch.Tensor, scale: torch.Tensor,
     start = time.perf_counter()
     value, _ = chunk_loss(
         [hidden], [labels], lm_head=weight, normalizers=[(labels != -100).sum()],
-        loss_scaling_factors=[1.0], loss_scale=None if args.unweighted else [scale], chunk_size=chunk,
+        loss_scaling_factors=[1.0], detach_weights=[False],
+        loss_scale=None if args.unweighted else [scale], chunk_size=chunk,
     )
     value.backward()
     torch.cuda.synchronize()

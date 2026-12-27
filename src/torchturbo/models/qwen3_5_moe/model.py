@@ -41,7 +41,7 @@ class TurboQwen3_5MoeForConditionalGeneration(
     config_class = Qwen3_5MoeConfig
     base_model_prefix = "model"
     multi_modal_projector_module_names = ("model.visual.merger",)
-    language_model_module_names = ("model.language_model",)
+    language_model_module_names = ("model.language_model", "mtp", "lm_head")
 
     @property
     def visual(self):

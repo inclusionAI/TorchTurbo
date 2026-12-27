@@ -14,6 +14,12 @@ These commits package the experiments. Both arms use the same model code.
 For the memory comparison only `LOSS_CHUNK_SIZE` changes from 1024 to 512.
 Use the later revision to reproduce both arms.
 
+The current branch also includes upstream's [tiny CUDA recipe](README_GPU.md).
+Use that recipe for the standard GPU setup and this one for the CPU-offload
+experiments. The current head probe passes `detach_weights=[False]` for
+the trainable language-model head. Use the matching probe from each
+historical checkout when reproducing the measurements on its pinned engine.
+
 The reference system ran Linux and Python 3.11.5 with two RTX 4090 cards (24,564 MiB each,
 PCIe NODE, driver 550.144.03), CUDA 12.8 PyTorch 2.10.0, Triton 3.6.0,
 FlashAttention 2.8.3.post2, FLA 0.5.2, Transformers 5.9.0, ms-swift 4.4.2
@@ -262,7 +268,9 @@ tables above take the rank maximum within each run before the median.
 Run the offline reducer tests and model contract checks from the repository root.
 
 ```bash
-python -m pytest -q tests/scripts/test_bailing_cuda.py tests/models/bailing_hybrid/test_chunked_loss_contract.py
+python -m pytest -q tests/unit_tests/scripts/test_bailing_cuda.py \
+  tests/unit_tests/models/bailing_hybrid/test_chunked_loss_contract.py \
+  tests/unit_tests/ops/test_cuda_token_ce.py
 ```
 
 ### Measured results at sequence length 2048

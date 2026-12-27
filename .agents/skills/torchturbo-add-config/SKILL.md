@@ -22,8 +22,8 @@ Start from the repository root and read `AGENTS.md`. Before editing, inspect:
   - `build_from_args()` and its four-layer merge
   - `_validate_config_file()`, which uses spec paths to decide which YAML keys are valid
   - the relevant `_build_*_config()` helper
-- `tests/engine/test_args.py`
-- `tests/engine/test_engine_config_loading.py`
+- `tests/unit_tests/engine/test_args.py`
+- `tests/unit_tests/engine/test_engine_config_loading.py`
 - `scripts/runs/config_example.yaml`
 - every callsite when changing an existing field or shared configuration group
 
@@ -103,13 +103,13 @@ Current tests do not exhaustively test every one of the registered argument spec
 
 Use the minimum useful set:
 
-- **Parser:** One focused test in `tests/engine/test_args.py` when CLI parsing, typing, boolean forms, choices, append behavior, defaults, or runtime-only exclusion could fail.
-- **File-backed config:** One focused test in `tests/engine/test_engine_config_loading.py` that loads the canonical YAML path and asserts the built nested `EngineConfig` value.
+- **Parser:** One focused test in `tests/unit_tests/engine/test_args.py` when CLI parsing, typing, boolean forms, choices, append behavior, defaults, or runtime-only exclusion could fail.
+- **File-backed config:** One focused test in `tests/unit_tests/engine/test_engine_config_loading.py` that loads the canonical YAML path and asserts the built nested `EngineConfig` value.
 - **CLI override:** If a CLI is added, test that the explicit flag reaches the intended nested config value. Include a different YAML value when the mapping or precedence is nontrivial.
 - **ENV override:** If an environment variable is added, test that it reaches the intended path. Use a different YAML value when the environment/file boundary could regress.
 - **Validation:** Add or update unknown-key or invalid-value coverage when introducing a new nested block, changing accepted keys, or relying on dataclass-based validation.
 - **Runtime-only:** Assert that the parsed field is available to its consumer and that its CLI destination is absent from `config_overrides`.
-- **Example:** `tests/engine/test_engine_config_loading.py::test_config_example_loads` should continue to pass after the YAML update.
+- **Example:** `tests/unit_tests/engine/test_engine_config_loading.py::test_config_example_loads` should continue to pass after the YAML update.
 
 Only add all four generic precedence tests for a new setting when the change also modifies shared precedence logic. Otherwise, rely on the existing generic tests and test the new mapping once or twice.
 

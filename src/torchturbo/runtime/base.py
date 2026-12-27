@@ -287,12 +287,10 @@ class DeviceRuntime(ABC):
         )
 
     def record_stream(self, tensor: torch.Tensor, stream) -> None:
-        if stream is not None:
-            tensor.record_stream(stream)
+        tensor.record_stream(stream)
 
     def synchronize_stream(self, stream) -> None:
-        if stream is not None:
-            stream.synchronize()
+        stream.synchronize()
 
     @abstractmethod
     def manual_seed_all(self, seed: int) -> None:

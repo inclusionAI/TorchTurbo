@@ -66,6 +66,11 @@ class TurboBailingMoeV3VLForConditionalGeneration(
                 config.to_dict(), attn_implementation=config._attn_implementation
             )
         super().__init__(config)
+        # Bailing appends MTP layers to model.layers instead of a standalone mtp module.
+        self.mtp_module_names = tuple(
+            f"model.layers.{i}"
+            for i in range(self.model.config.num_hidden_layers, len(self.model.layers))
+        )
 
     @classmethod
     @contextmanager

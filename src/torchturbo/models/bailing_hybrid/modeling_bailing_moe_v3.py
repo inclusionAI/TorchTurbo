@@ -1224,6 +1224,7 @@ BAILINGMOEV3_START_DOCSTRING = r"""
 )
 class BailingMoeV3PreTrainedModel(PreTrainedModel):
     config_class = BailingMoeV3Config
+    _mtp_detach_heads: bool = False
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["BailingMoeV3DecoderLayer"]
@@ -1242,6 +1243,8 @@ class BailingMoeV3PreTrainedModel(PreTrainedModel):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
+        elif isinstance(module, BailingMoeV3KimiDeltaAttention):
+            nn.init.zeros_(module.dt_bias)
 
 
 BAILINGMOEV3_INPUTS_DOCSTRING = r"""
@@ -1508,9 +1511,12 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         mtp_hidden_states = None
 
         if mtp_layers:
+            if self._mtp_detach_heads:
+                hidden_states = hidden_states.detach()
             for decoder_layer in mtp_layers:
                 input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
                 inputs_embeds = self.word_embeddings(input_ids)
+                inputs_embeds = inputs_embeds.detach() if self._mtp_detach_heads else inputs_embeds
 
                 if self.gradient_checkpointing and self.training:
                     layer_outputs = self._gradient_checkpointing_func(
@@ -1690,8 +1696,10 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
             mtp_hidden_states = outputs.mtp_hidden_states
             shift_labels_mtp = None
             for i in range(self.num_nextn_predict_layers):
-                mtp_hidden_states = mtp_hidden_states[i]
-                mtp_logits = self.lm_head(mtp_hidden_states[:, slice_indices, :]).float()
+                hidden = mtp_hidden_states[i][:, slice_indices, :]
+                mtp_logits = (
+                    self.lm_head(hidden, detach_weight=True) if self._mtp_detach_heads else self.lm_head(hidden)
+                ).float()
                 if all_mtp_logits is None:
                     all_mtp_logits = []
                 all_mtp_logits.append(mtp_logits)

@@ -20,10 +20,6 @@ class Qwen4ExpFlops(Qwen3_5MoeFlops):
 
     def _parse_config(self) -> None:
         super()._parse_config()
-        # The vendored Qwen4 model intentionally ignores checkpoint MTP
-        # weights and does not instantiate an MTP predictor.  Do not charge
-        # those configured-but-unexecuted layers to the online MFU numerator.
-        self.mtp_layers = 0
         g = self._cfg
         self.hc_count = int(g("hc_count", default=1))
         self.hc_lowrank = int(g("hc_lowrank", default=0))
@@ -87,7 +83,7 @@ class Qwen4ExpFlops(Qwen3_5MoeFlops):
         pooling = self.B * pooled_key_rows * ratio * self.indexer_head_dim
         return projection + scores + pooling
 
-    def _hyper_connection_flops(self) -> int:
+    def _hyper_connection_flops(self, num_layers: int) -> int:
         if self.hc_count <= 1 or self.hc_lowrank <= 0:
             return 0
         rows = self.B * self.S_eff
@@ -97,7 +93,22 @@ class Qwen4ExpFlops(Qwen3_5MoeFlops):
         injection = flops.linear_flops(rows, hc_hidden, self.hc_count)
         # Attention and MLP each own a mixer+injection; the final model mixer
         # has no block-injection projection.
-        return self.num_layers * 2 * (mixer + injection) + mixer
+        return num_layers * 2 * (mixer + injection) + mixer
+
+    def mtp_components(self) -> list[Component]:
+        """Count prediction-layer attention, routed experts, HC mixers, fusion and logits."""
+        if not self.mtp_layers:
+            return []
+        rows = self.B * self.S_eff
+        attention = sum(
+            self._full_attention_flops_for_seg(seg) + self._indexer_flops_for_seg(seg)
+            for seg in self.seq_segments
+        )
+        # Project the token once and apply the shared hidden projection to each HC stream.
+        fusion = (1 + self.hc_count) * flops.linear_flops(rows, self.hidden_size, self.hidden_size)
+        logits = flops.logits_flops(self.B, self.S_eff, self.hidden_size, self.vocab_size)
+        per_layer = attention + self.ffn_flops() + self._hyper_connection_flops(1) + fusion + logits
+        return [Component("mtp (QSA+MoE+HC+fusion+lm_head)", per_layer * self.mtp_layers)]
 
     def _ple_flops(self) -> int:
         if not self.ple_layer_ids:
@@ -130,7 +141,7 @@ class Qwen4ExpFlops(Qwen3_5MoeFlops):
                     ),
                 )
             )
-        hyper = self._hyper_connection_flops()
+        hyper = self._hyper_connection_flops(self.num_layers)
         if hyper:
             additions.append(
                 Component(

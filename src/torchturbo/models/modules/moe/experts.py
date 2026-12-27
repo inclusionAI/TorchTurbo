@@ -232,13 +232,15 @@ class GroupedMLP(torch.nn.Module):
                 virtual_experts._on_grouped_wgrad_ready(fc_layer, dw)
 
             def project(hidden, counts):
-                # HybridEP's host counts list the occupied replica slots first.
-                num_replicas = int(counts[num_owned:].count_nonzero())
+                # The planner staged num_replicas host-side behind plan.ready.
+                plan = load_balancer._plan
+                plan.ready.synchronize()
+                wgrad_counts = counts[:num_owned + int(plan.num_replicas)]
                 return forward(
                     hidden,
                     counts,
                     weight=(native, storage.slot_weight_view(fc_layer)),
-                    wgrad_counts=counts[:num_owned + num_replicas],
+                    wgrad_counts=wgrad_counts,
                     wgrad_store=store_wgrad,
                 )
 

@@ -186,7 +186,7 @@ Configuration changes are not needed for every operator. When a caller needs det
 
 ## 7. Add focused tests
 
-Cover the native contract and dispatcher integration at minimum. For a runtime-independent op, prefer a CPU test in `tests/ops/test_dispatch.py`, where the autouse fixture already resets the process dispatcher to `CpuRuntime`:
+Cover the native contract and dispatcher integration at minimum. For a runtime-independent op, prefer a CPU test in `tests/unit_tests/ops/test_dispatch.py`, where the autouse fixture already resets the process dispatcher to `CpuRuntime`:
 
 ```python
 def test_scaled_add_uses_native_dispatch():
@@ -200,14 +200,14 @@ def test_scaled_add_uses_native_dispatch():
     torch.testing.assert_close(actual, expected)
 ```
 
-Hardware tests belong under `tests/ops/npu/` or `tests/ops/providers/npu/`, matching the existing split. Use `pytest.importorskip()` or import optional packages inside the test body so CPU collection does not fail when `torch_npu` or MindSpeed is absent.
+Hardware tests belong under `tests/unit_tests/ops/npu/` or `tests/unit_tests/ops/providers/npu/`, matching the existing split. Use `pytest.importorskip()` or import optional packages inside the test body so CPU collection does not fail when `torch_npu` or MindSpeed is absent.
 
 Depending on the change, also cover:
 
 - Numerical alignment with the native baseline for the relevant dtypes and tolerances.
 - Backward and gradient alignment when autograd is part of the contract.
 - Shape, dtype, device, mutation, reduction, and error semantics.
-- `OpPolicy.AUTO` fallback from an unavailable custom candidate to the native one. Build an isolated `OpRegistry` with fake `OpImpl` classes when hardware is unavailable, as `tests/ops/test_dispatch.py` does.
+- `OpPolicy.AUTO` fallback from an unavailable custom candidate to the native one. Build an isolated `OpRegistry` with fake `OpImpl` classes when hardware is unavailable, as `tests/unit_tests/ops/test_dispatch.py` does.
 - `OpPolicy.NATIVE` and `OpPolicy.CUSTOM` raising when the strict policy has no eligible implementation.
 - `OpsConfig.overrides` and call-site `impl=` selection, including the error path for a mismatched op or device.
 
@@ -218,14 +218,14 @@ Keep shared semantic tests on CPU and limit hardware tests to device-specific al
 Run the smallest meaningful set first:
 
 ```bash
-PYTHONPATH=src pytest -q tests/ops/test_dispatch.py
+PYTHONPATH=src pytest -q tests/unit_tests/ops/test_dispatch.py
 git diff --check
 ```
 
 If provider discovery or runtime matching changed, also run:
 
 ```bash
-PYTHONPATH=src pytest -q tests/runtime/test_runtime.py
+PYTHONPATH=src pytest -q tests/unit_tests/runtime/test_runtime.py
 ```
 
 Run hardware tests only on a machine with the required device and packages. Finish by reviewing `git diff` for accidental policy changes, device branching, import-time side effects, or unrelated formatting churn.

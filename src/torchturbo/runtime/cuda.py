@@ -56,6 +56,7 @@ class _CudaProfiler(BaseProfiler):
         if self._memory_snapshot_active and self._step == self._memory_snapshot_steps:
             self._memory_snapshot_active = False
             try:
+                os.makedirs(os.path.dirname(self._snapshot_path), exist_ok=True)
                 torch.cuda.memory._dump_snapshot(self._snapshot_path)
             finally:
                 torch.cuda.memory._record_memory_history(enabled=None)
