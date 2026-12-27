@@ -239,19 +239,47 @@ def compute_lora_delta_linear(lora_module: Any, weight_key: str) -> torch.Tensor
     return delta
 
 
-def get_effective_weight(module: nn.Module) -> torch.Tensor:
-    """Return the differentiable weight for a projection that reads it directly.
+def _dora_scale(
+    module: nn.Module, adapter_name: str, weight: torch.Tensor
+) -> torch.Tensor:
+    magnitude = _gather(module.lora_magnitude_vector[adapter_name].weight)
+    normalized = weight.T if module.fan_in_fan_out else weight
+    factor = (magnitude / torch.linalg.vector_norm(normalized, dim=1)).view(-1, 1)
+    return factor.T if module.fan_in_fan_out else factor
 
-    A PEFT LoRA Linear uses the same weight folding as export. Other
-    projections provide their own weight. The folded weight skips adapter
-    dropout.
+
+def get_effective_weight(module: nn.Module) -> torch.Tensor:
+    """Return a projection weight respecting PEFT's current forward state.
+
+    Unlike checkpoint export, a forward only sees the active adapters.
+    As before, a weight-only view cannot apply per-input adapter dropout.
     """
     from peft.tuners.lora import Linear as LoRALinear
 
-    if isinstance(module, LoRALinear):
-        base_weight = module.get_base_layer().weight
-        return merge_lora_linear(base_weight, module, "weight").to(base_weight.dtype)
-    return module.weight
+    if not isinstance(module, LoRALinear):
+        return module.weight
+
+    # Mirror PEFT Linear.forward, including disabled, previously merged layers.
+    if module.disable_adapters and module.merged:
+        module.unmerge()
+    base = module.get_base_layer().weight
+    if module.disable_adapters or module.merged:
+        return base
+
+    result = base
+    for name in module.active_adapters:
+        if name not in module.lora_A:
+            continue
+        delta = _adapter_delta_linear(module, name)
+        if name in module.lora_magnitude_vector:
+            # PEFT detaches the direction norm and evaluates it against the
+            # original base, even after another adapter has been applied.
+            direction = base + delta
+            scale = _dora_scale(module, name, direction.detach())
+            result = (direction if result is base else result + delta) * scale
+        else:
+            result = result + delta
+    return result.to(base.dtype)
 
 
 def merge_lora_linear(
@@ -273,16 +301,7 @@ def merge_lora_linear(
         result = result + delta
 
         if adapter_name in lora_module.lora_magnitude_vector:
-            magnitude = _gather(
-                lora_module.lora_magnitude_vector[adapter_name].weight
-            )
-            normalized = result.T if lora_module.fan_in_fan_out else result
-            weight_norm = torch.linalg.vector_norm(normalized, dim=1)
-            dora_factor = magnitude / weight_norm
-            dora_factor = dora_factor.view(-1, 1)
-            if lora_module.fan_in_fan_out:
-                dora_factor = dora_factor.T
-            result = dora_factor * result
+            result = _dora_scale(lora_module, adapter_name, result) * result
 
     return result
 

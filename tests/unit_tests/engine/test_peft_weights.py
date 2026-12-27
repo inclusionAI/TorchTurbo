@@ -97,3 +97,52 @@ def test_get_effective_weight_keeps_adapter_in_graph() -> None:
     # weight is exactly the merged base weight.
     model.merge_adapter()
     assert get_effective_weight(layer) is layer.base_layer.weight
+
+
+def test_effective_weight_tracks_peft_adapter_selection() -> None:
+    torch.manual_seed(17)
+    config = LoraConfig(
+        r=2, lora_alpha=3, target_modules=["linear"], init_lora_weights=False
+    )
+    model = get_peft_model(LinearModel(), config)
+    model.add_adapter("second", config)
+    layer = model.base_model.model.linear
+    inputs = torch.eye(3)
+
+    def check() -> None:
+        torch.testing.assert_close(get_effective_weight(layer).T.clone(), model(inputs))
+
+    check()
+    model.set_adapter("second")
+    check()
+    layer.set_adapter(["default", "second"])
+    check()
+    model.set_adapter("default")
+    with model.disable_adapter():
+        check()
+    check()
+    model.merge_adapter()
+    check()
+    with model.disable_adapter():
+        # Read the effective weight first, before PEFT's forward can unmerge it.
+        check()
+
+
+def test_effective_weight_matches_dora_gradients() -> None:
+    torch.manual_seed(18)
+    model = get_peft_model(
+        LinearModel(),
+        LoraConfig(
+            r=2, target_modules=["linear"], use_dora=True, init_lora_weights=False
+        ),
+    )
+    layer = model.base_model.model.linear
+    inputs = torch.randn(4, 3, requires_grad=True)
+    params = [inputs, *(p for p in layer.parameters() if p.requires_grad)]
+    expected = model(inputs)
+    actual = inputs @ get_effective_weight(layer).T
+    torch.testing.assert_close(actual, expected)
+    ref_grads = torch.autograd.grad(expected.square().sum(), params)
+    grads = torch.autograd.grad(actual.square().sum(), params)
+    for grad, ref in zip(grads, ref_grads):
+        torch.testing.assert_close(grad, ref, atol=1e-5, rtol=1e-5)
