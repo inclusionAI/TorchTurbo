@@ -35,7 +35,8 @@ def test_hybrid_ep_matches_weighted_experts(dispatcher, route_format):
         expert_indices=ids if route_format == "cached_ids" else None,
         dtoh_stream=dispatcher.device_runtime.new_stream(),
     )
-    torch.testing.assert_close(counts, torch.tensor([2, 2, 2]))
+    # Counts keep the expert-ids dtype (int32 here, int64 for the mask route).
+    torch.testing.assert_close(counts, torch.tensor([2, 2, 2], dtype=counts.dtype))
     torch.testing.assert_close(packed.flatten(), torch.tensor([2., 7., 5., 7., 2., 5.]))
     torch.testing.assert_close(weights, torch.tensor([0.5, 4., 2., 0.25, 0., 3.]))
 
@@ -46,6 +47,26 @@ def test_hybrid_ep_matches_weighted_experts(dispatcher, route_format):
     output.sum().backward()
     torch.testing.assert_close(tokens.grad, torch.tensor([[0.5], [13.], [4.5]]))
     torch.testing.assert_close(dense.grad, torch.tensor([[2., 0., 6.], [0., 10., 15.], [7., 14., 0.]]))
+
+
+@pytest.mark.parametrize("ids_dtype", [torch.int64, torch.int32])
+def test_route_histogram_counts_valid_routes(dispatcher, ids_dtype):
+    impl = dispatcher.get_impl("hybrid_ep_dispatch", impl="torch_hybrid_ep_dispatch")
+    torch.manual_seed(0)
+    num_experts = 6
+    for length in (0, 1, 17, 1024):
+        ids = torch.randint(0, num_experts, (length,), dtype=torch.int64)
+        if length:
+            ids[::3] = -1
+        ids = ids.to(ids_dtype)
+        counts = impl._route_histogram(ids, num_experts)
+        # Counts follow the ids dtype; invalid (-1) routes are ignored.
+        assert counts.dtype == ids_dtype
+        valid = ids[ids >= 0]
+        reference = ids.new_zeros(num_experts)
+        if valid.numel():
+            reference = torch.bincount(valid, minlength=num_experts).to(ids_dtype)
+        torch.testing.assert_close(counts, reference)
 
 
 def _check_dispatch(rank, rendezvous):

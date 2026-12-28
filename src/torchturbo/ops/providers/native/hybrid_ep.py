@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 import torch.distributed as dist
+from typing_extensions import override
 
 from torchturbo.models.modules.comm import all_to_all
 
@@ -25,6 +26,7 @@ class TorchHybridEPDispatch(OpImpl):
     _sort_chunks = TorchMoESortChunks()
     _chunk_metadata_on_device = False
 
+    @override
     def __call__(
         self,
         hidden_states: torch.Tensor,
@@ -55,7 +57,7 @@ class TorchHybridEPDispatch(OpImpl):
 
         if expert_indices is None or expert_indices.shape != (num_tokens, router_topk):
             raise ValueError("Expert indices must have shape [num_tokens, router_topk].")
-        expert_indices = expert_indices.long()
+        # Expert IDs keep their dtype; index ops widen them where int64 is required.
         if routing_map is None or routing_map.dtype == torch.bool:
             if probs.shape != (num_tokens, num_experts):
                 raise ValueError("Dense probabilities must have shape [num_tokens, num_experts].")
@@ -64,9 +66,7 @@ class TorchHybridEPDispatch(OpImpl):
             raise ValueError("Compact route IDs and probabilities must have the same shape.")
 
         ids = expert_indices.flatten()
-        counts = ids.new_zeros(num_experts + 1)
-        counts.scatter_add_(0, ids + 1, torch.ones_like(ids))
-        num_local_tokens_per_expert = counts[1:]
+        num_local_tokens_per_expert = self._route_histogram(ids, num_experts)
         if ep_size > 1:
             ep_rank = dist.get_rank(ep_group)
             global_tokens_per_expert = torch.empty(
@@ -192,6 +192,13 @@ class TorchHybridEPDispatch(OpImpl):
         )
         return dispatched_hidden, dispatched_probs, tokens_per_expert, handle
 
+    def _route_histogram(self, ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+        """Count valid routes per expert, ignoring -1 ids; counts dtype follows the ids dtype."""
+        counts = ids.new_zeros(num_experts)
+        # Invalid ids are clamped into range with zero weight, avoiding a mask tensor.
+        counts.scatter_add_(0, ids.clamp_min(0).long(), (ids >= 0).to(ids.dtype))
+        return counts
+
 
 @register_op(
     op_name="hybrid_ep_combine",
@@ -204,6 +211,7 @@ class TorchHybridEPCombine(OpImpl):
     _unpermute = TorchMoEMaskUnpermutation()
     _sort_chunks = TorchMoESortChunks()
 
+    @override
     def __call__(
         self,
         hidden_states: torch.Tensor,
