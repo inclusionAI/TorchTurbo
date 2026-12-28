@@ -162,3 +162,6 @@ engine_config:
     bd_mask_low: 0.3
     bd_mask_high: 0.8
     bd_block_size: 32
+
+  dp_rebalance:
+    enabled: false
