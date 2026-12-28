@@ -180,13 +180,18 @@ def test_registration_and_worker_pickle(tokenizer):
 def test_adapter_registers_qwen38_template(tokenizer, monkeypatch, failure):
     from torchturbo.adapters.msswift import model_registry
     from torchturbo.adapters.msswift.loader import TurboModelMixin
+    from torchturbo.models import get_model_spec, registry
     from torchturbo.models.qwen3_5 import swift_qwen3_8
 
-    models = model_registry.get_all_models()
-    monkeypatch.setattr(model_registry, "get_all_models", lambda: {"qwen3_5": models["qwen3_5"]})
+    monkeypatch.setattr(
+        registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5": get_model_spec("qwen3_5")},
+    )
     model_mapping = MODEL_MAPPING.copy()
     model_mapping.pop("turbo_qwen3_5", None)
     monkeypatch.setattr("swift.model.register.MODEL_MAPPING", model_mapping)
+    monkeypatch.setattr("swift.model.model_meta.MODEL_MAPPING", model_mapping)
     native = deepcopy(TEMPLATE_MAPPING["qwen3_5"])
     native.template_cls = Qwen3_5Template
     monkeypatch.setitem(TEMPLATE_MAPPING, "qwen3_5", native)
@@ -194,11 +199,17 @@ def test_adapter_registers_qwen38_template(tokenizer, monkeypatch, failure):
 
     if failure == "import":
         monkeypatch.setitem(sys.modules, swift_qwen3_8.__name__, None)
+        with pytest.raises(ModuleNotFoundError, match="swift_qwen3_8"):
+            model_registry.register_turbo_models_to_swift()
+        return
     elif failure == "register":
         def fail_registration(*args, **kwargs):
             raise RuntimeError("Qwen3.8 registration failed")
 
         monkeypatch.setattr(swift_qwen3_8, "Qwen3_8TemplateMeta", fail_registration)
+        with pytest.raises(RuntimeError, match="Qwen3.8 registration failed"):
+            model_registry.register_turbo_models_to_swift()
+        return
 
     model_registry.register_turbo_models_to_swift()
 
@@ -206,10 +217,7 @@ def test_adapter_registers_qwen38_template(tokenizer, monkeypatch, failure):
     wrapped = TEMPLATE_MAPPING["qwen3_5"].template_cls
     assert issubclass(wrapped, Qwen3_5Template)
     assert wrapped.__turbo_kwarg_preserve__ is True
-    if failure is None:
-        assert TEMPLATE_MAPPING["qwen3_8"].template_cls is Qwen3_8Template
-    else:
-        assert "qwen3_8" not in TEMPLATE_MAPPING
+    assert TEMPLATE_MAPPING["qwen3_8"].template_cls is Qwen3_8Template
 
 
 def test_dpo_collator_preserves_tokens_labels_and_mrope_with_cp_padding(tokenizer):

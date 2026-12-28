@@ -127,9 +127,10 @@ def test_qwen4_moe_swift_registration():
         TEMPLATE_TYPE,
     )
 
+    original_models = MODEL_MAPPING.copy()
     adapter = MSSwiftAdapter()
-    adapter.activate()
     try:
+        adapter.activate()
         meta = MODEL_MAPPING["turbo_qwen4_moe"]
         assert meta.template == TEMPLATE_TYPE
         assert meta.candidate_templates == [TEMPLATE_TYPE]
@@ -138,6 +139,8 @@ def test_qwen4_moe_swift_registration():
         assert meta.is_multimodal is True
     finally:
         adapter.deactivate()
+        MODEL_MAPPING.clear()
+        MODEL_MAPPING.update(original_models)
 
 
 def test_qwen4_moe_export_records_absent_mtp(tmp_path):

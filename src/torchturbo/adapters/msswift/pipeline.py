@@ -47,6 +47,7 @@ class TurboEnginePipelineMixin:
         """Build the engine and stash it for :class:`TurboModelLoader` (runs before
         the model loads).
         """
+        from ...dataset import DatasetPlugin
         from ...engine import TorchTurboEngine
         from ...engine.args import get_torchturbo_args
 
@@ -56,12 +57,10 @@ class TurboEnginePipelineMixin:
         config = build_config_from_swift_args(self.args)
         engine = TorchTurboEngine(config)
 
-        from .plugins import SwiftPluginHost
+        from .plugins import DatasetPluginBridge
 
-        # Plugin host for --tt_plugin plugins; reused by _prepare_dataset and
-        # handed to the trainer via _get_trainer_kwargs.
-        self._plugin_host = SwiftPluginHost()
-        self._plugin_host.install_plugins(engine.plugin_manager)
+        self._dataset_bridge = DatasetPluginBridge(engine.plugin_manager.get_plugins(DatasetPlugin))
+
         if getattr(self.args, "tuner_type", "full") == "lora":
             engine.peft_config = build_lora_config_from_swift_args(self.args)
         engine_registry.set_engine(engine, stage=type(self).turbo_stage)
@@ -78,7 +77,7 @@ class TurboEnginePipelineMixin:
     def _prepare_dataset(self):
         """A plugin-provided dataset takes over via ``try_takeover``; else swift's
         native path."""
-        datasets = self._plugin_host.dataset_bridge.try_takeover(
+        datasets = self._dataset_bridge.try_takeover(
             args=self.args,
             template=self.template,
             show_dataset=getattr(self, "_show_dataset", None),
@@ -91,7 +90,7 @@ class TurboEnginePipelineMixin:
          ships ``ref_model`` and friends through this hook)."""
         return {
             **super()._get_trainer_kwargs(),
-            'plugin_collator': self._plugin_host.dataset_bridge.collator_for(self.args),
+            'plugin_collator': self._dataset_bridge.collator_for(self.args),
         }
 
 

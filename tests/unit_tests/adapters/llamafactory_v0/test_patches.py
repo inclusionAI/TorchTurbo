@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
+from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -39,6 +41,7 @@ def _tokenizer(pad_token_id: int = 99):
 def test_run_exp_validates_padding_before_engine_setup(
     monkeypatch, stage, ignore_padding, options, error,
 ):
+    from torchturbo import engine
     from torchturbo.adapters.llamafactory_v0 import utils
     from torchturbo.engine import args as engine_args
     from torchturbo import logging as turbo_logging
@@ -70,27 +73,32 @@ def test_run_exp_validates_padding_before_engine_setup(
         engine_args, "get_torchturbo_args", lambda: SimpleNamespace(log_level="INFO"),
     )
     monkeypatch.setattr(turbo_logging, "logging_configure", lambda level: None)
-    accepted = []
+    events = []
+    adapter = SimpleNamespace(apply_patches=lambda engine: events.append("patches"))
 
-    def stop_before_engine_setup(**kwargs):
-        accepted.append(kwargs)
-        raise RuntimeError("configuration accepted")
+    def build_config(**kwargs):
+        events.append("config")
+        return object(), kwargs["raw_args"]
 
-    monkeypatch.setattr(utils, "build_config_from_lf_args", stop_before_engine_setup)
-    patch = RunExpPatch(SimpleNamespace())
+    def build_engine(config):
+        events.append("engine")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(utils, "build_config_from_lf_args", build_config)
+    monkeypatch.setattr(engine, "TorchTurboEngine", build_engine)
+    patch = RunExpPatch(adapter)
     patch.patch()
     try:
         if error == "padding":
             with pytest.raises(ValueError, match="requires ignore_pad_token_for_loss=True"):
                 tuner.run_exp({})
-            assert not accepted
+            assert not events
         elif error == "native":
             assert tuner.run_exp({}) == "native"
-            assert not accepted
+            assert not events
         else:
-            with pytest.raises(RuntimeError, match="configuration accepted"):
-                tuner.run_exp({})
-            assert len(accepted) == 1
+            assert tuner.run_exp({}) == "native"
+            assert events == ["config", "engine", "patches"]
         assert data_args.ignore_pad_token_for_loss is ignore_padding
     finally:
         patch.revert()
@@ -799,15 +807,116 @@ def test_lf095_mismatched_text_positions_rejected(monkeypatch):
         patch.revert()
 
 
-def test_adapter_discovers_and_registers_model_lf_patches(monkeypatch):
+def test_activation_registers_model_patches_before_adapter_patches(monkeypatch):
     from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter
     from torchturbo.models import registry
-    from torchturbo.registry.adapter import BaseAdapter
+    from torchturbo.models.qwen3_5_moe import lf_template
 
-    monkeypatch.setattr(registry, "get_all_models", lambda: {"qwen3_5_moe": object})
+    monkeypatch.setattr(RunExpPatch, "patch", lambda self: None)
+    monkeypatch.setattr(lf_template, "register", Mock())
+    monkeypatch.setattr(
+        registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5_moe": registry.get_model_spec("qwen3_5_moe")},
+    )
 
-    adapter = object.__new__(LlamaFactoryV0Adapter)
-    BaseAdapter.__init__(adapter)
+    adapter = LlamaFactoryV0Adapter()
+    try:
+        adapter.activate()
+        adapter.activate()
 
+        lf_template.register.assert_called_once_with()
+        assert isinstance(adapter._patches[0], Qwen35DummyMediaPatch)
+        assert isinstance(adapter._patches[1], PackedInputCollatorPatch)
+    finally:
+        adapter.deactivate()
+
+
+@pytest.mark.parametrize("hooks", [("register",), ("get_patches",), ("get_patches", "register")])
+def test_lf_integration_hooks_are_independent(monkeypatch, hooks):
+    from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter
+    from torchturbo.models import registry
+
+    calls = []
+    module = ModuleType("custom_model.lf_template")
+    module.__spec__ = ModuleSpec(module.__name__, loader=None)
+    if "get_patches" in hooks:
+        def get_patches():
+            calls.append("get_patches")
+            return [Qwen35DummyMediaPatch()]
+
+        module.get_patches = get_patches
+    if "register" in hooks:
+        module.register = lambda: calls.append("register")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    spec = replace(registry.get_model_spec("qwen3_5_moe"), template_package="custom_model")
+    models = {"custom": spec, "sibling": replace(spec, name="sibling")}
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: models)
+
+    adapter = LlamaFactoryV0Adapter()
     adapter._register_lf_templates()
-    assert [p.name for p in adapter._patches] == ["qwen3_5_dummy_media"]
+
+    assert tuple(calls) == hooks
+    expected = ["qwen3_5_dummy_media"] if "get_patches" in hooks else []
+    assert [patch.name for patch in adapter._patches] == expected
+
+
+def test_lf_skips_missing_optional_template(monkeypatch):
+    from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter
+    from torchturbo.models import registry
+
+    package = ModuleType("no_template")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    spec = replace(registry.get_model_spec("qwen3_5_moe"), template_package=package.__name__)
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: {"model": spec})
+
+    adapter = LlamaFactoryV0Adapter()
+    adapter._register_lf_templates()
+    assert not adapter._patches
+
+
+@pytest.mark.parametrize("missing", ["broken_package", "missing_lf_dependency"])
+def test_lf_template_import_errors_propagate(monkeypatch, tmp_path, missing):
+    from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter
+    from torchturbo.models import registry
+
+    if missing == "missing_lf_dependency":
+        package = ModuleType("broken_package")
+        package.__path__ = [str(tmp_path)]
+        monkeypatch.setitem(sys.modules, package.__name__, package)
+        (tmp_path / "lf_template.py").write_text("import missing_lf_dependency\n")
+    spec = replace(registry.get_model_spec("qwen3_5_moe"), template_package="broken_package")
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: {"broken": spec})
+
+    with pytest.raises(ModuleNotFoundError) as exc:
+        LlamaFactoryV0Adapter()._register_lf_templates()
+    assert exc.value.name == missing
+
+
+@pytest.mark.parametrize(
+    "hook, error",
+    [
+        ("get_patches", RuntimeError("patch failure")),
+        ("register", ImportError("missing dependency")),
+        ("register", RuntimeError("register failure")),
+    ],
+)
+def test_lf_hook_failure_stops_activation(monkeypatch, hook, error):
+    from torchturbo.adapters.llamafactory_v0 import LlamaFactoryV0Adapter
+    from torchturbo.models import registry
+    from torchturbo.models.qwen3_5_moe import lf_template
+
+    spec = registry.get_model_spec("qwen3_5_moe")
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: {spec.name: spec})
+    monkeypatch.setattr(lf_template, hook, Mock(side_effect=error))
+    patch_run_exp = Mock()
+    monkeypatch.setattr(RunExpPatch, "patch", patch_run_exp)
+
+    adapter = LlamaFactoryV0Adapter()
+    with pytest.raises(type(error)) as exc:
+        adapter.activate()
+
+    assert exc.value is error
+    assert not adapter.is_active
+    patch_run_exp.assert_not_called()

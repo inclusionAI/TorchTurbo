@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from ..engine.config import EngineConfig, ParameterGroup
 from ..logging import get_logger
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 class TurboModel:
     """Base contract between TorchTurboEngine and TorchTurbo models."""
 
+    config_class: type[PretrainedConfig]
     is_diffusion_model = False  # Set to True for subclasses to indicate a diffusion model (uses block-diffusion loss).
     mtp_module_names: Iterable[str] = ("mtp",)
 

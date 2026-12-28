@@ -163,7 +163,7 @@ def _run_ep_checkpoint_test(
 
         from torchturbo.engine.backends.fsdp2.checkpoint.manager import FSDP2CheckpointManager
         from torchturbo.engine.backends.fsdp2.optimizers.memory import OptimizerMemoryController
-        from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+        from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator
         from torchturbo.engine.config import EngineConfig
         from torchturbo.runtime.cpu import CpuRuntime
 
@@ -180,7 +180,7 @@ def _run_ep_checkpoint_test(
         )
         coordinator = CheckpointCoordinator(
             EngineConfig(), manager, parallel_context=parallel_context,
-            export_plugin_consumer=CheckpointExportPluginConsumer(),
+            export_plugins=[],
         )
         coordinator.save_optimizer_and_scheduler(
             trained, optimizer, None, checkpoint_dir

@@ -2,8 +2,8 @@
 
 Pure helpers, no swift import — usable with swift absent (the args object is
 duck-typed).  Driven by the parsed :class:`TurboSftArguments` (swift-native
-fields) plus the shared :class:`TorchTurboArgs` (``--tt_*`` flags, stashed by
-the launcher via :func:`set_torchturbo_args`).
+fields) plus the shared :class:`TorchTurboArgs` (``--tt_*`` flags stored by
+:func:`torchturbo.activate`).
 """
 
 from __future__ import annotations
@@ -36,9 +36,8 @@ def build_config_from_swift_args(args: Any) -> EngineConfig:
     tt = get_torchturbo_args()
     if tt is None:
         logger.warning_rank0(
-            "No TorchTurboArgs stashed (set_torchturbo_args not called); using "
-            "all-turbo defaults. The launcher (run_swift.py) must parse --tt_* "
-            "before sft_main()."
+            "Using TorchTurbo defaults. Pass tt_args to torchturbo.activate() "
+            "before calling sft_main()."
         )
         tt = TorchTurboArgs()
 

@@ -11,7 +11,7 @@ from torch import nn
 
 from torchturbo.engine.checkpoint import ComponentStatus
 from torchturbo.engine.checkpoint import CheckpointFormat
-from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+from torchturbo.engine.checkpoint.coordinator import CheckpointCoordinator
 from torchturbo.engine.checkpoint import coordinator as coordinator_module
 from torchturbo.engine.backends.fsdp2.checkpoint import layout as fsdp_layout
 from torchturbo.engine.checkpoint import layout
@@ -59,12 +59,12 @@ class ConvertibleModel(nn.Module):
 
 
 @pytest.fixture
-def export_plugin_consumer():
-    return CheckpointExportPluginConsumer()
+def export_plugins():
+    return []
 
 
 @pytest.fixture
-def manager(export_plugin_consumer):
+def manager(export_plugins):
     parallel_context = {
         "ep": {"ep_rank": 0, "ep_size": 1},
         "sp": {"sp_rank": 0, "sp_size": 1},
@@ -82,7 +82,7 @@ def manager(export_plugin_consumer):
     config = EngineConfig.from_dict({"checkpoint": {"hf_export": "final"}})
     return CheckpointCoordinator(
         config, checkpoint_manager, parallel_context=parallel_context,
-        export_plugin_consumer=export_plugin_consumer,
+        export_plugins=export_plugins,
     )
 
 
@@ -878,9 +878,9 @@ def test_native_load_keeps_new_training_settings_and_rejects_scaling_changes(
 
 @pytest.mark.parametrize("export_fails", [False, True])
 def test_export_plugins_run_only_after_successful_hf_save(
-    manager, export_plugin_consumer, tmp_path, monkeypatch, export_fails
+    manager, export_plugins, tmp_path, monkeypatch, export_fails
 ):
-    from torchturbo.engine.plugins import CheckpointExportPlugin, PluginManager
+    from torchturbo.engine.plugins import CheckpointExportPlugin
 
     events = []
 
@@ -889,9 +889,7 @@ def test_export_plugins_run_only_after_successful_hf_save(
             assert os.path.isfile(os.path.join(export_dir, "complete"))
             events.append("upload")
 
-    plugins = PluginManager()
-    plugins.plugins.append(ExportPlugin())
-    plugins.try_consume(export_plugin_consumer)
+    export_plugins.append(ExportPlugin())
 
     def save_hf(model, export_dir, **kwargs):
         events.append("save")
@@ -917,7 +915,7 @@ def test_export_plugins_run_only_after_successful_hf_save(
 
 
 def test_export_plugin_failure_does_not_fail_save(
-    manager, export_plugin_consumer, tmp_path, monkeypatch, recorder
+    manager, export_plugins, tmp_path, monkeypatch, recorder
 ):
     from torchturbo.engine.plugins import CheckpointExportPlugin
 
@@ -925,7 +923,7 @@ def test_export_plugin_failure_does_not_fail_save(
         def on_hf_export(self, export_dir: str) -> None:
             raise RuntimeError("upload failed")
 
-    export_plugin_consumer.consume(FailingPlugin())
+    export_plugins.append(FailingPlugin())
     monkeypatch.setattr(manager._manager, "save_hf", lambda *a, **kw: None)
     manager.save_model(
         ConvertibleModel(), str(tmp_path), source_path="/source",
@@ -935,7 +933,7 @@ def test_export_plugin_failure_does_not_fail_save(
 
 
 def test_native_only_save_does_not_notify_export_plugin(
-    manager, export_plugin_consumer, tmp_path, monkeypatch
+    manager, export_plugins, tmp_path, monkeypatch
 ):
     from torchturbo.engine.plugins import CheckpointExportPlugin
 
@@ -943,6 +941,6 @@ def test_native_only_save_does_not_notify_export_plugin(
         def on_hf_export(self, export_dir: str) -> None:
             pytest.fail("Native-only saves must not trigger export plugins.")
 
-    export_plugin_consumer.consume(ExportPlugin())
+    export_plugins.append(ExportPlugin())
     monkeypatch.setattr(manager._manager, "save_native", lambda *a, **kw: None)
     manager.save_model(ConvertibleModel(), str(tmp_path), source_path="/source")
