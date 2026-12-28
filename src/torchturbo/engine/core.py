@@ -32,7 +32,7 @@ from torchturbo.adapters.rl.packed import (
     prepare_packed_mb_inputs,
     shifted_packed_tensor,
 )
-from ..ops import get_or_create_ops
+from ..ops import OpPlugin, get_or_create_ops
 from ..runtime import (
     BaseProfiler,
     NumaAffinityBinder,
@@ -185,7 +185,7 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        from .plugins import OpPlugin, get_plugin_manager
+        from ..plugins import get_plugin_manager
 
         self.plugin_manager = get_plugin_manager()
         self.plugin_manager.load(self.config.plugin_paths)
@@ -342,7 +342,7 @@ class TorchTurboEngine:
                 model.on_parallelized(parallel_context)
 
         if self._checkpoint is None:
-            from .plugins import CheckpointExportPlugin
+            from .checkpoint.plugins import CheckpointExportPlugin
 
             self._checkpoint = CheckpointCoordinator(
                 self.config, self.backend.create_checkpoint_manager(),

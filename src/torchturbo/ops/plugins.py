@@ -1,7 +1,7 @@
 """External operator declarations and integration APIs.
 
-Plugin authors use OpBinding with engine.plugins.OpPlugin. The other exported
-symbols support framework integration. Adapter classes are implementation details.
+Plugin authors use OpBinding with OpPlugin. The other exported symbols support
+framework integration. Adapter classes are implementation details.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import torch
 from torch.utils._pytree import tree_leaves
 
 from torchturbo.logging import get_logger
+from torchturbo.plugins import Plugin
 from torchturbo.runtime import TurboDevice
 
 from .base import OpImpl, OpImplKind, OpSpec
@@ -82,7 +83,7 @@ class OpBinding:
 
 @dataclass(frozen=True, slots=True)
 class OpPluginSpec:
-    """Operator configuration collected from an Engine plugin."""
+    """Operator configuration collected from an :class:`OpPlugin`."""
 
     name: str
     bindings: list[OpBinding]
@@ -135,6 +136,18 @@ class OpPluginSpec:
             if impl_name in impl_names:
                 raise ValueError(f"Duplicate op implementation {impl_name!r}.")
             impl_names.add(impl_name)
+
+
+class OpPlugin(Plugin):
+    """Supply external operator bindings through the shared plugin lifecycle."""
+
+    def get_bindings(self) -> list[OpBinding]:
+        """Return bindings without importing or initializing device kernels."""
+        raise NotImplementedError
+
+    def to_spec(self) -> OpPluginSpec:
+        """Build a validated :class:`OpPluginSpec` snapshot from this plugin."""
+        return OpPluginSpec(type(self).plugin_name, self.get_bindings())
 
 
 class PluginOpImpl(OpImpl):
@@ -313,5 +326,6 @@ def _bind_impl_class(
 
 __all__ = [
     "OpBinding",
+    "OpPlugin",
     "OpPluginSpec",
 ]

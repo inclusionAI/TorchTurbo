@@ -1,5 +1,4 @@
-"""Plugin system tests; ``torchturbo.engine.plugins`` loaded with a stubbed logger (no torch).
-"""
+"""Plugin system tests; ``torchturbo.plugins`` loaded with a stubbed logger (no torch)."""
 
 from __future__ import annotations
 
@@ -11,7 +10,16 @@ import types
 import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_PLUGINS_PATH = os.path.join(_REPO_ROOT, "src", "torchturbo", "engine", "plugins.py")
+_SRC_ROOT = os.path.join(_REPO_ROOT, "src", "torchturbo")
+
+
+def _load_module(monkeypatch, name: str, rel_path: str):
+    path = os.path.join(_SRC_ROOT, rel_path)
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, mod)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 @pytest.fixture
@@ -19,7 +27,7 @@ def module(monkeypatch):
     monkeypatch.setattr(sys, "path", sys.path.copy())
     before = set(sys.modules)
     tt = types.ModuleType("torchturbo")
-    tt.__path__ = [os.path.join(_REPO_ROOT, "src", "torchturbo")]
+    tt.__path__ = [_SRC_ROOT]
     logging_mod = types.ModuleType("torchturbo.logging")
 
     class _StubLogger:
@@ -38,11 +46,30 @@ def module(monkeypatch):
     logging_mod.get_logger = lambda *a, **k: _StubLogger()
     monkeypatch.setitem(sys.modules, "torchturbo", tt)
     monkeypatch.setitem(sys.modules, "torchturbo.logging", logging_mod)
-    spec = importlib.util.spec_from_file_location("torchturbo.engine.plugins", _PLUGINS_PATH)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "torchturbo.engine.plugins", module)
-    spec.loader.exec_module(module)
-    yield module
+
+    dataset_pkg = types.ModuleType("torchturbo.dataset")
+    dataset_pkg.__path__ = [os.path.join(_SRC_ROOT, "dataset")]
+    engine_pkg = types.ModuleType("torchturbo.engine")
+    engine_pkg.__path__ = [os.path.join(_SRC_ROOT, "engine")]
+    ckpt_pkg = types.ModuleType("torchturbo.engine.checkpoint")
+    ckpt_pkg.__path__ = [os.path.join(_SRC_ROOT, "engine", "checkpoint")]
+    monkeypatch.setitem(sys.modules, "torchturbo.dataset", dataset_pkg)
+    monkeypatch.setitem(sys.modules, "torchturbo.engine", engine_pkg)
+    monkeypatch.setitem(sys.modules, "torchturbo.engine.checkpoint", ckpt_pkg)
+
+    plugins_mod = _load_module(monkeypatch, "torchturbo.plugins", "plugins.py")
+    dataset_plugins = _load_module(
+        monkeypatch, "torchturbo.dataset.plugins", os.path.join("dataset", "plugins.py")
+    )
+    ckpt_plugins = _load_module(
+        monkeypatch,
+        "torchturbo.engine.checkpoint.plugins",
+        os.path.join("engine", "checkpoint", "plugins.py"),
+    )
+    plugins_mod.DatasetPlugin = dataset_plugins.DatasetPlugin
+    plugins_mod.CheckpointExportPlugin = ckpt_plugins.CheckpointExportPlugin
+
+    yield plugins_mod
     for name in set(sys.modules) - before:
         if name.startswith("torchturbo_plugin."):
             del sys.modules[name]
@@ -63,7 +90,7 @@ def _write_plugin(tmp_path, body: str, name: str | None = None) -> str:
 def test_register_plugin_rejects_non_plugin_subclass(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import Plugin, register_plugin\n"
+        "from torchturbo.plugins import Plugin, register_plugin\n"
         "@register_plugin('bad')\nclass Bad:\n"
         "    pass\n",
     )
@@ -74,7 +101,8 @@ def test_register_plugin_rejects_non_plugin_subclass(module, tmp_path):
 def test_load_populates_dataset_plugin(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import DatasetPlugin, register_plugin\n"
+        "from torchturbo.dataset.plugins import DatasetPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "@register_plugin('ds')\nclass Ds(DatasetPlugin):\n"
         "    def __init__(self, config=None):\n"
         "        super().__init__(config)\n"
@@ -92,7 +120,8 @@ def test_load_populates_dataset_plugin(module, tmp_path):
 def test_plugin_config_binding_passed_to_init(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import DatasetPlugin, register_plugin\n"
+        "from torchturbo.dataset.plugins import DatasetPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "RAN=[]\n"
         "@register_plugin('ds')\nclass Ds(DatasetPlugin):\n"
         "    def __init__(self, config=None):\n"
@@ -129,7 +158,7 @@ def test_same_plugin_basename_in_different_directories_is_distinct(module, tmp_p
 
     first = _write_plugin(
         first_dir,
-        "from torchturbo.engine.plugins import Plugin, register_plugin\n"
+        "from torchturbo.plugins import Plugin, register_plugin\n"
         "@register_plugin('first')\n"
         "class First(Plugin):\n"
         "    marker = 'first'\n",
@@ -137,7 +166,7 @@ def test_same_plugin_basename_in_different_directories_is_distinct(module, tmp_p
     )
     second = _write_plugin(
         second_dir,
-        "from torchturbo.engine.plugins import Plugin, register_plugin\n"
+        "from torchturbo.plugins import Plugin, register_plugin\n"
         "@register_plugin('second')\n"
         "class Second(Plugin):\n"
         "    marker = 'second'\n",
@@ -160,7 +189,7 @@ def test_same_plugin_basename_in_different_directories_is_distinct(module, tmp_p
 def test_class_aliases_load_once_per_binding(module, tmp_path):
     path = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import Plugin, register_plugin\n"
+        "from torchturbo.plugins import Plugin, register_plugin\n"
         "@register_plugin('named')\n"
         "class Named(Plugin): pass\n"
         "Alias = Named\n",
@@ -181,7 +210,7 @@ def test_failed_import_does_not_cache_partial_module(module, tmp_path):
 def test_duplicate_path_binding_is_loaded_once(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import Plugin, register_plugin\n"
+        "from torchturbo.plugins import Plugin, register_plugin\n"
         "@register_plugin('ds')\n"
         "class Ds(Plugin):\n"
         "    pass\n",
@@ -199,7 +228,8 @@ def test_duplicate_path_binding_is_loaded_once(module, tmp_path):
 def test_get_plugins_filters_by_base_class(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import DatasetPlugin, register_plugin\n"
+        "from torchturbo.dataset.plugins import DatasetPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "@register_plugin('ds')\nclass Ds(DatasetPlugin):\n"
         "    def dataset_names(self): return ['a']\n"
         "    def dataset_info(self, name): return {}\n",
@@ -208,16 +238,21 @@ def test_get_plugins_filters_by_base_class(module, tmp_path):
 
     datasets = manager.get_plugins(module.DatasetPlugin)
     assert [plugin.dataset_names() for plugin in datasets] == [["a"]]
-    assert manager.get_plugins(module.OpPlugin) == []
+    assert manager.get_plugins(module.CheckpointExportPlugin) == []
     assert manager.get_plugins(module.Plugin) == datasets
 
 
 def test_lazy_instances_are_shared_across_types_and_isolated_by_binding(module, tmp_path):
+    class UnrelatedPlugin(module.Plugin):
+        pass
+
     path = _write_plugin(tmp_path, """
-from torchturbo.engine.plugins import DatasetPlugin, OpPlugin, register_plugin
+from torchturbo.dataset.plugins import DatasetPlugin
+from torchturbo.engine.checkpoint.plugins import CheckpointExportPlugin
+from torchturbo.plugins import register_plugin
 
 @register_plugin("both")
-class Both(DatasetPlugin, OpPlugin):
+class Both(DatasetPlugin, CheckpointExportPlugin):
     calls = []
 
     def __init__(self, config):
@@ -229,10 +264,10 @@ Alias = Both
     configs = [str(tmp_path / name) for name in ("first.yaml", "second.yaml")]
     manager = module.PluginManager([f"{path}:{config}" for config in configs])
     cls = manager._import_plugin(path).Both
-    assert manager.get_plugins(module.ModelPlugin) == []
+    assert manager.get_plugins(UnrelatedPlugin) == []
     assert cls.calls == []
 
-    first, second = manager.get_plugins(module.OpPlugin)
+    first, second = manager.get_plugins(module.CheckpointExportPlugin)
     assert first is not second
     assert [first.config, second.config] == configs
     assert manager.get_plugins(module.DatasetPlugin) == [first, second]
@@ -244,7 +279,8 @@ Alias = Both
 def test_checkpoint_export_plugin_loads_without_platform_sdk(module, tmp_path):
     plugin_file = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import CheckpointExportPlugin, register_plugin\n"
+        "from torchturbo.engine.checkpoint.plugins import CheckpointExportPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "@register_plugin('export')\n"
         "class Export(CheckpointExportPlugin):\n"
         "    def on_hf_export(self, export_dir):\n"
@@ -261,10 +297,12 @@ def test_checkpoint_export_plugin_loads_without_platform_sdk(module, tmp_path):
 def test_load_hook_runs_only_for_matching_plugins_and_replays_on_default(module, tmp_path):
     path = _write_plugin(
         tmp_path,
-        "from torchturbo.engine.plugins import DatasetPlugin, ModelPlugin, register_plugin\n"
-        "@register_plugin('m')\n"
-        "class M(ModelPlugin):\n"
-        "    def get_model_specs(self): return []\n"
+        "from torchturbo.dataset.plugins import DatasetPlugin\n"
+        "from torchturbo.engine.checkpoint.plugins import CheckpointExportPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
+        "@register_plugin('e')\n"
+        "class E(CheckpointExportPlugin):\n"
+        "    def on_hf_export(self, export_dir): pass\n"
         "@register_plugin('d')\n"
         "class D(DatasetPlugin):\n"
         "    def __init__(self, config):\n"
@@ -273,9 +311,9 @@ def test_load_hook_runs_only_for_matching_plugins_and_replays_on_default(module,
     seen = []
     manager = module.get_plugin_manager()
     manager.load([path])
-    module.PluginManager.register_load_hook(module.ModelPlugin, seen.append)
+    module.PluginManager.register_load_hook(module.CheckpointExportPlugin, seen.append)
     assert len(seen) == 1
-    assert isinstance(seen[0], module.ModelPlugin)
+    assert isinstance(seen[0], module.CheckpointExportPlugin)
 
     # Re-loading the same binding does not re-trigger the hook.
     manager.load([path])

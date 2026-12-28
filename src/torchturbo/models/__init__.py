@@ -14,9 +14,10 @@ from .registry import (
 
 # Auto-register built-in models and bind the ModelPlugin load hook.
 _register_builtins()
-from . import plugins as _plugins  # noqa: F401
+from .plugins import ModelPlugin
 
 __all__ = [
+    "ModelPlugin",
     "ParameterGroup",
     "TurboModel",
     "TurboModelSpec",

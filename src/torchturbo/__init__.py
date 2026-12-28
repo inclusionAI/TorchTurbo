@@ -133,7 +133,7 @@ def activate(
         ValueError: If the requested adapter is unknown.
     """
     from .engine.args import get_torchturbo_args, set_torchturbo_args
-    from .engine.plugins import get_plugin_manager
+    from .plugins import get_plugin_manager
 
     if name is not None:
         adapter = get_adapter(name)

@@ -47,7 +47,8 @@ class TurboEnginePipelineMixin:
         """Build the engine and stash it for :class:`TurboModelLoader` (runs before
         the model loads).
         """
-        from ...engine import DatasetPlugin, TorchTurboEngine
+        from ...dataset import DatasetPlugin
+        from ...engine import TorchTurboEngine
         from ...engine.args import get_torchturbo_args
 
         tt_args = get_torchturbo_args()

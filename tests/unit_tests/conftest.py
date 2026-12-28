@@ -7,7 +7,7 @@ import pytest
 
 @pytest.fixture
 def isolated_plugin_manager(monkeypatch):
-    from torchturbo.engine.plugins import PluginManager
+    from torchturbo.plugins import PluginManager
 
     monkeypatch.setattr(PluginManager, "_instance", None)
     monkeypatch.setattr(PluginManager, "_load_hooks", list(PluginManager._load_hooks))

@@ -262,8 +262,9 @@ def test_engine_registers_configured_model_plugin(
     path = tmp_path / "engine_model.py"
     path.write_text(
         "from transformers import PretrainedConfig, PreTrainedModel\n"
-        "from torchturbo.engine.plugins import DatasetPlugin, ModelPlugin, register_plugin\n"
-        "from torchturbo.models import TurboModel, TurboModelSpec\n"
+        "from torchturbo.dataset import DatasetPlugin\n"
+        "from torchturbo.models import ModelPlugin, TurboModel, TurboModelSpec\n"
+        "from torchturbo.plugins import register_plugin\n"
         "class EngineModelConfig(PretrainedConfig):\n"
         "    model_type = 'engine_model'\n"
         "class EngineModel(TurboModel, PreTrainedModel):\n"
@@ -292,9 +293,9 @@ def test_engine_enables_configured_operator_plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "_specs_by_impl", registry._specs_by_impl.copy())
     path = tmp_path / "engine_ops_plugin.py"
     path.write_text(
-        "from torchturbo.engine.plugins import OpPlugin, register_plugin\n"
+        "from torchturbo.ops import OpBinding, OpPlugin\n"
+        "from torchturbo.plugins import register_plugin\n"
         "import torch\n"
-        "from torchturbo.ops import OpBinding\n"
         "from torchturbo.runtime import TurboDevice\n"
         "@register_plugin('engine_test')\n"
         "class EngineOps(OpPlugin):\n"
@@ -466,7 +467,7 @@ class TestEngineSetup:
         engine.config = EngineConfig()
         engine.model = previous_model = TinyModel()
         engine.model_name_or_path = "previous_model"
-        from torchturbo.engine.plugins import PluginManager
+        from torchturbo.plugins import PluginManager
 
         engine.plugin_manager = PluginManager()
         engine.parallel_plan = None
