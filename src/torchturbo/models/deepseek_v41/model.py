@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any
 
+import torch
 from torch import nn
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from ...engine.backends.fsdp2.config import CPUOffloadMode
 from ...engine.checkpoint.distributed import collective_check, rank_zero_call
 from ...engine.config import EngineConfig
 from ...engine.metrics.flops import BaseModelFlops
 from ...logging import get_logger
 from ...parallel import FSDPParallelPlan
-from ...runtime import get_device_runtime
+from ...runtime import TurboDevice, get_device_runtime
 from ..base import TurboModel
+from ..modules.cpu_resident import CPUResidentParameter, NodeSharedCPUResidentParameter
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
+from .engram import build_compressed_token_map, prefetch_host_engram, token_map_digest
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from .packed_metadata import PackedAttentionMetadata
 from .parallel_plan import get_parallel_plan
@@ -29,6 +35,10 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+def _use_host_engram(text: DeepseekV41TextConfig) -> bool:
+    return bool(text.engram_layer_ids) and get_device_runtime().turbo_device is TurboDevice.NPU
+
 
 def _validate_sft_config(text: DeepseekV41TextConfig, engine_config: EngineConfig) -> None:
     # TODO: Support MTP/DSpark training, resume and HF export together.
@@ -63,10 +73,35 @@ def _validate_sft_config(text: DeepseekV41TextConfig, engine_config: EngineConfi
             "DeepSeek V4.1 requires alltoall without MegaMoE, virtual experts, aux loss or z-loss. "
             f"Received {moe}."
         )
+    if _use_host_engram(text):
+        offload = engine_config.backend_config.cpu_offload
+        if offload.enabled and offload.mode is CPUOffloadMode.FULL:
+            raise ValueError("Frozen Host Engram is incompatible with full FSDP CPU offload.")
     logger.info_rank0(
         "DeepSeek V4.1 train_engram=%s indexer_kl_loss_coeff=%s",
         text.train_engram, text.indexer_kl_loss_coeff,
     )
+
+
+def validate_sft_resume(
+    current: DeepseekV41TextConfig, saved_text: dict[str, Any], *, model_path: str,
+) -> None:
+    """Check SFT settings and the frozen table's row mapping before native load."""
+    saved = DeepseekV41TextConfig(**saved_text)
+    if current.indexer_kl_loss_coeff != saved.indexer_kl_loss_coeff:
+        raise ValueError("indexer_kl_loss_coeff conflicts with the checkpoint.")
+    if not current.engram_layer_ids and not saved.engram_layer_ids:
+        return
+    if current.engram_layout() != saved.engram_layout():
+        raise ValueError("Engram layout conflicts with the checkpoint.")
+    digest = saved_text.get("engram_token_map_digest", "")
+    if not re.fullmatch(r"v1:[0-9a-f]{64}", digest):
+        logger.warning_rank0("Cannot verify the Engram token map for this checkpoint.")
+        return
+
+    token_map, _ = build_compressed_token_map(AutoTokenizer.from_pretrained(model_path))
+    if token_map_digest(token_map) != digest:
+        raise ValueError("Engram token map mismatch between MODEL and the checkpoint.")
 
 
 class DeepseekV41WeightConverter(BaseWeightConverter):
@@ -99,17 +134,30 @@ class DeepseekV41WeightConverter(BaseWeightConverter):
     "deepseek_v41", config_cls=DeepseekV41Config, auto_class=AutoModelForCausalLM
 )
 class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
+    def __init__(self, config: DeepseekV41Config) -> None:
+        super().__init__(config)
+        if _use_host_engram(config.text_config):
+            self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
+            for layer_id in config.text_config.engram_layer_ids:
+                engram = self.layers[layer_id].engram
+                engram.embed.weight = NodeSharedCPUResidentParameter(
+                    engram.embed.weight.detach().bfloat16(), requires_grad=engram.embed.weight.requires_grad,
+                )
+
     @classmethod
     @contextmanager
     def init_context(cls, config: DeepseekV41Config, engine_config: EngineConfig) -> Iterator[None]:
         text = config.text_config
         collective_check(lambda: _validate_sft_config(text, engine_config))
+        host_layout = text.engram_layout() if _use_host_engram(text) else None
 
         def check_settings() -> None:
             if text.indexer_kl_loss_coeff != reference_kl:
                 raise ValueError("DeepSeek V4.1 requires the same indexer_kl_loss_coeff on all ranks.")
             if text.compress_ratios != reference_ratios:
                 raise ValueError("DeepSeek V4.1 requires the same decoder compress_ratios on all ranks.")
+            if host_layout != reference_host:
+                raise ValueError("DeepSeek V4.1 requires the same Host Engram layout on all ranks.")
             text.validate_attention_layout()
             if text.indexer_kl_loss_coeff:
                 raise NotImplementedError("Indexer KL requires the KL training kernels.")
@@ -121,8 +169,8 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             cls._validate_checkpointing(ac_config.use_reentrant)
         with super().init_context(config, engine_config):
             # Compare the decoder layout after the base context disables MTP.
-            reference_kl, reference_ratios = rank_zero_call(
-                lambda: (text.indexer_kl_loss_coeff, text.compress_ratios)
+            reference_kl, reference_host, reference_ratios = rank_zero_call(
+                lambda: (text.indexer_kl_loss_coeff, host_layout, text.compress_ratios)
             )
             collective_check(check_settings)
             config._attn_implementation = "eager"
@@ -143,14 +191,28 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             self.layers[layer_id].engram.embed.weight.requires_grad_(text.train_engram)
 
     def on_materialized(self) -> None:
+        text = self.config.text_config
+        host_engram = _use_host_engram(text)
+        if host_engram:
+            for layer_id in text.engram_layer_ids:
+                if self.layers[layer_id].engram.embed.weight.shard_sizes is None:
+                    raise RuntimeError("Host Engram requires its BF16 source checkpoint rows.")
         if self.engram_hash is not None:
-            self.engram_hash.build(get_device_runtime().device, model_path=self.name_or_path)
+            device = torch.device("cpu") if host_engram else get_device_runtime().device
+            self.engram_hash.build(device, model_path=self.name_or_path)
         self._freeze_fixed_parameters()
 
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str,
     ) -> DeepseekV41WeightConverter:
-        return DeepseekV41WeightConverter(self, parallel_context, model_path)
+        converter = DeepseekV41WeightConverter(self, parallel_context, model_path)
+        # Check source metadata before allocating the node-shared tables.
+        for layer_id in self.config.text_config.engram_layer_ids:
+            name = f"layers.{layer_id}.engram.embed.weight"
+            if isinstance(self.get_parameter(name), CPUResidentParameter):
+                if converter.get_default_hf_dtype(name) != torch.bfloat16:
+                    raise ValueError(f"Frozen Engram {name} requires a BF16 checkpoint tensor.")
+        return converter
 
     def get_lm_head(self) -> nn.Module:
         return self.head

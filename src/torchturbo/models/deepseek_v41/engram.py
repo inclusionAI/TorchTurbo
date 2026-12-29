@@ -1,12 +1,17 @@
-"""DeepSeek V4.1 n-gram hashing and Engram projections."""
+"""DeepSeek V4.1 n-gram hashing, frozen host lookup and Engram projections."""
 
 import hashlib
 import math
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+if TYPE_CHECKING:
+    from .model import TurboDeepseekV41ForCausalLM
+    from .packed_metadata import PackedAttentionMetadata
 
 
 def _is_prime(n: int) -> bool:
@@ -228,6 +233,26 @@ class NgramHashState(nn.Module):
         return hash_cols + self.offsets
 
 
+class EngramRows(NamedTuple):
+    """Frozen host embeddings for one layer on the local sequence shard."""
+
+    memory: torch.Tensor
+
+
+def prefetch_host_engram(
+    model: "TurboDeepseekV41ForCausalLM",
+    input_ids: torch.Tensor,
+    metadata: "PackedAttentionMetadata",
+) -> tuple[EngramRows, ...]:
+    """Gather frozen rows once before the checkpointed decoder layers."""
+    hasher = model.engram_hash
+    hashes = hasher(input_ids.cpu(), metadata.segment_ids.cpu())
+    return tuple(
+        EngramRows(model.layers[layer_id].engram.embed(ids).flatten(-2).to(input_ids.device))
+        for layer_id, ids in zip(hasher.layer_ids, hashes.unbind(dim=2), strict=True)
+    )
+
+
 class DeepseekV41Engram(nn.Module):
     """Gated n-gram lookup with a frozen table and trainable projections."""
 
@@ -249,8 +274,14 @@ class DeepseekV41Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.dim))
         self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.dim))
 
-    def forward(self, x: torch.Tensor, inputs: torch.Tensor) -> torch.Tensor:
-        memory = self.embed(inputs).flatten(-2).to(x.dtype)
+    def forward(self, x: torch.Tensor, inputs: torch.Tensor | EngramRows) -> torch.Tensor:
+        if isinstance(inputs, EngramRows):
+            memory = inputs.memory
+        else:
+            memory = self.embed(inputs).flatten(-2)
+        memory = memory.to(x.dtype)
+        # Host offload keeps FP32 master parameters. Match the inference
+        # GEMM dtype instead of using the NPU's mixed BF16/FP32 linear path.
         kv = F.linear(memory, self.wkv.weight.to(memory.dtype))
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.dim))

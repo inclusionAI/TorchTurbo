@@ -1,12 +1,15 @@
 """Shared reduced checkpoints and packed batches for DeepSeek V4.1 tests."""
 
+import json
 from pathlib import Path
 
 import torch
+from safetensors.torch import load_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 
+from torchturbo.engine.checkpoint.layout import HF_INDEX_FILE
 from torchturbo.models.deepseek_v41 import DeepseekV41Config
 
 
@@ -51,3 +54,30 @@ def packed_batch(tail=False):
         "cu_seq_lens_q": cu, "cu_seq_lens_k": cu,
         "max_length_q": 5, "max_length_k": 5,
     }
+
+
+def make_fixture(path: Path, *, wide: bool = False) -> None:
+    settings = {
+        "n_routed_experts": 4, "rms_norm_eps": 1e-6, "index_topk": 8,
+        "max_position_embeddings": 128, "engram_num_embeddings": [67],
+    }
+    if wide:
+        settings.update(
+            hidden_size=128, head_dim=512, qk_rope_head_dim=64, q_lora_rank=128, o_lora_rank=32,
+            moe_intermediate_size=64, hc_mult=4, index_n_heads=32, index_head_dim=128,
+            index_topk=512, sliding_window=128,
+        )
+    model = make_model(make_config(path, vocab_size=32, **settings))
+    table = model.layers[1].engram.embed
+    table.weight = torch.nn.Parameter(
+        (torch.arange(67 * 4).reshape(67, 4) / 4096).bfloat16(),
+        requires_grad=False,
+    )
+    model.save_pretrained(path, max_shard_size="32KB" if wide else "4KB")
+
+
+def hf_tensors(directory: Path) -> dict[str, torch.Tensor]:
+    index = json.loads((directory / HF_INDEX_FILE).read_text())["weight_map"]
+    tensors = {key: value for name in set(index.values()) for key, value in load_file(directory / name).items()}
+    assert tensors.keys() == index.keys()
+    return tensors
