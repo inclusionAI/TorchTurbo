@@ -4,7 +4,7 @@ import torch
 
 from ...parallel import FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec
 from ..modules.moe.config_converter import get_base_moe_config
-from ..modules.moe.moe_layer import MoEConfig, MoELayer, MoESubmodules
+from ..modules.moe.moe_layer import MoEConfig, MoELayer
 
 _NO_SHARD_PARAM_NAMES = [
     "hc_head_fn",
@@ -43,7 +43,7 @@ def _dtype_from_config(hf_config):
 
 
 def _replace_moe_only(
-    original_module, hf_config, sp_info, ep_info, moe_submodules,
+    original_module, hf_config, sp_info, ep_info,
     engine_config, **kwargs
 ):
     if not _is_moe_module(original_module):
@@ -67,6 +67,7 @@ def _replace_moe_only(
         params_dtype=_dtype_from_config(hf_config),
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
@@ -85,7 +86,6 @@ def _replace_moe_only(
     moe_layer = MoELayer(
         config=moe_config,
         ep_group=ep_group,
-        submodules=moe_submodules,
         layer_number=layer_number,
         sp_group=sp_info["sp_group"],
     )
@@ -98,10 +98,6 @@ def _replace_moe_only(
 
 def get_parallel_plan() -> FSDPParallelPlan:
     from torch.distributed._tensor import Shard
-    from ..modules.moe.experts import GroupedMLP
-    from ..modules.moe.module import ModuleSpec
-
-    moe_submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
 
     return FSDPParallelPlan(
         plan={
@@ -109,20 +105,14 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "layers.*.ffn.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
-            "layers.*.ffn": FSDPPlanSpec(
-                replace_module=_replace_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "layers.*.ffn": FSDPPlanSpec(replace_module=_replace_moe_only),
             "mtp.*": FSDPPlanSpec(
                 activation_checkpoint=True,
             ),
             "mtp.*.ffn.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
-            "mtp.*.ffn": FSDPPlanSpec(
-                replace_module=_replace_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "mtp.*.ffn": FSDPPlanSpec(replace_module=_replace_moe_only),
             **{name: FSDPPlanSpec(no_shard=True) for name in _NO_SHARD_PARAM_NAMES},
             **{
                 f"**.{name}": FSDPPlanSpec(no_shard=True)
