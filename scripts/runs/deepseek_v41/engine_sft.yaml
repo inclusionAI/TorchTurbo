@@ -1,0 +1,10 @@
+engine_config:
+  backend: fsdp2
+  mixed_precision: bf16
+  ops:
+    policy: auto
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
+  checkpoint:
+    hf_export: final
