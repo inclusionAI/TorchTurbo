@@ -630,6 +630,31 @@ class OpDispatcher:
             softmax_scale=softmax_scale, target_dtype=target_dtype, impl=impl,
         )
 
+    def mhc_pre_sinkhorn_premix(
+        self, x: torch.Tensor, phi: torch.Tensor, alpha: torch.Tensor, bias: torch.Tensor,
+        premix: torch.Tensor, hc_eps: float, norm_eps: float, *, impl: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the collapsed input, post weights, flattened mixing matrix and next premix."""
+        return self._dispatch(
+            "mhc_pre_sinkhorn_premix", x, phi, alpha, bias, premix, hc_eps, norm_eps, impl=impl,
+        )
+
+    def mhc_post(
+        self, residual: torch.Tensor, comb: torch.Tensor, x: torch.Tensor, post: torch.Tensor,
+        *, impl: str | None = None,
+    ) -> torch.Tensor:
+        """Combine the residual streams and sublayer output using the square mixing matrix."""
+        return self._dispatch("mhc_post", residual, comb, x, post, impl=impl)
+
+    def csa2_compressor(
+        self, x: torch.Tensor, wkv: torch.Tensor, wgate: torch.Tensor,
+        boundaries: torch.Tensor, num_blocks: int, head_dim: int, *, impl: str | None = None,
+    ) -> torch.Tensor:
+        """Pool complete token pairs within each packed sample before RMSNorm and RoPE."""
+        return self._dispatch(
+            "csa2_compressor", x, wkv, wgate, boundaries, num_blocks, head_dim, impl=impl,
+        )
+
     def sparse_flash_mla(
         self,
         query,
@@ -674,6 +699,62 @@ class OpDispatcher:
     ):
         return self._dispatch(
             "lightning_indexer_metadata", *args, impl=impl, **kwargs
+        )
+
+    def lightning_indexer_v2(
+        self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int, *,
+        cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
+        cmp_residual_k: torch.Tensor | None, cmp_ratio: int,
+        candidate_topk_blocks: int | None = None, candidate_block_size: int = 8,
+        impl: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return sample-local key indices and an optional candidate pool.
+
+        The pool is an int32 tensor of shape [T, 1, candidate_topk_blocks].
+        Each row holds sample-local block IDs for compressed keys in unspecified
+        order, with -1 for unused slots. Use the same candidate_block_size and
+        cmp_ratio when passing it to sparse_lightning_indexer.
+        """
+        return self._dispatch(
+            "lightning_indexer_v2", query, key, weights, topk,
+            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            cmp_residual_k=cmp_residual_k, cmp_ratio=cmp_ratio,
+            candidate_topk_blocks=candidate_topk_blocks, candidate_block_size=candidate_block_size,
+            impl=impl,
+        )
+
+    def sparse_lightning_indexer(
+        self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int,
+        candidates: torch.Tensor, *, candidate_block_size: int,
+        cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
+        cmp_residual_k: torch.Tensor | None, cmp_ratio: int, impl: str | None = None,
+    ) -> torch.Tensor:
+        """Select sample-local key indices from a lightning_indexer_v2 pool.
+
+        Candidates are sample-local compressed-key block IDs in an int32 tensor
+        of shape [T, 1, candidate_topk_blocks], in any order, with -1 for unused
+        slots. The candidate_block_size and cmp_ratio must match the producer.
+        """
+        return self._dispatch(
+            "sparse_lightning_indexer", query, key, weights, topk, candidates,
+            candidate_block_size=candidate_block_size,
+            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            cmp_residual_k=cmp_residual_k, cmp_ratio=cmp_ratio, impl=impl,
+        )
+
+    def sli_kl_loss(
+        self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+        selected: torch.Tensor, target: torch.Tensor, *,
+        cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
+        cmp_residual_k: torch.Tensor | None, cmp_ratio: int,
+        max_seqlen_q: int, max_seqlen_k: int, impl: str | None = None,
+    ) -> torch.Tensor:
+        """Sum the Indexer KL over packed queries with targets in selected key order."""
+        return self._dispatch(
+            "sli_kl_loss", query, key, weights, selected, target,
+            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            cmp_residual_k=cmp_residual_k, cmp_ratio=cmp_ratio,
+            max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k, impl=impl,
         )
 
     def mega_moe(
