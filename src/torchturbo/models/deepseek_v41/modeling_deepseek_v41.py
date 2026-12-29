@@ -1334,9 +1334,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     _prepare_metadata = staticmethod(packed.prepare_metadata)
 
     def _prepare_engram_inputs(
-        self, input_ids: torch.Tensor, metadata: packed.PackedAttentionMetadata,
+        self, input_ids: torch.Tensor, metadata: packed.PackedAttentionMetadata, rows: slice,
     ) -> tuple[torch.Tensor, ...]:
-        return self.engram_hash(input_ids, metadata.segment_ids).unbind(dim=2)
+        return self.engram_hash.hash_shard(input_ids, metadata, rows).unbind(dim=2)
 
     def _decoder_inputs(self, embeddings, input_ids, attention_mask, position_ids, cu_seq_lens_q):
         metadata = self._prepare_metadata(embeddings, attention_mask, position_ids, cu_seq_lens_q)
@@ -1347,7 +1347,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if self.engram_hash is not None:
             if input_ids is None:
                 raise ValueError("input_ids is required when the model has engram layers")
-            engram_inputs = self._prepare_engram_inputs(input_ids, metadata)
+            engram_inputs = self._prepare_engram_inputs(input_ids, metadata, rows)
         return metadata, position_ids, engram_inputs
 
     def _compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

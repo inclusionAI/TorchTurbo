@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
+
 if TYPE_CHECKING:
     from .model import TurboDeepseekV41ForCausalLM
     from .packed_metadata import PackedAttentionMetadata
@@ -195,6 +197,24 @@ class NgramHashState(nn.Module):
         self.primes = primes.to(device)
         self.offsets = (ends - sizes).to(device)
 
+    def hash_shard(
+        self, input_ids: torch.Tensor, metadata: "PackedAttentionMetadata", rows: slice, *, on_cpu: bool = False,
+    ) -> torch.Tensor:
+        """Hash the local rows with just enough left context for the longest n-gram."""
+        start = max(0, rows.start - (self.max_ngram_size - 1))
+        tokens = input_ids[:, start:rows.stop]
+        segments = metadata.segment_ids[:, start:rows.stop]
+        if on_cpu:
+            tokens = tokens.cpu()
+            if metadata.cu_seqlens is None:
+                segments = segments.cpu()
+            else:
+                # Keep the final boundary before the SP alignment tail.
+                cu = metadata.layout_source.cpu_cu_seqlens
+                local_cu = (cu - start).clamp(0, tokens.size(1))
+                segments = cu_seqlens_to_segment_ids(local_cu, tokens.size(1))
+        return self(tokens, segments)[:, rows.start - start:]
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -243,10 +263,11 @@ def prefetch_host_engram(
     model: "TurboDeepseekV41ForCausalLM",
     input_ids: torch.Tensor,
     metadata: "PackedAttentionMetadata",
+    rows: slice,
 ) -> tuple[EngramRows, ...]:
     """Gather frozen rows once before the checkpointed decoder layers."""
     hasher = model.engram_hash
-    hashes = hasher(input_ids.cpu(), metadata.segment_ids.cpu())
+    hashes = hasher.hash_shard(input_ids, metadata, rows, on_cpu=True)
     return tuple(
         EngramRows(model.layers[layer_id].engram.embed(ids).flatten(-2).to(input_ids.device))
         for layer_id, ids in zip(hasher.layer_ids, hashes.unbind(dim=2), strict=True)

@@ -58,3 +58,44 @@ def planned_moe(config, monkeypatch):
         )
 
     return replace
+
+
+@pytest.fixture
+def npu_dispatcher(monkeypatch):
+    """Use real dispatch and isolated plugins without requiring a device."""
+    import importlib
+
+    from torchturbo.models.deepseek_v41 import npu
+    from torchturbo.ops import (
+        OpBinding,
+        OpDispatcher,
+        OpImplKind,
+        OpPolicy,
+        OpRegistry,
+        registry,
+    )
+    from torchturbo.ops.plugins import OpPluginSpec
+    from torchturbo.runtime import TurboDevice
+    from torchturbo.runtime.npu import NpuRuntime
+
+    runtime = NpuRuntime()
+    monkeypatch.setattr(npu, "get_device_runtime", lambda: runtime)
+    OpDispatcher(device_runtime=runtime, registry=registry)
+
+    def configure(targets, overrides=None, *, policy=OpPolicy.AUTO, kind=OpImplKind.CUSTOM):
+        local = OpRegistry()
+        for spec in registry.list():
+            if spec.kind is OpImplKind.NATIVE:
+                local.register(spec)
+        bindings = [
+            OpBinding(name, f"test::{name}", target, (TurboDevice.NPU,), kind=kind, priority=200)
+            for name, target in targets.items()
+        ]
+        dispatcher = OpDispatcher(
+            device_runtime=runtime, registry=local, default_policy=policy, overrides=overrides,
+            plugin_specs=[OpPluginSpec("test", bindings)],
+        )
+        monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", dispatcher)
+        return dispatcher
+
+    return configure
