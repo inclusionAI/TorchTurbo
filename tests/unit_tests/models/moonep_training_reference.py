@@ -11,7 +11,7 @@ from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.engine.model_fqn import build_model_fqn_map
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
+from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import DeviceRuntime
 

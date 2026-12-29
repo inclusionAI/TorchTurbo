@@ -65,6 +65,7 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "mtp.layers.*.mlp.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp")
             ),
+            "mtp.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_qwen4_moe),
             "model.visual": FSDPPlanSpec(standalone_world_shard=True),
             "model.language_model.embed_tokens": FSDPPlanSpec(standalone_world_shard=True),
             "lm_head": FSDPPlanSpec(standalone_world_shard=True),

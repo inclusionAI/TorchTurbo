@@ -18,7 +18,6 @@ from torchturbo.models.deepseek_v4 import modeling_deepseek_v4 as dsv4
 from torchturbo.models.deepseek_v4 import mtp as dspark_mtp
 from torchturbo.models.deepseek_v4.mtp import DeepseekV4MultiTokenPredictor
 from torchturbo.models.deepseek_v4.parallel_plan import _replace_moe_only
-from torchturbo.engine.config import EngineConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops

@@ -63,7 +63,7 @@ def module_tags(module):
 def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
-        mtp=types.SimpleNamespace(enabled=mtp_enabled),
+        mtp=MTPConfig(enabled=mtp_enabled),
         moe=types.SimpleNamespace(mega_moe=types.SimpleNamespace(enable=False)),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
