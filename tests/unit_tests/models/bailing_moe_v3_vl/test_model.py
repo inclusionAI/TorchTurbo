@@ -256,7 +256,7 @@ def test_vision_balance_registration_preserves_forward_and_backward(
         plan = FSDPParallelPlan(
             plan={"blocks.*": FSDPPlanSpec(activation_checkpoint=True)}
         )
-        resolved = backend._compile_parallel_plan(plan, build_model_fqn_map(tower))
+        resolved = backend._compile_parallel_plan(plan, None, build_model_fqn_map(tower))
         backend._apply_activation_checkpointing(tower, resolved)
 
     events = []
@@ -716,7 +716,9 @@ def test_bailing_mtp_isolates_tail_gradients(
     backend._replace_modules = lambda model, plan: model
     backend._shard_model = lambda model, plan: model
     backend.prefetch_manager.setup = lambda model: None
-    backend.prepare_model(model, model.get_default_parallel_plan())
+    plan = model.get_default_parallel_plan()
+    model = backend.setup_model_topology(model, plan)
+    backend.apply_parallel_plan(model, plan)
     if loss_path == "direct":
         loss = model(input_ids=ids, labels=ids).loss
     else:

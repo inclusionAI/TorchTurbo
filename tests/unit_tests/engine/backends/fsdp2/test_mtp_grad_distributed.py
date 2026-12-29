@@ -40,7 +40,9 @@ def _compare_accumulated_gradients(chunked, use_reentrant, runtime):
     plan = FSDPParallelPlan(
         sp_size=2, plan={"embed": checkpointed, "backbone": checkpointed, "mtp": checkpointed}
     )
-    model = backend.finalize_model_load(backend.prepare_model(model, plan))
+    model = backend.setup_model_topology(model, plan)
+    model = backend.apply_parallel_plan(model, plan)
+    model = backend.finalize_model_load(model)
     assert isinstance(model.lm_head, FSDPModule)
 
     backbone_calls = []
@@ -85,7 +87,9 @@ def _compare_bf16_chunked_to_regular(runtime, detach_heads, use_reentrant):
     }), runtime)
     checkpointed = FSDPPlanSpec(standalone_world_shard=True, activation_checkpoint=True)
     plan = FSDPParallelPlan(sp_size=2, plan={name: checkpointed for name in ("embed", "backbone", "mtp")})
-    model = backend.finalize_model_load(backend.prepare_model(_PredictorModel(), plan))
+    model = backend.setup_model_topology(_PredictorModel(), plan)
+    model = backend.apply_parallel_plan(model, plan)
+    model = backend.finalize_model_load(model)
     assert isinstance(model.lm_head, FSDPModule) and model.lm_head.weight.dtype == torch.float32
     ids = torch.tensor([[1, 2, 3, 4, 6, 1]])
 
