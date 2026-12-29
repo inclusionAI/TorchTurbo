@@ -72,6 +72,9 @@ def _replace_moe_only(
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
         ),
+        moe_apply_probs_on_unpermute=(
+            engine_config.moe.apply_probs_on_unpermute
+        ),
         moe_router_topk_scaling_factor=hf_config.routed_scaling_factor,
         moe_router_score_function=hf_config.scoring_func,
         moe_router_pre_softmax=True,

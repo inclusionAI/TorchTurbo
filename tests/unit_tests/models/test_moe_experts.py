@@ -91,6 +91,22 @@ def test_grouped_mlp_loads_fc_weights_and_applies_each_experts_projection(monkey
     torch.testing.assert_close(output, expected * gates[:, None])
 
 
+def test_grouped_mlp_runs_unweighted_without_probabilities(monkeypatch):
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
+    config = MoEConfig(
+        hidden_size=2, moe_ffn_hidden_size=3, gated_linear_unit=False,
+        activation_func=F.relu, moe_apply_probs_on_unpermute=True,
+    )
+    experts = expert_module.GroupedMLP(2, False, config)
+    x = torch.tensor([[2., -1.], [-1., 4.], [3., 2.]])
+    counts = torch.tensor([1, 2])
+    weighted, _ = experts(x, counts, torch.ones(3))
+    unweighted, _ = experts(x, counts, None)
+    torch.testing.assert_close(unweighted, weighted)
+    unweighted.sum().backward()
+
+
 @pytest.mark.parametrize("counts", [(0, 0, 0), (2, 0, 1)], ids=["all-empty", "one-empty"])
 @pytest.mark.parametrize("checkpoint_mode", [None, False, True], ids=["plain", "non-reentrant", "reentrant"])
 @pytest.mark.parametrize("on_input", [False, True])

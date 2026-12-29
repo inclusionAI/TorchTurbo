@@ -64,9 +64,20 @@ requires_npu = pytest.mark.skipif(not is_npu_available(), reason="NPU is unavail
     pytest.param((NpuRuntime, OpPolicy.AUTO), marks=requires_npu, id="npu-auto"),
 ])
 @pytest.mark.parametrize(("topk", "num_tokens"), [(1, 3), (2, 3), (2, 0)], ids=["top1", "top2", "empty"])
-@pytest.mark.parametrize("dispatcher_type", ["alltoall", "flex"])
-def test_dispatch_preserves_selected_experts_and_router_gradients(dispatch_device, dispatcher_type, topk, num_tokens):
-    config = MoEConfig(num_moe_experts=4, moe_router_topk=topk, moe_token_dispatcher_type=dispatcher_type)
+@pytest.mark.parametrize(("dispatcher_type", "moe_apply_probs_on_unpermute"), [
+    ("alltoall", False),
+    ("alltoall", True),
+    # Weighted unpermute keeps router weights off the HybridEP transport,
+    # which plain (non-MoonEP) flex does not support.
+    ("flex", False),
+], ids=["alltoall-weight-in-experts", "alltoall-apply-probs-on-unpermute", "flex-weight-in-experts"])
+def test_dispatch_preserves_selected_experts_and_router_gradients(
+    dispatch_device, dispatcher_type, topk, num_tokens, moe_apply_probs_on_unpermute,
+):
+    config = MoEConfig(
+        num_moe_experts=4, moe_router_topk=topk, moe_token_dispatcher_type=dispatcher_type,
+        moe_apply_probs_on_unpermute=moe_apply_probs_on_unpermute,
+    )
     dispatcher_cls = (
         dispatch_module.MoEAlltoAllTokenDispatcher if dispatcher_type == "alltoall"
         else dispatch_module.MoEFlexTokenDispatcher
@@ -88,7 +99,14 @@ def test_dispatch_preserves_selected_experts_and_router_gradients(dispatch_devic
     h, p = dispatcher.token_dispatch(h, p)
     h, counts, p = dispatcher.dispatch_postprocess(h, p)
     torch.testing.assert_close(counts.cpu(), torch.bincount(ids.cpu().flatten(), minlength=4))
-    y = dispatcher.token_combine(dispatcher.combine_preprocess((h * p[:, None]).to(x.dtype)))
+    if moe_apply_probs_on_unpermute:
+        # Probs never join the transport; experts run unweighted and the
+        # weighted unpermute restores the router-weighted combination.
+        assert p is None
+        expert_output = h.to(x.dtype)
+    else:
+        expert_output = (h * p[:, None]).to(x.dtype)
+    y = dispatcher.token_combine(dispatcher.combine_preprocess(expert_output))
     y = dispatcher.combine_postprocess(y)
 
     ref_x = x.detach().clone().requires_grad_()

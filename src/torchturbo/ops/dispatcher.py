@@ -800,11 +800,14 @@ class OpDispatcher:
                 the source-token count in row_indices and feature width in
                 permutation.tokens. The caller restores any batch/sequence
                 dimensions separately.
-            probs: Optional dense merging weights of shape
-                [num_tokens, num_experts] on the feature device. Expert IDs
-                select the weight for each contribution. Omit when expert
-                computation has already applied routing weights; None means
-                sum the contributions without additional weighting.
+            probs: Optional merging weights on the feature device. Either
+                slot-order [num_tokens, topk] weights paired with the
+                expert_indices slots one for one, or dense
+                [num_tokens, num_experts] weights, where expert IDs select
+                the weight for each contribution; pass the slot-order form
+                when topk equals num_experts. Omit when expert computation
+                has already applied routing weights; None means sum the
+                contributions without additional weighting.
             impl: Optional explicit implementation name, selected independently
                 of the permutation implementation. When omitted, use the
                 configured operator override or dispatch policy.
@@ -877,7 +880,7 @@ class OpDispatcher:
         self,
         hidden_states: torch.Tensor,
         routing_map: torch.Tensor | None,
-        probs: torch.Tensor,
+        probs: torch.Tensor | None,
         ep_group: dist.ProcessGroup,
         num_local_experts: int,
         router_topk: int,
@@ -898,7 +901,9 @@ class OpDispatcher:
                 row holds exactly router_topk valid expert IDs.
             probs: Full [num_tokens, num_experts] weights for a boolean mask or
                 separate expert_indices. An integer routing_map takes matching
-                [num_tokens, router_topk] weights in route-slot order.
+                [num_tokens, router_topk] weights in route-slot order. None
+                dispatches tokens only; the caller then merges the weights at
+                ``hybrid_ep_combine`` time.
             ep_group: Expert-parallel communication group.
             num_local_experts: Number of local expert slots on each EP rank.
             router_topk: Number of experts selected per token.
@@ -910,6 +915,7 @@ class OpDispatcher:
 
         Returns:
             A tuple ``(dispatched_hidden, dispatched_probs, tokens_per_expert, handle)``.
+            ``dispatched_probs`` is None when probs is None.
         """
         return self._dispatch(
             "hybrid_ep_dispatch",
@@ -928,6 +934,7 @@ class OpDispatcher:
         self,
         hidden_states: torch.Tensor,
         handle: HybridEPHandle,
+        probs: torch.Tensor | None = None,
         *,
         impl: str | None = None,
     ) -> torch.Tensor:
@@ -938,6 +945,11 @@ class OpDispatcher:
         Args:
             hidden_states: Expert output features in local expert order.
             handle: Opaque state returned by ``hybrid_ep_dispatch``.
+            probs: Optional merging weights in the source layout, matching
+                ``moe_unpermutation``: slot-order [num_tokens, router_topk]
+                weights paired with the route slots, or dense
+                [num_tokens, num_experts] weights selected by expert ID. Omit
+                when expert computation has already applied routing weights.
             impl: Optional explicit implementation name.
 
         Returns:
@@ -947,6 +959,7 @@ class OpDispatcher:
             "hybrid_ep_combine",
             hidden_states,
             handle,
+            probs=probs,
             impl=impl,
         )
 

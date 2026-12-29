@@ -31,18 +31,20 @@ class TorchHybridEPDispatch(OpImpl):
         self,
         hidden_states: torch.Tensor,
         routing_map: torch.Tensor | None,
-        probs: torch.Tensor,
+        probs: torch.Tensor | None,
         ep_group: dist.ProcessGroup,
         num_local_experts: int,
         router_topk: int,
         dtoh_stream: object,
         *,
         expert_indices: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, HybridEPHandle]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, HybridEPHandle]:
         """Permute tokens, exchange across EP, and sort by local expert.
 
         Routes are clean top-k by contract: every row holds exactly
         ``router_topk`` valid expert IDs and contributes one packed row each.
+        With ``probs=None`` only tokens travel; the caller merges the routing
+        weights at combine time.
         """
         ep_size = dist.get_world_size(ep_group)
         num_experts = ep_size * num_local_experts
@@ -51,7 +53,8 @@ class TorchHybridEPDispatch(OpImpl):
             if routing_map.shape != (num_tokens, num_experts):
                 raise ValueError("Routing mask must have shape [num_tokens, num_experts].")
             if expert_indices is None:
-                expert_indices = routing_map.to(probs.dtype).topk(router_topk, dim=-1).indices
+                selection_dtype = probs.dtype if probs is not None else torch.float32
+                expert_indices = routing_map.to(selection_dtype).topk(router_topk, dim=-1).indices
         elif routing_map is not None:
             expert_indices = routing_map
 
@@ -59,10 +62,11 @@ class TorchHybridEPDispatch(OpImpl):
             raise ValueError("Expert indices must have shape [num_tokens, router_topk].")
         # Expert IDs keep their dtype; index ops widen them where int64 is required.
         if routing_map is None or routing_map.dtype == torch.bool:
-            if probs.shape != (num_tokens, num_experts):
-                raise ValueError("Dense probabilities must have shape [num_tokens, num_experts].")
-            probs = probs.gather(1, expert_indices.clamp_min(0))
-        elif probs.shape != expert_indices.shape:
+            if probs is not None:
+                if probs.shape != (num_tokens, num_experts):
+                    raise ValueError("Dense probabilities must have shape [num_tokens, num_experts].")
+                probs = probs.gather(1, expert_indices.clamp_min(0))
+        elif probs is not None and probs.shape != expert_indices.shape:
             raise ValueError("Compact route IDs and probabilities must have the same shape.")
 
         ids = expert_indices.flatten()
@@ -157,9 +161,11 @@ class TorchHybridEPDispatch(OpImpl):
         dispatched_hidden = all_to_all(
             ep_group, permutation.tokens, output_splits, input_splits,
         )
-        dispatched_probs = all_to_all(
-            ep_group, permutation.probs, output_splits, input_splits,
-        )
+        dispatched_probs = None
+        if probs is not None:
+            dispatched_probs = all_to_all(
+                ep_group, permutation.probs, output_splits, input_splits,
+            )
         restore_output_by_local_experts = None
         if ep_size > 1 and num_local_experts > 1:
             chunk_indices = torch.arange(
@@ -216,6 +222,7 @@ class TorchHybridEPCombine(OpImpl):
         self,
         hidden_states: torch.Tensor,
         handle: HybridEPHandle,
+        probs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Restore chunk order, return across EP, and unpermute to source rows."""
         if handle.restore_output_by_local_experts is not None:
@@ -234,4 +241,4 @@ class TorchHybridEPCombine(OpImpl):
         unpermute = self._unpermute
         if combined.shape[0] != handle.expert_indices.numel():
             unpermute = TorchHybridEPCombine._unpermute
-        return unpermute(permutation, handle.restore_shape)
+        return unpermute(permutation, handle.restore_shape, probs=probs)

@@ -30,6 +30,9 @@ def _replace_llada2_moe_only(
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
         ),
+        moe_apply_probs_on_unpermute=(
+            engine_config.moe.apply_probs_on_unpermute
+        ),
         moe_router_score_function="sigmoid",
         # LLaDA2.1-mini uses topk=8 and group_topk=4, so the MoE layer's
         # topk // group_topk rule matches the native gate's top-2 group scores.

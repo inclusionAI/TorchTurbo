@@ -38,6 +38,9 @@ def _replace_qwen4_moe(
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
         ),
+        moe_apply_probs_on_unpermute=(
+            engine_config.moe.apply_probs_on_unpermute
+        ),
     )
     moe_layer = MoELayer(
         config=MoEConfig(**moe_config_kwargs),

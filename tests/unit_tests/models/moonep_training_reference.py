@@ -16,7 +16,7 @@ from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
 from torchturbo.runtime import DeviceRuntime
 
 
-def _training_layers(mesh, runtime, checkpoint, reentrant):
+def _training_layers(mesh, runtime, checkpoint, reentrant, moe_apply_probs_on_unpermute=False):
     group = mesh["ep"].get_group()
     edp_mesh = mesh["edp"]
     rank, size = dist.get_rank(group), dist.get_world_size(group)
@@ -27,7 +27,10 @@ def _training_layers(mesh, runtime, checkpoint, reentrant):
         gated_linear_unit=True, activation_func=torch.nn.functional.silu,
     )
     reference = MoELayer(config, group).to(runtime.device)
-    moon_config = replace(config, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True)
+    moon_config = replace(
+        config, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        moe_apply_probs_on_unpermute=moe_apply_probs_on_unpermute,
+    )
     moon = MoELayer(moon_config, group).to(runtime.device)
     with torch.no_grad():
         for parameter in reference.experts.parameters():
@@ -114,9 +117,10 @@ def _check_training_step(moon, reference, mesh, microbatches):
 
 def check_joint_backward(
     mesh: DeviceMesh, runtime: DeviceRuntime, *, checkpoint: str | None = None, reentrant: bool = False,
+    moe_apply_probs_on_unpermute: bool = False,
 ) -> None:
     """Two outstanding forwards, with different owners, backpropagate through their own routes."""
-    moon, reference = _training_layers(mesh, runtime, checkpoint, reentrant)
+    moon, reference = _training_layers(mesh, runtime, checkpoint, reentrant, moe_apply_probs_on_unpermute)
     first = _forward_microbatch(moon, reference, mesh, [[1, 1, 1], [1, 1, 1, 1]])
     second = _forward_microbatch(moon, reference, mesh, [[], [-1, -1, -1, -1]])
 

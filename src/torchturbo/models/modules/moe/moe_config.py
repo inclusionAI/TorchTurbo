@@ -65,6 +65,9 @@ class MoEConfig:
     moe_virtual_expert_load_balance: bool = False
     """Apply probabilities to expert inputs instead of activations before FC2."""
     moe_apply_probs_on_input: bool = False
+    """Keep router probabilities on the source rank and weight expert outputs at
+    unpermute time instead of permuting and dispatching them with the tokens."""
+    moe_apply_probs_on_unpermute: bool = False
     """Per-layer swiglu limit for clamping gate/up values in SwiGLU activation."""
     moe_swiglu_limit: Optional[List[float]] = None
     """Cap the activated gate, min(act(gate), limit), instead of the gate
@@ -93,6 +96,20 @@ class MoEConfig:
             )
         if self.moe_virtual_expert_load_balance and self.expert_model_parallel_size < 2:
             raise ValueError("Virtual expert load balancing requires EP >= 2.")
+        if self.moe_apply_probs_on_unpermute and self.moe_apply_probs_on_input:
+            raise ValueError(
+                "moe_apply_probs_on_unpermute and moe_apply_probs_on_input are "
+                "mutually exclusive."
+            )
+        if (
+            self.moe_apply_probs_on_unpermute
+            and self.num_moe_experts is not None
+            and self.num_moe_experts <= self.moe_router_topk
+        ):
+            raise ValueError(
+                "moe_apply_probs_on_unpermute requires num_moe_experts > "
+                "moe_router_topk."
+            )
         if (
             self.moe_router_enable_expert_bias
             and self.moe_router_score_function == "softmax"

@@ -188,6 +188,7 @@ class TorchTurboArgs:
     moe_z_loss_coeff: float = 0.0
     moe_token_dispatcher: str | None = None
     moe_virtual_expert_load_balance: bool | None = None
+    moe_apply_probs_on_unpermute: bool | None = None
     mtp_log_loss: bool = False
     mtp_detach_heads: bool = False
     enable_dspark: bool = True
@@ -571,6 +572,15 @@ _TURBO_ARG_SPECS: tuple[TurboArgSpec, ...] = (
         help="Enable virtual-expert load balancing under the flex dispatcher.",
     ),
     TurboArgSpec(
+        name="moe_apply_probs_on_unpermute",
+        args_name="moe_apply_probs_on_unpermute",
+        cli_name="--tt_moe_apply_probs_on_unpermute",
+        config_path="moe.apply_probs_on_unpermute",
+        type=string_to_bool,
+        metavar="BOOL",
+        help="Merge router probabilities at unpermute time instead of dispatching them.",
+    ),
+    TurboArgSpec(
         name="moe_aux_loss_coeff",
         args_name="moe_aux_loss_coeff",
         cli_name="--tt_moe_aux_loss_coeff",
@@ -888,6 +898,7 @@ def parse_torchturbo_args(argv: list[str]) -> tuple[TorchTurboArgs, list[str]]:
             args.moe_z_loss_coeff,
             args.moe_token_dispatcher,
             args.moe_virtual_expert_load_balance,
+            args.moe_apply_probs_on_unpermute,
             args.mtp_log_loss,
             args.enable_dspark,
             args.dspark_loss_scaling_factor,

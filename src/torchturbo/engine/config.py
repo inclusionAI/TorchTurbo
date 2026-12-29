@@ -537,6 +537,9 @@ class MoEConfig:
     """Expert token dispatcher type: alltoall or flex."""
     virtual_expert_load_balance: bool = False
     """Replicate hot experts across EP ranks under the flex dispatcher."""
+    apply_probs_on_unpermute: bool = False
+    """Keep router probabilities on the source rank and weight expert outputs
+    at unpermute time instead of dispatching them with the tokens."""
 
     mega_moe: MegaMoEConfig = field(default_factory=MegaMoEConfig)
 
@@ -552,6 +555,14 @@ class MoEConfig:
         else:
             self.virtual_expert_load_balance = bool(
                 self.virtual_expert_load_balance
+            )
+        if isinstance(self.apply_probs_on_unpermute, str):
+            self.apply_probs_on_unpermute = string_to_bool(
+                self.apply_probs_on_unpermute
+            )
+        else:
+            self.apply_probs_on_unpermute = bool(
+                self.apply_probs_on_unpermute
             )
         self.mega_moe.validate_dispatcher(self.token_dispatcher, self.virtual_expert_load_balance)
         if self.token_dispatcher not in ("alltoall", "flex"):
@@ -1433,6 +1444,9 @@ def _build_moe_config(fields: Mapping[str, Any]) -> MoEConfig:
         token_dispatcher=moe_d.get("token_dispatcher", "alltoall"),
         virtual_expert_load_balance=string_to_bool(
             moe_d.get("virtual_expert_load_balance", False)
+        ),
+        apply_probs_on_unpermute=string_to_bool(
+            moe_d.get("apply_probs_on_unpermute", False)
         ),
     )
 

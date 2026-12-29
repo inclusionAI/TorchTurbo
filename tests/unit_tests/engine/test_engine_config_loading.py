@@ -177,16 +177,29 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
 
 
 def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
-    yaml_config = _engine_config("moe:\n  token_dispatcher: flex\n  virtual_expert_load_balance: true\n")
+    yaml_config = _engine_config(
+        "moe:\n"
+        "  token_dispatcher: flex\n"
+        "  virtual_expert_load_balance: true\n"
+        "  apply_probs_on_unpermute: true\n"
+    )
     file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]
 
     from_file = _build_from_argv(file_args).moe
-    assert (from_file.token_dispatcher, from_file.virtual_expert_load_balance) == ("flex", True)
+    assert (
+        from_file.token_dispatcher, from_file.virtual_expert_load_balance,
+        from_file.apply_probs_on_unpermute,
+    ) == ("flex", True, True)
 
     overridden = _build_from_argv([
-        *file_args, "--tt_moe_token_dispatcher", "alltoall", "--tt_moe_virtual_expert_load_balance", "false",
+        *file_args, "--tt_moe_token_dispatcher", "alltoall",
+        "--tt_moe_virtual_expert_load_balance", "false",
+        "--tt_moe_apply_probs_on_unpermute", "false",
     ]).moe
-    assert (overridden.token_dispatcher, overridden.virtual_expert_load_balance) == ("alltoall", False)
+    assert (
+        overridden.token_dispatcher, overridden.virtual_expert_load_balance,
+        overridden.apply_probs_on_unpermute,
+    ) == ("alltoall", False, False)
 
 
 def test_environment_selects_plain_flex(monkeypatch):

@@ -23,6 +23,9 @@ class QWen3MoeLayerWrapper(MoELayer):
             moe_virtual_expert_load_balance=(
                 engine_config.moe.virtual_expert_load_balance
             ),
+            moe_apply_probs_on_unpermute=(
+                engine_config.moe.apply_probs_on_unpermute
+            ),
             moe_router_pre_softmax=not hf_config.norm_topk_prob,
         )
         moe_config = MoEConfig(**qwen3_config_kwargs)

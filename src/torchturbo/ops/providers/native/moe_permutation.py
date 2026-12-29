@@ -66,7 +66,11 @@ class TorchMoEMaskUnpermutation(OpImpl):
         slots = invert_permutation(packed_rows)[:values.shape[0]]
         source_rows = slots // permutation.expert_indices.shape[1]
         if probs is not None:
-            selected_probs = probs.gather(1, permutation.expert_indices).flatten()
+            if probs.shape == permutation.expert_indices.shape:
+                # Slot-order weights paired with the expert_indices slots.
+                selected_probs = probs.flatten()
+            else:
+                selected_probs = probs.gather(1, permutation.expert_indices).flatten()
             values = values * selected_probs.index_select(0, slots).unsqueeze(-1)
         output = values.new_zeros(restore_shape)
         if torch.are_deterministic_algorithms_enabled():

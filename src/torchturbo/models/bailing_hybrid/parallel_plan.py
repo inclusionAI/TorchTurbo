@@ -48,6 +48,9 @@ def _replace_moe_only(
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
         ),
+        moe_apply_probs_on_unpermute=(
+            engine_config.moe.apply_probs_on_unpermute
+        ),
         moe_swiglu_limit=getattr(hf_config, "expert_swiglu_limit_list", None),
         # Match BailingMoeV3MLP, which computes min(silu(gate), limit).
         moe_swiglu_clamp_gate_after_activation=True,

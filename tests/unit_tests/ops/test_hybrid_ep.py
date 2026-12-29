@@ -69,6 +69,39 @@ def test_route_histogram_counts_valid_routes(dispatcher, ids_dtype):
         torch.testing.assert_close(counts, reference)
 
 
+@pytest.mark.parametrize("route_format", ["mask", "cached_ids", "compact"])
+def test_hybrid_ep_can_merge_router_weights_on_unpermute(dispatcher, route_format):
+    """Dispatching without probs skips weight transport; combine applies them."""
+    tokens = torch.tensor([[2.], [5.], [7.]], requires_grad=True)
+    ids = torch.tensor([[2, 0], [1, 2], [0, 1]], dtype=torch.int32)
+    mask = torch.tensor([[True, False, True], [False, True, True], [True, True, False]])
+    dense = torch.tensor([[0.5, 9., 0.], [1., 2., 3.], [4., 0.25, 6.]], requires_grad=True)
+    if route_format == "compact":
+        routes, cached_ids = ids, None
+        slots = ids.long()
+    elif route_format == "cached_ids":
+        routes, cached_ids = mask, ids
+        slots = ids.long()
+    else:
+        routes, cached_ids = mask, None
+        slots = mask.float().topk(2, dim=-1).indices
+    packed, weights, counts, handle = dispatcher.hybrid_ep_dispatch(
+        tokens, routes, None, dist.group.WORLD, 3, 2,
+        expert_indices=cached_ids, dtoh_stream=dispatcher.device_runtime.new_stream(),
+    )
+    assert weights is None
+    torch.testing.assert_close(packed.flatten(), torch.tensor([2., 7., 5., 7., 2., 5.]))
+
+    # Experts stay unweighted: each expert only scales its input by id plus one.
+    gains = torch.tensor([1., 1., 2., 2., 3., 3.])
+    gates = dense.gather(1, slots)
+    output = dispatcher.hybrid_ep_combine(packed * gains[:, None], handle, probs=gates)
+    torch.testing.assert_close(output, torch.tensor([[1.], [65.], [31.5]]))
+    output.sum().backward()
+    torch.testing.assert_close(tokens.grad, torch.tensor([[0.5], [13.], [4.5]]))
+    torch.testing.assert_close(dense.grad, torch.tensor([[2., 0., 6.], [0., 10., 15.], [7., 14., 0.]]))
+
+
 def _check_dispatch(rank, rendezvous):
     torch.set_num_threads(1)
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
