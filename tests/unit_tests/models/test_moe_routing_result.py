@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from torchturbo.engine.config import MegaMoEConfig
+from torchturbo.engine.config import MegaKernelConfig
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.experts import GroupedMLP, MegaMoeGMM
 from torchturbo.models.modules.moe.moe_layer import MoELayer
@@ -68,7 +68,7 @@ def test_mega_moe_compact_router_preserves_training_outputs(score_function: str,
         moe_z_loss_coeff=0.01, params_dtype=torch.float32,
     )
     reference = TopKRouter(config, layer_number=0)
-    router = TopKRouter(replace(config, mega_moe=MegaMoEConfig(enable=True)), layer_number=0)
+    router = TopKRouter(replace(config, moe_mega_kernel=MegaKernelConfig(enable=True)), layer_number=0)
     router.load_state_dict(reference.state_dict())
     hidden = torch.randn(3, 2, 16, requires_grad=True)
     input_ids = torch.arange(6).view(3, 2)
@@ -99,7 +99,7 @@ def test_megakernel_uses_model_router_once(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     config = MoEConfig(hidden_size=4, moe_ffn_hidden_size=4, num_moe_experts=8, moe_router_topk=2,
                        gated_linear_unit=True, activation_func=torch.nn.functional.silu, params_dtype=torch.float32)
-    config.mega_moe.enable = True
+    config.moe_mega_kernel.enable = True
     group = object()
     layer = MoELayer(config, group)
 
@@ -119,7 +119,7 @@ def test_megakernel_uses_model_router_once(monkeypatch):
     observed_shapes = []
     layer.router.register_forward_hook(lambda module, args, result: observed_shapes.append(result[0].shape))
 
-    reference = TopKRouter(replace(config, mega_moe=MegaMoEConfig()))
+    reference = TopKRouter(replace(config, moe_mega_kernel=MegaKernelConfig()))
     reference.load_state_dict(layer.router.state_dict())
     dense, _, _, logits = reference(hidden)
     ids = logits.reshape(-1, config.num_moe_experts).topk(config.moe_router_topk, dim=-1).indices
@@ -144,7 +144,7 @@ def test_mega_moe_selects_grouped_subclass_without_changing_parameters(monkeypat
     )
     group = object()
     native = MoELayer(config, group)
-    fused = MoELayer(replace(config, mega_moe=MegaMoEConfig(enable=True)), group, use_te=True)
+    fused = MoELayer(replace(config, moe_mega_kernel=MegaKernelConfig(enable=True)), group, use_te=True)
     assert type(native.experts) is GroupedMLP
     assert type(fused.experts) is MegaMoeGMM
     assert not fused.experts.use_te

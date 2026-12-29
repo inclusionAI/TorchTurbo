@@ -884,20 +884,20 @@ def test_hot_replica_token_bound(tmp_path, bound, swift_args, expected):
     path = tmp_path / "mega.yaml"
     path.write_text(
         "engine_config:\n  parallel_plan: {sp_size: 4}\n"
-        "  moe:\n    mega_moe:\n      enable: true\n"
+        "  moe:\n    mega_kernel:\n      enable: true\n"
         "      expert_balance: hot_replica\n"
         f"      max_tokens_per_rank: {bound}\n"
     )
     _set_tt(config_path=str(path))
     args = _base_args(per_device_train_batch_size=2, **swift_args)
     config = build_config_from_swift_args(args)
-    assert config.moe.mega_moe.max_tokens_per_rank == expected
+    assert config.moe.mega_kernel.max_tokens_per_rank == expected
 
 
 def test_mega_moe_does_not_infer_without_expert_balance(tmp_path):
     path = tmp_path / "mega.yaml"
-    path.write_text("engine_config:\n  moe: {mega_moe: {enable: true}}\n")
+    path.write_text("engine_config:\n  moe: {mega_kernel: {enable: true}}\n")
     _set_tt(config_path=str(path))
     config = build_config_from_swift_args(_base_args(max_length=65))
-    assert config.moe.mega_moe.expert_balance is None
-    assert config.moe.mega_moe.max_tokens_per_rank is None
+    assert config.moe.mega_kernel.expert_balance is None
+    assert config.moe.mega_kernel.max_tokens_per_rank is None

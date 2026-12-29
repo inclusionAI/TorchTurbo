@@ -22,20 +22,16 @@ def _replace_qwen3_5_moe_only(
         return original_module
 
     ep_group = ep_info["ep_group"]
-    ep_size = ep_info["ep_size"]
 
     text_config = hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
     moe_config_kwargs = get_base_moe_config(
-        hf_config=text_config,
-        ep_size=ep_size,
+        runtime_moe_config=engine_config.moe,
+        hidden_size=text_config.hidden_size,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        moe_ffn_hidden_size=text_config.moe_intermediate_size,
         num_moe_experts=text_config.num_experts,
-        moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
-        moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
-        mega_moe=engine_config.moe.mega_moe,
-        moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
-        moe_virtual_expert_load_balance=(
-            engine_config.moe.virtual_expert_load_balance
-        ),
+        moe_router_topk=text_config.num_experts_per_tok,
     )
     moe_config = MoEConfig(**moe_config_kwargs)
 

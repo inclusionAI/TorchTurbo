@@ -1,6 +1,7 @@
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from ...parallel import FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec
 from ..modules.moe.config_converter import get_base_moe_config
@@ -50,7 +51,6 @@ def _replace_moe_only(
         return original_module
 
     ep_group = ep_info["ep_group"]
-    ep_size = ep_info["ep_size"]
 
     swiglu_limit = getattr(hf_config, "swiglu_limit", 0.0)
     num_mtp_layers = (
@@ -61,17 +61,14 @@ def _replace_moe_only(
     num_layers = getattr(hf_config, "num_hidden_layers", 0) + num_mtp_layers
     moe_swiglu_limit = [swiglu_limit] * num_layers if swiglu_limit else None
     dsv4_config_kwargs = get_base_moe_config(
-        hf_config=hf_config,
-        ep_size=ep_size,
+        runtime_moe_config=engine_config.moe,
+        hidden_size=hf_config.hidden_size,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        moe_ffn_hidden_size=hf_config.moe_intermediate_size,
         num_moe_experts=hf_config.n_routed_experts,
+        moe_router_topk=hf_config.num_experts_per_tok,
         params_dtype=_dtype_from_config(hf_config),
-        moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
-        moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
-        mega_moe=engine_config.moe.mega_moe,
-        moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
-        moe_virtual_expert_load_balance=(
-            engine_config.moe.virtual_expert_load_balance
-        ),
         moe_router_topk_scaling_factor=hf_config.routed_scaling_factor,
         moe_router_score_function=hf_config.scoring_func,
         moe_router_pre_softmax=True,

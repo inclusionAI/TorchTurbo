@@ -84,22 +84,27 @@ def test_model_adapters_forward_flex_settings(monkeypatch, virtual):
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
     engine_config = EngineConfig.from_dict({
-        "moe": {"token_dispatcher": "flex", "virtual_expert_load_balance": virtual},
+        "moe": {
+            "token_dispatcher": "flex",
+            "virtual_expert_load_balance": virtual,
+            "apply_probs_on_unpermute": True,
+        },
     })
     for name, config, replace, _ in _adapter_cases():
         layer = replace(
             _original_block(name, config), hf_config=config, sp_info={"sp_group": None},
             ep_info={"ep_size": 2, "ep_group": None}, engine_config=engine_config,
         )
-        assert layer.config.moe_token_dispatcher_type == "flex", name
+        assert layer.config.moe_token_dispatcher == "flex", name
         assert layer.config.moe_virtual_expert_load_balance is virtual, name
+        assert layer.config.moe_apply_probs_on_unpermute is True, name
 
 
 def test_model_adapters_select_mega_moe_without_dispatcher(monkeypatch):
     monkeypatch.setattr(runtime_module, "_SELECTED_RUNTIME", CpuRuntime())
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
-    engine_config = EngineConfig.from_dict({"moe": {"mega_moe": {"enable": True}}})
+    engine_config = EngineConfig.from_dict({"moe": {"mega_kernel": {"enable": True}}})
     group = object()
     for name, config, replace, _ in _adapter_cases():
         layer = replace(

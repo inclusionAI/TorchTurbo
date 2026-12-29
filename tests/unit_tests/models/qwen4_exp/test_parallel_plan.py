@@ -27,7 +27,7 @@ def test_mega_moe_preserves_shared_expert_and_gate(monkeypatch):
     spec = get_parallel_plan().plan["model.language_model.layers.*.mlp"]
     layer = spec.replace_module(
         original, config, {"sp_group": None}, {"ep_group": object(), "ep_size": 2},
-        EngineConfig.from_dict({"moe": {"mega_moe": {"enable": True}}}),
+        EngineConfig.from_dict({"moe": {"mega_kernel": {"enable": True}}}),
     )
     assert isinstance(layer.experts, MegaMoeGMM)
     assert layer.shared_expert is original.shared_expert

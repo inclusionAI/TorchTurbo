@@ -36,7 +36,7 @@ def _check_moe(
     torch.manual_seed(930 + dist.get_rank(ep_group))
     config = MoEConfig(
         hidden_size=8, num_moe_experts=ep_size * 2,
-        expert_model_parallel_size=ep_size, moe_ffn_hidden_size=4,
+        moe_ffn_hidden_size=4,
         gated_linear_unit=True, activation_func=torch.nn.functional.silu,
         moe_router_topk=1 if on_input else 2,
         moe_router_score_function="sigmoid" if on_input else "softmax",

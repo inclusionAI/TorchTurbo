@@ -35,13 +35,67 @@ def test_hybrid_ep_matches_weighted_experts(dispatcher, route_format):
         expert_indices=ids if route_format == "cached_ids" else None,
         dtoh_stream=dispatcher.device_runtime.new_stream(),
     )
-    torch.testing.assert_close(counts, torch.tensor([2, 2, 2]))
+    # Counts keep the expert-ids dtype (int32 here, int64 for the mask route).
+    torch.testing.assert_close(counts, torch.tensor([2, 2, 2], dtype=counts.dtype))
     torch.testing.assert_close(packed.flatten(), torch.tensor([2., 7., 5., 7., 2., 5.]))
     torch.testing.assert_close(weights, torch.tensor([0.5, 4., 2., 0.25, 0., 3.]))
 
     # Expert 0 returns x, expert 1 returns 2*x, and expert 2 returns 3*x.
     gains = torch.tensor([1., 2., 3.]).repeat_interleave(counts)
     output = dispatcher.hybrid_ep_combine(packed * (weights * gains)[:, None], handle)
+    torch.testing.assert_close(output, torch.tensor([[1.], [65.], [31.5]]))
+    output.sum().backward()
+    torch.testing.assert_close(tokens.grad, torch.tensor([[0.5], [13.], [4.5]]))
+    torch.testing.assert_close(dense.grad, torch.tensor([[2., 0., 6.], [0., 10., 15.], [7., 14., 0.]]))
+
+
+@pytest.mark.parametrize("ids_dtype", [torch.int64, torch.int32])
+def test_route_histogram_counts_valid_routes(dispatcher, ids_dtype):
+    impl = dispatcher.get_impl("hybrid_ep_dispatch", impl="torch_hybrid_ep_dispatch")
+    torch.manual_seed(0)
+    num_experts = 6
+    for length in (0, 1, 17, 1024):
+        ids = torch.randint(0, num_experts, (length,), dtype=torch.int64)
+        if length:
+            ids[::3] = -1
+        ids = ids.to(ids_dtype)
+        counts = impl._route_histogram(ids, num_experts)
+        # Counts follow the ids dtype; invalid (-1) routes are ignored.
+        assert counts.dtype == ids_dtype
+        valid = ids[ids >= 0]
+        reference = ids.new_zeros(num_experts)
+        if valid.numel():
+            reference = torch.bincount(valid, minlength=num_experts).to(ids_dtype)
+        torch.testing.assert_close(counts, reference)
+
+
+@pytest.mark.parametrize("route_format", ["mask", "cached_ids", "compact"])
+def test_hybrid_ep_can_merge_router_weights_on_unpermute(dispatcher, route_format):
+    """Dispatching without probs skips weight transport; combine applies them."""
+    tokens = torch.tensor([[2.], [5.], [7.]], requires_grad=True)
+    ids = torch.tensor([[2, 0], [1, 2], [0, 1]], dtype=torch.int32)
+    mask = torch.tensor([[True, False, True], [False, True, True], [True, True, False]])
+    dense = torch.tensor([[0.5, 9., 0.], [1., 2., 3.], [4., 0.25, 6.]], requires_grad=True)
+    if route_format == "compact":
+        routes, cached_ids = ids, None
+        slots = ids.long()
+    elif route_format == "cached_ids":
+        routes, cached_ids = mask, ids
+        slots = ids.long()
+    else:
+        routes, cached_ids = mask, None
+        slots = mask.float().topk(2, dim=-1).indices
+    packed, weights, counts, handle = dispatcher.hybrid_ep_dispatch(
+        tokens, routes, None, dist.group.WORLD, 3, 2,
+        expert_indices=cached_ids, dtoh_stream=dispatcher.device_runtime.new_stream(),
+    )
+    assert weights is None
+    torch.testing.assert_close(packed.flatten(), torch.tensor([2., 7., 5., 7., 2., 5.]))
+
+    # Experts stay unweighted: each expert only scales its input by id plus one.
+    gains = torch.tensor([1., 1., 2., 2., 3., 3.])
+    gates = dense.gather(1, slots)
+    output = dispatcher.hybrid_ep_combine(packed * gains[:, None], handle, probs=gates)
     torch.testing.assert_close(output, torch.tensor([[1.], [65.], [31.5]]))
     output.sum().backward()
     torch.testing.assert_close(tokens.grad, torch.tensor([[0.5], [13.], [4.5]]))

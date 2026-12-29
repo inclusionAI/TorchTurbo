@@ -13,7 +13,7 @@ from typing import Callable, List, Optional
 import torch
 import torch.nn.functional as F
 
-from torchturbo.engine.config import MegaMoEConfig
+from torchturbo.engine.config import MegaKernelConfig
 
 
 def init_method_normal(sigma):
@@ -28,8 +28,6 @@ class MoEConfig:
     gated_linear_unit: bool = False
     activation_func: Callable = F.gelu
     num_moe_experts: Optional[int] = None
-    # expert parallel
-    expert_model_parallel_size: int = 1
     # training
     params_dtype: torch.dtype = torch.float32
     # initilization
@@ -60,11 +58,14 @@ class MoEConfig:
     moe_router_dtype: Optional[str] = None
     moe_router_enable_expert_bias: bool = False
     """The type of token dispatcher to use."""
-    moe_token_dispatcher_type: str = "alltoall"
+    moe_token_dispatcher: str = "alltoall"
     """Replicate hot experts across EP ranks under the flex token dispatcher."""
     moe_virtual_expert_load_balance: bool = False
     """Apply probabilities to expert inputs instead of activations before FC2."""
     moe_apply_probs_on_input: bool = False
+    """Keep router probabilities on the source rank and weight expert outputs at
+    unpermute time instead of permuting and dispatching them with the tokens."""
+    moe_apply_probs_on_unpermute: bool = False
     """Per-layer swiglu limit for clamping gate/up values in SwiGLU activation."""
     moe_swiglu_limit: Optional[List[float]] = None
     """Cap the activated gate, min(act(gate), limit), instead of the gate
@@ -74,25 +75,37 @@ class MoEConfig:
     num_hash_layers: int = 0
     """Vocabulary size for token-id hash routing table."""
     vocab_size: int = 0
-    mega_moe: MegaMoEConfig = field(default_factory=MegaMoEConfig)
+    moe_mega_kernel: MegaKernelConfig = field(default_factory=MegaKernelConfig)
 
     def __post_init__(self):
         if self.init_method is None:
             self.init_method = init_method_normal(self.init_method_std)
-        if self.moe_token_dispatcher_type not in ("alltoall", "flex"):
+        if self.moe_token_dispatcher not in ("alltoall", "flex"):
             raise ValueError(
-                "moe_token_dispatcher_type must be 'alltoall' or 'flex'."
+                "moe_token_dispatcher must be 'alltoall' or 'flex'."
             )
         if (
             self.moe_virtual_expert_load_balance
-            and self.moe_token_dispatcher_type != "flex"
+            and self.moe_token_dispatcher != "flex"
         ):
             raise ValueError(
                 "moe_virtual_expert_load_balance requires "
-                "moe_token_dispatcher_type='flex'."
+                "moe_token_dispatcher='flex'."
             )
-        if self.moe_virtual_expert_load_balance and self.expert_model_parallel_size < 2:
-            raise ValueError("Virtual expert load balancing requires EP >= 2.")
+        if self.moe_apply_probs_on_unpermute and self.moe_apply_probs_on_input:
+            raise ValueError(
+                "moe_apply_probs_on_unpermute and moe_apply_probs_on_input are "
+                "mutually exclusive."
+            )
+        if (
+            self.moe_apply_probs_on_unpermute
+            and self.num_moe_experts is not None
+            and self.num_moe_experts <= self.moe_router_topk
+        ):
+            raise ValueError(
+                "moe_apply_probs_on_unpermute requires num_moe_experts > "
+                "moe_router_topk."
+            )
         if (
             self.moe_router_enable_expert_bias
             and self.moe_router_score_function == "softmax"

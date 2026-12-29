@@ -180,7 +180,13 @@ class TransformerEngineMoEMaskUnpermutation(OpImpl):
         # Treat the selected slots as the compact map's experts. Dense routing
         # probabilities are gathered into the same slot order before the call.
         row_id_map = _compact_mask_map(row_indices)
-        weights = None if probs is None else probs.gather(1, permutation.expert_indices)
+        if probs is None:
+            weights = None
+        elif probs.shape == permutation.expert_indices.shape:
+            # Slot-order weights paired with the expert_indices slots.
+            weights = probs
+        else:
+            weights = probs.gather(1, permutation.expert_indices)
         return moe_unpermute(
             _input_for_probs(permuted_tokens, weights),
             row_id_map,

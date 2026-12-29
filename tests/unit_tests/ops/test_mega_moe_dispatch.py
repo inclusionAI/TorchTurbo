@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from torchturbo.engine.config import MegaMoEConfig
+from torchturbo.engine.config import MegaKernelConfig
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.ops import OpDispatcher, OpPolicy, OpRegistry
@@ -73,7 +73,7 @@ def inputs(group=None, *, mega_moe=None, limit=0.5):
     cfg = MoEConfig(hidden_size=2, moe_ffn_hidden_size=1, num_moe_experts=4,
                     moe_router_topk=2, gated_linear_unit=True, activation_func=torch.nn.functional.silu,
                     moe_swiglu_limit=[limit], moe_swiglu_clamp_gate_after_activation=True,
-                    mega_moe=mega_moe or MegaMoEConfig(enable=True))
+                    moe_mega_kernel=mega_moe or MegaKernelConfig(enable=True))
     x = torch.ones(2, 2, dtype=torch.bfloat16, requires_grad=True)
     ids = torch.tensor([[0, 1], [2, 3]])
     probs = torch.full((2, 2), 0.5, requires_grad=True)
@@ -237,7 +237,7 @@ def test_hot_replica_configures_and_prepares_its_executor(hmc, dispatcher, monke
                         SimpleNamespace(HotReplicaPlanner=planner))
     dispatcher()
     group = object()
-    config = MegaMoEConfig(enable=True, expert_balance="hot_replica", max_tokens_per_rank=bound)
+    config = MegaKernelConfig(enable=True, expert_balance="hot_replica", max_tokens_per_rank=bound)
     layer, x, _ = inputs(group, mega_moe=config)
     assert not hmc
     layer(x)
@@ -255,7 +255,7 @@ def test_hot_replica_configures_and_prepares_its_executor(hmc, dispatcher, monke
     planner.assert_called_once()
     if bound is None:
         logger.warning_rank0_once.assert_called_once()
-        assert "moe.mega_moe.max_tokens_per_rank" in logger.warning_rank0_once.call_args.args[0]
+        assert "moe.mega_kernel.max_tokens_per_rank" in logger.warning_rank0_once.call_args.args[0]
     else:
         logger.warning_rank0_once.assert_not_called()
 

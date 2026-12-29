@@ -76,8 +76,7 @@ def test_flex_router_metadata_and_training_losses(hash_routing, virtual):
     )
     reference = TopKRouter(config, layer_number=0)
     router = TopKRouter(replace(
-        config, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=virtual,
-        expert_model_parallel_size=2 if virtual else 1,
+        config, moe_token_dispatcher="flex", moe_virtual_expert_load_balance=virtual,
     ), layer_number=0)
     router.load_state_dict(reference.state_dict())
     inputs = torch.randn(2, 3, 3, requires_grad=True)

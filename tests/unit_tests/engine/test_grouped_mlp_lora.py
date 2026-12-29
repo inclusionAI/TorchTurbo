@@ -15,8 +15,8 @@ from torchturbo.runtime.cpu import CpuRuntime
 
 def test_grouped_mlp_lora_rejects_virtual_experts():
     config = MoEConfig(
-        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4, expert_model_parallel_size=2,
-        moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4,
+        moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
     )
     experts = GroupedMLP(2, use_te=False, config=config)
     with pytest.raises(ValueError, match="Virtual-expert.*LoRA"):

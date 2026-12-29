@@ -1008,8 +1008,12 @@ def test_grouped_experts_cap_activated_gate_like_checkpoint_mlp(monkeypatch):
     for clamp_gate_after_activation in (True, False):
         moe_config = MoEConfig(
             **get_base_moe_config(
-                text_config,
-                ep_size=1,
+                runtime_moe_config=EngineConfig().moe,
+                hidden_size=text_config.hidden_size,
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
+                moe_ffn_hidden_size=text_config.moe_intermediate_size,
+                moe_router_topk=text_config.num_experts_per_tok,
                 num_moe_experts=2,
                 moe_swiglu_limit=[limit],
                 moe_swiglu_clamp_gate_after_activation=clamp_gate_after_activation,

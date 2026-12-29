@@ -152,12 +152,18 @@ class NpuMoEMaskUnpermutation(OpImpl):
             )
 
         input_dtype = permuted_tokens.dtype
-        weights = probs.gather(1, expert_indices)
+        if probs.shape == expert_indices.shape:
+            # Slot-order weights paired with the expert_indices slots.
+            weights = probs
+        else:
+            weights = probs.gather(1, expert_indices)
         # The kernel accepts FP32 weights with BF16/FP16 tokens and accumulates
         # in FP32 without materializing a promoted copy of the packed features.
-        return npu_moe_token_unpermute(permuted_tokens, inverse, probs=weights).to(
-            input_dtype
-        )
+        # Promote here, the only place weights need it, so callers may keep
+        # them in the router dtype.
+        return npu_moe_token_unpermute(
+            permuted_tokens, inverse, probs=weights.float()
+        ).to(input_dtype)
 
 
 @register_op(

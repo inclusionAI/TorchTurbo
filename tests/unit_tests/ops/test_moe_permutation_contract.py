@@ -61,7 +61,9 @@ def test_native_combine_preserves_small_contributions_and_gradients(
         [[large], [-large], [1], [2], [-large], [large]],
         dtype=dtype, requires_grad=True,
     )
-    probs = torch.full((2, 3), 0.5, requires_grad=True) if weighted else None
+    # The fourth expert column stays unused; the dense width exceeds topk so
+    # the weights are unambiguously selected by expert ID.
+    probs = torch.full((2, 4), 0.5, requires_grad=True) if weighted else None
     # Slots can differ from expert order, while rows and experts stay paired.
     permutation = MoEPermutation(
         packed, None, torch.tensor([[0, 2, 4], [5, 1, 3]], dtype=torch.int32),
@@ -79,7 +81,9 @@ def test_native_combine_preserves_small_contributions_and_gradients(
         )
         if weighted:
             torch.testing.assert_close(
-                probs.grad, torch.tensor([[large, 1, -large], [-large, 2, large]]).float(),
+                probs.grad, torch.tensor(
+                    [[large, 1, -large, 0.], [-large, 2, large, 0.]],
+                ).float(),
             )
     finally:
         torch.use_deterministic_algorithms(previous)

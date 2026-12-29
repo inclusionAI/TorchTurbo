@@ -116,11 +116,15 @@ def test_parse_torchturbo_args_moe_aux_loss():
 
 
 @pytest.mark.parametrize(("flags", "expected"), [
-    pytest.param([], (None, None), id="unset"),
-    pytest.param(["--tt_moe_token_dispatcher", "alltoall"], ("alltoall", None), id="alltoall"),
+    pytest.param([], (None, None, None), id="unset"),
+    pytest.param(["--tt_moe_token_dispatcher", "alltoall"], ("alltoall", None, None), id="alltoall"),
     pytest.param(
         ["--tt_moe_token_dispatcher", "flex", "--tt_moe_virtual_expert_load_balance", "true"],
-        ("flex", True), id="moonep",
+        ("flex", True, None), id="moonep",
+    ),
+    pytest.param(
+        ["--tt_moe_token_dispatcher", "flex", "--tt_moe_apply_probs_on_unpermute", "true"],
+        ("flex", None, True), id="apply-probs-on-unpermute",
     ),
 ])
 def test_parse_moe_dispatcher_flags(flags, expected):
@@ -128,7 +132,11 @@ def test_parse_moe_dispatcher_flags(flags, expected):
 
     args, remaining = parse_torchturbo_args(flags)
     assert remaining == []
-    assert (args.moe_token_dispatcher, args.moe_virtual_expert_load_balance) == expected
+    assert (
+        args.moe_token_dispatcher,
+        args.moe_virtual_expert_load_balance,
+        args.moe_apply_probs_on_unpermute,
+    ) == expected
 
 
 def test_parse_torchturbo_args_moe_z_loss():

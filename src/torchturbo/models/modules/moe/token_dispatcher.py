@@ -27,7 +27,7 @@ class MoETokenDispatcher(ABC):
 
     def __init__(self, config: MoEConfig, ep_group: dist.ProcessGroup) -> None:
         self.config = config
-        self.ep_size = config.expert_model_parallel_size or 1
+        self.ep_size = dist.get_world_size(ep_group)
         self.ep_group = ep_group
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -131,6 +131,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         self.num_global_tokens_per_local_expert: torch.Tensor | None = None
         self.input_splits: torch.Tensor | np.ndarray | None = None
         self.output_splits: torch.Tensor | np.ndarray | None = None
+        self.combine_probs: torch.Tensor | None = None
 
     def preprocess(
         self, routing_map: torch.Tensor | None = None, *, expert_indices: torch.Tensor | None = None,
@@ -184,6 +185,12 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         self.tokens_per_expert = self.preprocess(expert_indices)
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
         self.hidden_shape_before_permute = hidden_states.shape
+        if self.config.moe_apply_probs_on_unpermute:
+            # The weighted unpermute merges the router weights, so the EP
+            # transport carries tokens only; the merge gathers the dense
+            # weights by expert ID per moe_unpermutation's shape contract.
+            self.combine_probs = probs
+            probs = None
         self._maybe_dtoh_and_synchronize("before_permutation_1")
         permutation = ops.moe_permutation(
             hidden_states, routing_map, probs=probs, expert_indices=expert_indices,
@@ -201,9 +208,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         hidden_states = all_to_all(
             self.ep_group, hidden_states, self.output_splits, self.input_splits,
         )
-        probs = all_to_all(
-            self.ep_group, probs, self.output_splits, self.input_splits,
-        )
+        if probs is not None:
+            probs = all_to_all(
+                self.ep_group, probs, self.output_splits, self.input_splits,
+            )
         return hidden_states, probs
 
     def dispatch_postprocess(
@@ -241,12 +249,13 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
     def combine_postprocess(
         self, hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        """Sum already weighted expert outputs and restore source-token order."""
+        """Sum expert outputs, optionally weighting them, and restore source order."""
         permutation = MoEPermutation(
             hidden_states, None, self.permutation_row_indices, self.permutation_expert_indices,
         )
         output = ops.moe_unpermutation(
             permutation, restore_shape=self.hidden_shape_before_permute,
+            probs=self.combine_probs,
         )
         output = output.view(self.hidden_shape)
         self.release_routing_state()
@@ -255,6 +264,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
     def release_routing_state(self) -> None:
         self.permutation_row_indices = self.permutation_expert_indices = None
         self.num_global_tokens_per_local_expert = None
+        self.combine_probs = None
 
     def _maybe_dtoh_and_synchronize(self, point: str) -> None:
         if point == "before_permutation_1":
@@ -352,14 +362,23 @@ class _HybridEPManager(_DispatchManager):
         self.dispatched_probs: torch.Tensor | None = None
         self.tokens_per_expert: torch.Tensor | None = None
         self.handle: HybridEPHandle | None = None
+        # Router weights kept on the source rank for the weighted unpermute.
+        self.combine_probs: torch.Tensor | None = None
 
     def setup_metadata(
         self,
         routing_map: torch.Tensor,
-        probs: torch.Tensor,
+        probs: torch.Tensor | None,
     ) -> None:
         num_tokens = routing_map.shape[0]
-        probs = probs.reshape(num_tokens, self.num_experts)
+        if self.config.moe_apply_probs_on_unpermute:
+            # Weighted unpermuting keeps every probability off the transport;
+            # the comm manager already holds the router weights for the merge.
+            assert probs is None and self.combine_probs is not None, (
+                "moe_apply_probs_on_unpermute must keep probabilities off the transport"
+            )
+        elif probs is not None:
+            probs = probs.reshape(num_tokens, self.num_experts)
 
         if routing_map.dtype == torch.bool:
             self.routing_map = routing_map.reshape(num_tokens, self.num_experts)
@@ -373,7 +392,7 @@ class _HybridEPManager(_DispatchManager):
         self, hidden_states: torch.Tensor, async_finish: bool = True,
         allocate_on_comm_stream: bool = True,
     ) -> torch.Tensor:
-        if self.token_probs.dtype != torch.float32:
+        if self.token_probs is not None and self.token_probs.dtype != torch.float32:
             self.token_probs = self.token_probs.float()
         dispatched_hidden, self.dispatched_probs, self.tokens_per_expert, self.handle = (
             ops.hybrid_ep_dispatch(
@@ -388,13 +407,17 @@ class _HybridEPManager(_DispatchManager):
         self, hidden_states: torch.Tensor, async_finish: bool = True,
         allocate_on_comm_stream: bool = True,
     ) -> torch.Tensor:
-        hidden_states = ops.hybrid_ep_combine(hidden_states, self.handle)
+        hidden_states = ops.hybrid_ep_combine(
+            hidden_states, self.handle, probs=self.combine_probs,
+        )
         self.dispatched_probs = self.tokens_per_expert = self.handle = None
+        self.combine_probs = None
         return hidden_states
 
     def release_routing_state(self) -> None:
         self.routing_map = self.topk_idx = self.token_probs = None
         self.dispatched_probs = self.tokens_per_expert = self.handle = None
+        self.combine_probs = None
 
     def get_permuted_hidden_states_by_experts(
         self, hidden_states: torch.Tensor,
@@ -441,14 +464,14 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
     def setup_metadata(
         self,
         routing_map: torch.Tensor,
-        probs: torch.Tensor,
+        probs: torch.Tensor | None,
     ) -> None:
         """Consume compact router metadata and start the planner and weight push."""
         if (
             routing_map.dtype not in (torch.int16, torch.int32, torch.int64)
             or routing_map.ndim != 2
             or routing_map.shape[1] != self.router_topk
-            or probs.shape != routing_map.shape
+            or (probs is not None and probs.shape != routing_map.shape)
         ):
             raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
         top_indices = routing_map.to(torch.int32)
@@ -460,12 +483,18 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
         allocate_on_comm_stream: bool = True,
     ) -> torch.Tensor:
         hidden_states, runtime_experts = self.prepare_virtual_expert_dispatch(hidden_states)
-        # HybridEP's metadata from the planner's runtime ids and the router's probabilities.
-        # Upstream HybridEP accepts expert IDs with full-width probabilities.
-        runtime_probs = self.token_probs.new_zeros(
-            (runtime_experts.shape[0], self.num_experts)
-        ).scatter(1, runtime_experts.long(), self.token_probs)
-        super().setup_metadata(runtime_experts, runtime_probs)
+        if self.config.moe_apply_probs_on_unpermute:
+            # Transport only the runtime route IDs; the router weights stay
+            # local for the weighted unpermute.
+            self.combine_probs = self.token_probs
+            super().setup_metadata(runtime_experts, None)
+        else:
+            # HybridEP's metadata from the planner's runtime ids and the router's probabilities.
+            # Upstream HybridEP accepts expert IDs with full-width probabilities.
+            runtime_probs = self.token_probs.new_zeros(
+                (runtime_experts.shape[0], self.num_experts)
+            ).scatter(1, runtime_experts.long(), self.token_probs)
+            super().setup_metadata(runtime_experts, runtime_probs)
 
         return super().dispatch(
             hidden_states,

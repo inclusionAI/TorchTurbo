@@ -11,7 +11,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
-from torchturbo.engine.config import MegaMoEConfig
+from torchturbo.engine.config import MegaKernelConfig
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.ops import get_or_create_ops, OpPolicy
@@ -48,15 +48,14 @@ def test_mega_moe_matches_native_expert_parallel(expert_mesh, hot_route, expert_
     ep_group = mesh["ep"].get_group()
     cfg = MoEConfig(
         hidden_size=512, moe_ffn_hidden_size=128, num_moe_experts=8,
-        expert_model_parallel_size=dist.get_world_size(ep_group),
         moe_router_topk=2, moe_router_score_function="sigmoid", moe_router_dtype="fp32",
         activation_func=F.silu, gated_linear_unit=True, params_dtype=torch.bfloat16,
         moe_swiglu_limit=[0.5], moe_swiglu_clamp_gate_after_activation=True,
     )
     native = MoELayer(cfg, ep_group, layer_number=0).npu()
     hot_replica = expert_balance is not None
-    mega_moe = MegaMoEConfig(enable=True, expert_balance=expert_balance, max_tokens_per_rank=bound)
-    candidate = MoELayer(replace(cfg, mega_moe=mega_moe), ep_group, layer_number=0).npu()
+    mega_kernel = MegaKernelConfig(enable=True, expert_balance=expert_balance, max_tokens_per_rank=bound)
+    candidate = MoELayer(replace(cfg, moe_mega_kernel=mega_kernel), ep_group, layer_number=0).npu()
     torch.manual_seed(124 + dist.get_rank(ep_group))
     with torch.no_grad():
         for parameter in native.parameters():
@@ -72,7 +71,7 @@ def test_mega_moe_matches_native_expert_parallel(expert_mesh, hot_route, expert_
         from torchturbo.parallel import FSDPPlanSpec
 
         backend = FSDP2Backend(EngineConfig.from_dict({
-            "moe": {"mega_moe": asdict(mega_moe)},
+            "moe": {"mega_kernel": asdict(mega_kernel)},
             "activation_checkpointing": {"enabled": reentrant, "use_reentrant": True},
         }), get_device_runtime())
         if reentrant:
@@ -90,7 +89,7 @@ def test_mega_moe_matches_native_expert_parallel(expert_mesh, hot_route, expert_
     if hot_replica and not reentrant:
         other_native = MoELayer(cfg, ep_group, layer_number=0).npu()
         other_candidate = MoELayer(
-            replace(cfg, mega_moe=mega_moe), ep_group, layer_number=0,
+            replace(cfg, moe_mega_kernel=mega_kernel), ep_group, layer_number=0,
         ).npu()
         with torch.no_grad():
             other_native.load_state_dict(native.state_dict())

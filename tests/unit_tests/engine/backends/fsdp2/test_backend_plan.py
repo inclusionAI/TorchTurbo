@@ -64,7 +64,7 @@ def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
         mtp=MTPConfig(enabled=mtp_enabled),
-        moe=types.SimpleNamespace(mega_moe=types.SimpleNamespace(enable=False)),
+        moe=types.SimpleNamespace(mega_kernel=types.SimpleNamespace(enable=False)),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
     return backend
@@ -1422,7 +1422,7 @@ def test_activation_checkpointing_disabled_warns_and_skips_plan_targets(monkeypa
 
 def test_megakernel_with_peft_fails_before_mesh_setup():
     backend = make_backend()
-    backend.config.moe.mega_moe.enable = True
+    backend.config.moe.mega_kernel.enable = True
     backend._init_mesh = lambda plan: pytest.fail("mesh setup should not run")
     with pytest.raises(AssertionError, match="does not support PEFT/LoRA"):
         backend.prepare_model(TaggedModule("root"), FSDPParallelPlan(), peft_config=object())
@@ -1450,10 +1450,10 @@ def test_qwen_layers_propagate_mega_moe_config(monkeypatch, enabled):
         setattr(model, name, submodule)
     spec = get_parallel_plan().plan["model.language_model.layers.*.mlp"]
     plan = FSDPParallelPlan(plan={"mlp": spec, "second_mlp": spec})
-    backend.config.moe.mega_moe.enable = enabled
+    backend.config.moe.mega_kernel.enable = enabled
     backend.prepare_model(model, plan)
     for layer in (model.mlp, model.second_mlp):
         assert isinstance(layer, MoELayer)
-        assert layer.config.mega_moe.enable == enabled
+        assert layer.config.moe_mega_kernel.enable == enabled
         assert (layer.token_dispatcher is None) == enabled
     assert model.mlp.experts is not model.second_mlp.experts

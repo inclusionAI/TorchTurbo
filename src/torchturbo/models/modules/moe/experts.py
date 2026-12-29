@@ -254,9 +254,10 @@ class GroupedMLP(torch.nn.Module):
         self,
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor,
-        permuted_probs: torch.Tensor,
+        permuted_probs: torch.Tensor | None,
     ) -> tuple[torch.Tensor, None]:
-        """Apply routing probabilities inside each expert before its second linear."""
+        """Apply routing probabilities inside each expert before its second
+        linear, skipping the weighting when no probabilities are given."""
         hidden, counts, probs = permuted_local_hidden_states, tokens_per_expert, permuted_probs
         # CUDA grouped_gemm reads host splits, including during checkpoint replay.
         if isinstance(counts, torch.Tensor) and counts.is_cuda:
@@ -266,6 +267,9 @@ class GroupedMLP(torch.nn.Module):
             hidden, probs = manager.virtual_experts.wrap_expert_inputs(manager, hidden, probs)
         elif transformer_engine_is_available() and self.use_te:
             counts = counts.tolist()
+        if probs is None:
+            intermediate = self.activation_func(self.fc1_linear(hidden, counts))
+            return self.fc2_linear(intermediate, counts), None
         probs = probs.unsqueeze(-1)
         if self.config.moe_apply_probs_on_input:
             assert self.config.moe_router_topk == 1, "`moe_apply_probs_on_input` requires top-k 1."
@@ -298,8 +302,8 @@ class MegaMoeGMM(GroupedMLP):
             ep_group=ep_group, num_experts=config.num_moe_experts,
             top_k=config.moe_router_topk, swiglu_limit=self.swiglu_limit,
             clamp_after_silu=config.moe_swiglu_clamp_gate_after_activation,
-            expert_balance=config.mega_moe.expert_balance,
-            max_tokens_per_rank=config.mega_moe.max_tokens_per_rank,
+            expert_balance=config.moe_mega_kernel.expert_balance,
+            max_tokens_per_rank=config.moe_mega_kernel.max_tokens_per_rank,
         )
 
     def forward(

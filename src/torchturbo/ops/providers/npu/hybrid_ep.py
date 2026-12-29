@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import torch
+from typing_extensions import override
+
 from torchturbo.runtime import TurboDevice
 
 from ...base import OpImplKind
@@ -30,8 +33,16 @@ class NpuHybridEPDispatch(TorchHybridEPDispatch):
     _sort_chunks = NpuMoESortChunks()
     _chunk_metadata_on_device = True
 
+    @override
     def available(self) -> bool:
         return _permutation_kernels_available()
+
+    @override
+    def _route_histogram(self, ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+        # The vector histogram kernel is ~10x faster than the scatter fallback at dispatch sizes.
+        from ._kernels.route_histogram import launch_route_histogram
+
+        return launch_route_histogram(ids, num_experts)
 
 
 @register_op(
@@ -45,5 +56,6 @@ class NpuHybridEPCombine(TorchHybridEPCombine):
     _unpermute = NpuMoEMaskUnpermutation()
     _sort_chunks = NpuMoESortChunks()
 
+    @override
     def available(self) -> bool:
         return _permutation_kernels_available()

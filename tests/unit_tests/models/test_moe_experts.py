@@ -55,8 +55,8 @@ def te_device(request, monkeypatch):
 
 def test_moonep_rejects_transformer_engine_experts():
     config = MoEConfig(
-        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4, expert_model_parallel_size=2,
-        moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4,
+        moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
     )
     with pytest.raises(ValueError, match="Virtual-expert.*TE"):
         expert_module.GroupedMLP(2, use_te=True, config=config)
@@ -89,6 +89,22 @@ def test_grouped_mlp_loads_fc_weights_and_applies_each_experts_projection(monkey
         for rows, first, second in zip(x.split(counts), fc1, fc2, strict=True)
     ])
     torch.testing.assert_close(output, expected * gates[:, None])
+
+
+def test_grouped_mlp_runs_unweighted_without_probabilities(monkeypatch):
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
+    config = MoEConfig(
+        hidden_size=2, moe_ffn_hidden_size=3, gated_linear_unit=False,
+        activation_func=F.relu, moe_apply_probs_on_unpermute=True,
+    )
+    experts = expert_module.GroupedMLP(2, False, config)
+    x = torch.tensor([[2., -1.], [-1., 4.], [3., 2.]])
+    counts = torch.tensor([1, 2])
+    weighted, _ = experts(x, counts, torch.ones(3))
+    unweighted, _ = experts(x, counts, None)
+    torch.testing.assert_close(unweighted, weighted)
+    unweighted.sum().backward()
 
 
 @pytest.mark.parametrize("counts", [(0, 0, 0), (2, 0, 1)], ids=["all-empty", "one-empty"])

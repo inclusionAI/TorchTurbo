@@ -177,16 +177,29 @@ def test_build_from_yaml_with_engineconfig_wrapper(tmp_path):
 
 
 def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
-    yaml_config = _engine_config("moe:\n  token_dispatcher: flex\n  virtual_expert_load_balance: true\n")
+    yaml_config = _engine_config(
+        "moe:\n"
+        "  token_dispatcher: flex\n"
+        "  virtual_expert_load_balance: true\n"
+        "  apply_probs_on_unpermute: true\n"
+    )
     file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]
 
     from_file = _build_from_argv(file_args).moe
-    assert (from_file.token_dispatcher, from_file.virtual_expert_load_balance) == ("flex", True)
+    assert (
+        from_file.token_dispatcher, from_file.virtual_expert_load_balance,
+        from_file.apply_probs_on_unpermute,
+    ) == ("flex", True, True)
 
     overridden = _build_from_argv([
-        *file_args, "--tt_moe_token_dispatcher", "alltoall", "--tt_moe_virtual_expert_load_balance", "false",
+        *file_args, "--tt_moe_token_dispatcher", "alltoall",
+        "--tt_moe_virtual_expert_load_balance", "false",
+        "--tt_moe_apply_probs_on_unpermute", "false",
     ]).moe
-    assert (overridden.token_dispatcher, overridden.virtual_expert_load_balance) == ("alltoall", False)
+    assert (
+        overridden.token_dispatcher, overridden.virtual_expert_load_balance,
+        overridden.apply_probs_on_unpermute,
+    ) == ("alltoall", False, False)
 
 
 def test_environment_selects_plain_flex(monkeypatch):
@@ -1499,39 +1512,39 @@ def test_gbs_zero_raises():
     ("{enable: true, expert_balance: hot_replica, max_tokens_per_rank: 128}", "hot_replica", 128),
 ])
 def test_mega_moe_yaml_config(tmp_path, setting, balance, bound):
-    path = _write(tmp_path, "mega.yaml", _engine_config(f"moe:\n  mega_moe: {setting}\n"))
+    path = _write(tmp_path, "mega.yaml", _engine_config(f"moe:\n  mega_kernel: {setting}\n"))
     engine = _build_from_argv(["--tt_config", path])
-    config = engine.moe.mega_moe
+    config = engine.moe.mega_kernel
     assert config.enable and config.expert_balance == balance
     assert config.max_tokens_per_rank == bound
-    assert EngineConfig.from_dict(engine.to_dict()).moe.mega_moe == config
-    assert not _build_from_argv([]).moe.mega_moe.enable
+    assert EngineConfig.from_dict(engine.to_dict()).moe.mega_kernel == config
+    assert not _build_from_argv([]).moe.mega_kernel.enable
 
 
 @pytest.mark.parametrize("dispatcher", ["flex", "alltoall"])
 def test_mega_moe_rejects_moonep(tmp_path, dispatcher):
     yaml_config = _engine_config(
-        f"moe:\n  token_dispatcher: {dispatcher}\n  mega_moe: {{enable: true}}\n"
+        f"moe:\n  token_dispatcher: {dispatcher}\n  mega_kernel: {{enable: true}}\n"
     )
     path = _write(tmp_path, "mega.yaml", yaml_config)
 
-    with pytest.raises(ValueError, match=r"mega_moe\.enable.*virtual_expert_load_balance \(MoonEP\)"):
+    with pytest.raises(ValueError, match=r"mega_kernel\.enable.*virtual_expert_load_balance \(MoonEP\)"):
         _build_from_argv(["--tt_config", path, "--tt_moe_virtual_expert_load_balance", "true"])
 
 
 def test_mega_moe_rejects_flex(tmp_path):
     path = _write(tmp_path, "mega.yaml", _engine_config(
-        "moe:\n  token_dispatcher: flex\n  mega_moe: {enable: true}\n"
+        "moe:\n  token_dispatcher: flex\n  mega_kernel: {enable: true}\n"
     ))
 
-    with pytest.raises(ValueError, match=r"mega_moe\.enable requires moe\.token_dispatcher='alltoall'"):
+    with pytest.raises(ValueError, match=r"mega_kernel\.enable requires moe\.token_dispatcher='alltoall'"):
         _build_from_argv(["--tt_config", path])
 
 
 @pytest.mark.parametrize("value", ["unknown", "true", "{}", "{type: hot_replica, max_tokens_per_rank: 128}"])
 def test_invalid_expert_balance(tmp_path, value):
     path = _write(tmp_path, "mega.yaml", _engine_config(
-        f"moe:\n  mega_moe: {{enable: true, expert_balance: {value}}}\n"))
+        f"moe:\n  mega_kernel: {{enable: true, expert_balance: {value}}}\n"))
     with pytest.raises(ValueError, match="expert_balance"):
         _build_from_argv(["--tt_config", path])
 
@@ -1542,7 +1555,7 @@ def test_invalid_expert_balance(tmp_path, value):
 ])
 def test_invalid_mega_moe_token_bound(tmp_path, setting):
     path = _write(tmp_path, "mega.yaml", _engine_config(
-        f"moe:\n  mega_moe: {{enable: true, {setting}}}\n"
+        f"moe:\n  mega_kernel: {{enable: true, {setting}}}\n"
     ))
-    with pytest.raises(ValueError, match=r"mega_moe\.max_tokens_per_rank"):
+    with pytest.raises(ValueError, match=r"mega_kernel\.max_tokens_per_rank"):
         _build_from_argv(["--tt_config", path])

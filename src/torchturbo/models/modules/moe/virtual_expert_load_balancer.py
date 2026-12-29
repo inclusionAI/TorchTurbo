@@ -353,8 +353,7 @@ class VirtualExpertLoadBalancer:
         self.ep_size = torch.distributed.get_world_size(group=group)
         # Config bounds are validated at construction; check the actual topology before allocation.
         if not (
-            self.ep_size == config.expert_model_parallel_size
-            and num_experts == config.num_moe_experts
+            num_experts == config.num_moe_experts
             and num_experts == self.ep_size * num_local_experts
             and router_topk == config.moe_router_topk
         ):

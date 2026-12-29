@@ -665,7 +665,9 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
             )
             permuted_probs = torch.ones_like(permuted_probs)
 
-        activation_probs = permuted_probs.unsqueeze(-1)
+        activation_probs = (
+            None if permuted_probs is None else permuted_probs.unsqueeze(-1)
+        )
         x = permuted_local_hidden_states
 
         if x.nelement() != 0:
@@ -700,9 +702,12 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
                 fc1_output = fc1_output + b_result.to(fc1_base_dtype) * scaling
 
             # ===== Activation (SwiGLU / GeGLU) =====
-            intermediate_parallel = base.activation_func_with_probs(
-                fc1_output, activation_probs
-            )
+            if activation_probs is None:
+                intermediate_parallel = base.activation_func(fc1_output)
+            else:
+                intermediate_parallel = base.activation_func_with_probs(
+                    fc1_output, activation_probs
+                )
 
             # ===== FC2: base GEMM + LoRA GEMM =====
             fc2_base_dtype = intermediate_parallel.dtype
@@ -732,7 +737,9 @@ class GroupedMLPLoRA(nn.Module, BaseTunerLayer):
             # autograd graph so FSDP still receives zero gradients.
             assert torch.count_nonzero(tokens_per_expert) == 0
             # Empty expert ranks must also participate in the probability A2A backward.
-            zero = permuted_local_hidden_states.sum() * 0 + permuted_probs.sum() * 0
+            zero = permuted_local_hidden_states.sum() * 0
+            if permuted_probs is not None:
+                zero = zero + permuted_probs.sum() * 0
             for adapter_name in active:
                 zero = zero + self.lora_A[adapter_name].weight.sum() * 0
                 zero = zero + self.lora_B[adapter_name].weight.sum() * 0

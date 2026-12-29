@@ -45,6 +45,11 @@ def test_joint_backward_after_hotspot_moves_to_another_owner(tmp_path):
     mp.spawn(_run_gloo_training, args=(2, (tmp_path / "ep").as_uri(), check_joint_backward), nprocs=2)
 
 
+def test_joint_backward_merging_router_weights_on_unpermute(tmp_path):
+    check = partial(check_joint_backward, moe_apply_probs_on_unpermute=True)
+    mp.spawn(_run_gloo_training, args=(2, (tmp_path / "ep").as_uri(), check), nprocs=2)
+
+
 def test_fsdp_accumulates_microbatches_before_gradient_sync(tmp_path):
     mp.spawn(_run_gloo_training, args=(4, (tmp_path / "edp_ep").as_uri(), check_gradient_accumulation), nprocs=4)
 
