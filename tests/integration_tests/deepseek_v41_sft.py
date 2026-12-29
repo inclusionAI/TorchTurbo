@@ -1,4 +1,4 @@
-"""Run explicitly with pytest -k lf in the LLaMA-Factory CPU environment."""
+"""Run explicitly with pytest -k lf or -k swift in the respective CPU trainer environment."""
 
 import json
 import math
@@ -89,7 +89,10 @@ def _train(dataset, output, framework, ga, steps, resume=None):
     cmd = [sys.executable, *args[args.index("python") + 1 :]]
     assert cmd[cmd.index("--average_tokens_across_devices") + 1] == "true"
     cmd += ["--use_cpu", "true", "--max_grad_norm", "0"]
-    cmd[cmd.index("--pure_bf16") + 1] = "false"
+    if framework == "lf":
+        cmd[cmd.index("--pure_bf16") + 1] = "false"
+    else:
+        cmd += ["--fp16", "false", "--dataloader_num_workers", "0"]
     run = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180, text=True)
     assert run.returncode == 0, run.stdout
     checkpoint = output / f"checkpoint-{steps}"
@@ -100,11 +103,11 @@ def _train(dataset, output, framework, ga, steps, resume=None):
     metrics = next(row for row in state["log_history"] if row["step"] == steps and "grad_norm" in row)
     for key in ("loss", "grad_norm"):
         assert math.isfinite(metrics[key]) and metrics[key] > 0
-    export = output / HF_MODEL_DIR
+    export = (checkpoint if framework == "swift" else output) / HF_MODEL_DIR
     return (metrics["loss"], metrics["grad_norm"]), hf_tensors(export)
 
 
-@pytest.mark.parametrize("framework", ["lf"])
+@pytest.mark.parametrize("framework", ["lf", "swift"])
 @pytest.mark.parametrize("ga,steps", [(1, 2), (2, 1)])
 def test_sft_training_and_resume(dataset, tmp_path, framework, ga, steps):
     output = tmp_path / "continuous"

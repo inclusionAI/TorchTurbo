@@ -61,7 +61,7 @@ def test_engram_rejects_invalid_lookup_config(config):
         NgramHashState(config, text).build(torch.device("cpu"))
 
 
-@pytest.mark.parametrize("framework", ["lf"])
+@pytest.mark.parametrize("framework", ["lf", "swift"])
 def test_host_resume_checks_ordered_token_map(tmp_path, framework):
     def tokenizer(words):
         vocab = {word: i for i, word in enumerate(words)}
