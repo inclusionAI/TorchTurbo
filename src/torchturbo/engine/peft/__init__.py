@@ -214,6 +214,11 @@ def apply_peft(
     # experts without the "all-linear" marker.
     register_grouped_mlp_lora(peft_config)
 
+    from torchturbo.models.base import TurboModel
+
+    if isinstance(model, TurboModel):
+        model.prepare_peft_config(peft_config)
+
     # Expand "all-linear" to include custom modules like GroupedMLP.
     expand_all_linear_targets(model, peft_config)
 
@@ -222,7 +227,11 @@ def apply_peft(
         param.requires_grad = False
 
     # Apply PEFT.
+    base_model = model
     model = get_peft_model(model, peft_config)
+
+    if isinstance(base_model, TurboModel):
+        base_model.on_peft_applied()
 
     # Log frozen / trainable parameter statistics.
     frozen_count = 0

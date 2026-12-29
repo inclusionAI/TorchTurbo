@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torchturbo.logging import get_logger
 from torchturbo.runtime import DeviceRuntime, TurboDevice
 
+from ._csa import csa_offsets, query_ranges
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
 from .moe import HybridEPHandle, MoEPermutation, VirtualExpertPlannerWorkspace, get_expert_indices
 from .packed_params import get_packed_params
@@ -583,6 +584,128 @@ class OpDispatcher:
             output_final_state=output_final_state,
             packed_params=packed_params,
             impl=impl,
+        )
+
+    def csa_indexer(
+        self,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        weights: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        topk: int,
+        train_indexer: bool = False,
+        impl: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        """Return sorted local block IDs, counts and optional original projections and slots."""
+        return self._dispatch(
+            "csa_indexer", query, keys, weights, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size, topk=topk,
+            train_indexer=train_indexer, impl=impl,
+        )
+
+    def csa_indexer_kl_loss(
+        self,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+        target: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Sum KL on sample-local slots in their original selection order."""
+        return self._dispatch(
+            "csa_indexer_kl_loss", query, keys, weights, indices, target, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size, impl=impl,
+        )
+
+    def csa_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        block_ids: torch.Tensor,
+        counts: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        value_dim: int,
+        softmax_scale: float,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Adapt packed CSA queries to GBSA. The optional impl selects the GBSA provider."""
+        ranges = query_ranges(csa_offsets(cu_seq_lens), query_offset, len(query))
+        if not ranges:
+            # Padding-only ranks still participate in the KV gather backward.
+            return query.new_zeros((*query.shape[:2], value_dim)) + query[:0].sum() + key[:0].sum()
+
+        end = ranges[-1][2]
+        valid = end - query_offset
+        output = self.generic_block_sparse_attention(
+            query[:valid], key[ranges[0][0]:end], block_ids[:valid], counts[:valid], softmax_scale,
+            lengths_q=tuple(end - left for _, left, end in ranges),
+            lengths_kv=tuple(end - start for start, _, end in ranges),
+            value_dim=value_dim, block_size=block_size, impl=impl,
+        )
+        return output if valid == len(query) else torch.nn.functional.pad(output, (0, 0, 0, 0, 0, len(query) - valid))
+
+    def generic_block_sparse_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        scale: float,
+        *,
+        lengths_q: tuple[int, ...],
+        lengths_kv: tuple[int, ...],
+        value_dim: int,
+        block_size: int,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Right-aligned causal MLA with V shared with the K prefix.
+
+        Indices [Tq, topk] hold complete, segment-local KV blocks. Each query
+        also sees the visible part of its final incomplete block.
+        """
+        return self._dispatch(
+            "generic_block_sparse_attention",
+            q,
+            k,
+            indices,
+            counts,
+            scale,
+            lengths_q=lengths_q,
+            lengths_kv=lengths_kv,
+            value_dim=value_dim,
+            block_size=block_size,
+            impl=impl,
+        )
+
+    def csa_kl_target(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        indices: torch.Tensor,
+        cu_seq_lens: torch.Tensor,
+        *,
+        query_offset: int,
+        block_size: int,
+        value_dim: int,
+        softmax_scale: float,
+        impl: str | None = None,
+    ) -> torch.Tensor:
+        """Return detached MLA teacher probabilities in sample-local Indexer slot order."""
+        return self._dispatch(
+            "csa_kl_target", query, key, indices, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size, value_dim=value_dim,
+            softmax_scale=softmax_scale, impl=impl,
         )
 
     def qsa_indexer(

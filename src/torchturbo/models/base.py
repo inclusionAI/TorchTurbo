@@ -28,6 +28,12 @@ class TurboModel:
     is_diffusion_model = False  # Set to True for subclasses to indicate a diffusion model (uses block-diffusion loss).
     mtp_module_names: Iterable[str] = ("mtp",)
 
+    def prepare_peft_config(self, peft_config: Any) -> None:
+        """Apply model-specific target exclusions before adapter injection."""
+
+    def on_peft_applied(self) -> None:
+        """Restore any full-rank trainable modules after PEFT freezes the base."""
+
     def get_norm(self) -> Optional[nn.Module]:
         """Final normalization layer of the model.
 
