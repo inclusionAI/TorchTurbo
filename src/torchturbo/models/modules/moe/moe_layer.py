@@ -50,6 +50,8 @@ class BaseMoELayer(torch.nn.Module, ABC):
         assert (
             self.expert_parallel_size > 0
         ), "Expected non-negative expert parallel size"
+        if self.config.moe_virtual_expert_load_balance and ep_size < 2:
+            raise ValueError("Virtual expert load balancing requires EP >= 2.")
 
         assert self.config.num_moe_experts % self.expert_parallel_size == 0
         self.num_local_experts = (
@@ -108,21 +110,21 @@ class MoELayer(BaseMoELayer):
             sp_group=sp_group,
         )
 
-        if config.mega_moe.enable:
+        if config.moe_mega_kernel.enable:
             self.experts = MegaMoeGMM(
                 self.num_local_experts, config, layer_number, ep_group=ep_group,
             )
             return
 
         # Initialize token dispatcher
-        if config.moe_token_dispatcher_type == "alltoall":
+        if config.moe_token_dispatcher == "alltoall":
             self.token_dispatcher = MoEAlltoAllTokenDispatcher(
                 self.num_local_experts,
                 self.local_expert_indices,
                 config=self.config,
                 ep_group=ep_group,
             )
-        elif config.moe_token_dispatcher_type == "flex":
+        elif config.moe_token_dispatcher == "flex":
             self.token_dispatcher = MoEFlexTokenDispatcher(
                 self.num_local_experts,
                 self.local_expert_indices,
@@ -131,7 +133,7 @@ class MoELayer(BaseMoELayer):
             )
         else:
             raise ValueError(
-                f"Unsupported token dispatcher type: {config.moe_token_dispatcher_type}"
+                f"Unsupported token dispatcher type: {config.moe_token_dispatcher}"
             )
 
         # Initialize experts
@@ -173,7 +175,7 @@ class MoELayer(BaseMoELayer):
                 return output, logits
 
             # Reuse stage variables so completed layouts are not kept alive here.
-            if self.config.moe_token_dispatcher_type == "flex":
+            if self.config.moe_token_dispatcher == "flex":
                 expert_tokens, expert_probs = dispatcher.dispatch_preprocess(
                     hidden_states, routing_map, probs,
                 )

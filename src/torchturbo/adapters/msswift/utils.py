@@ -59,11 +59,11 @@ def build_config_from_swift_args(args: Any) -> EngineConfig:
         tt.moe_aux_loss_coeff = args.router_aux_loss_coef
 
     config = build_from_args(tt)
-    mega_moe = config.moe.mega_moe
-    if not mega_moe.enable or mega_moe.expert_balance != "hot_replica":
+    mega_kernel = config.moe.mega_kernel
+    if not mega_kernel.enable or mega_kernel.expert_balance != "hot_replica":
         return config
     # DPO can concatenate chosen and rejected sequences in a single forward.
-    if mega_moe.max_tokens_per_rank is not None or rlhf_type is not None:
+    if mega_kernel.max_tokens_per_rank is not None or rlhf_type is not None:
         return config
 
     length = vars(args).get("max_length")
@@ -72,7 +72,7 @@ def build_config_from_swift_args(args: Any) -> EngineConfig:
     if length is not None and length > 0:
         tokens = length * args.per_device_train_batch_size
         sp = config.parallel_plan.sp_size
-        mega_moe.max_tokens_per_rank = (tokens + sp - 1) // sp
+        mega_kernel.max_tokens_per_rank = (tokens + sp - 1) // sp
     return config
 
 

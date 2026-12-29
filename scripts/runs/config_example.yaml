@@ -132,7 +132,7 @@ engine_config:
     # Merge router weights at unpermute; the EP transport carries tokens only.
     apply_probs_on_unpermute: false
     # MegaMoE requires token_dispatcher: alltoall and MoonEP disabled.
-    mega_moe:
+    mega_kernel:
       enable: false               # Ascend A3, BF16, ep_size > 1
       expert_balance: null        # null or hot_replica
       max_tokens_per_rank: null   # HotReplica only. Positive integer after SP or null for automatic sizing.

@@ -1,5 +1,7 @@
 from sys import modules
 from typing import Any
+
+import torch.nn.functional as F
 from functools import partial
 from torch import Tensor, nn
 import torch.distributed as dist
@@ -23,23 +25,16 @@ def _replace_kimi_moe_only(
         return original_module
 
     ep_group = ep_info["ep_group"]
-    ep_size = ep_info["ep_size"]
 
     language_config = hf_config.text_config
     kimi_k25_config_kwargs = get_base_moe_config(
-        hf_config=language_config,
-        ep_size=ep_size,
+        runtime_moe_config=engine_config.moe,
+        hidden_size=language_config.hidden_size,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        moe_ffn_hidden_size=language_config.moe_intermediate_size,
         num_moe_experts=language_config.n_routed_experts,
-        moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
-        moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
-        mega_moe=engine_config.moe.mega_moe,
-        moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
-        moe_virtual_expert_load_balance=(
-            engine_config.moe.virtual_expert_load_balance
-        ),
-        moe_apply_probs_on_unpermute=(
-            engine_config.moe.apply_probs_on_unpermute
-        ),
+        moe_router_topk=language_config.num_experts_per_tok,
         moe_router_num_groups=language_config.n_group,
         moe_router_group_topk=language_config.topk_group,
         moe_router_topk_scaling_factor=language_config.routed_scaling_factor,

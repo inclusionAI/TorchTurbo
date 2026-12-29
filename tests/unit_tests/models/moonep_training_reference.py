@@ -23,12 +23,12 @@ def _training_layers(mesh, runtime, checkpoint, reentrant, moe_apply_probs_on_un
     torch.manual_seed(172 + rank)  # Experts differ across EP and match their EDP replicas.
     config = MoEConfig(
         hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=2 * size,
-        expert_model_parallel_size=size, moe_router_topk=2, moe_router_dtype="fp32",
+        moe_router_topk=2, moe_router_dtype="fp32",
         gated_linear_unit=True, activation_func=torch.nn.functional.silu,
     )
     reference = MoELayer(config, group).to(runtime.device)
     moon_config = replace(
-        config, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        config, moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
         moe_apply_probs_on_unpermute=moe_apply_probs_on_unpermute,
     )
     moon = MoELayer(moon_config, group).to(runtime.device)

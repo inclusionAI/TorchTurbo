@@ -5,9 +5,11 @@ import importlib
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 from torchturbo.models.modules.moe import token_dispatcher as dispatch_module
 from torchturbo.models.modules.moe.moe_config import MoEConfig
+from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.models.modules.moe.utils import maybe_move_tensor_to_cpu
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.runtime import is_npu_available
@@ -15,17 +17,22 @@ from torchturbo.runtime.cpu import CpuRuntime
 from torchturbo.runtime.npu import NpuRuntime
 
 
-@pytest.mark.parametrize("dispatcher,ep_size,message", [
-    ("alltoall", 2, "requires moe_token_dispatcher_type='flex'"),
-    ("flex", 1, "requires EP >= 2"),
-])
-def test_moonep_requires_flex_across_multiple_ranks(dispatcher, ep_size, message):
-    with pytest.raises(ValueError, match=message):
+def test_moonep_requires_flex_dispatcher():
+    with pytest.raises(ValueError, match="requires moe_token_dispatcher='flex'"):
         MoEConfig(
             hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4,
-            expert_model_parallel_size=ep_size, moe_token_dispatcher_type=dispatcher,
-            moe_virtual_expert_load_balance=True,
+            moe_token_dispatcher="alltoall", moe_virtual_expert_load_balance=True,
         )
+
+
+def test_moonep_requires_multiple_ep_ranks(monkeypatch):
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    config = MoEConfig(
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4,
+        moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
+    )
+    with pytest.raises(ValueError, match="requires EP >= 2"):
+        MoELayer(config, ep_group=None)
 
 
 @pytest.mark.parametrize("as_numpy", [False, True])
@@ -75,7 +82,7 @@ def test_dispatch_preserves_selected_experts_and_router_gradients(
     dispatch_device, dispatcher_type, topk, num_tokens, moe_apply_probs_on_unpermute,
 ):
     config = MoEConfig(
-        num_moe_experts=4, moe_router_topk=topk, moe_token_dispatcher_type=dispatcher_type,
+        num_moe_experts=4, moe_router_topk=topk, moe_token_dispatcher=dispatcher_type,
         moe_apply_probs_on_unpermute=moe_apply_probs_on_unpermute,
     )
     dispatcher_cls = (
@@ -132,7 +139,7 @@ def test_six_stages_restore_token_order_and_gradients(dispatcher_cls, dispatcher
         2, [0, 1], MoEConfig(
             num_moe_experts=2,
             moe_router_topk=1,
-            moe_token_dispatcher_type=dispatcher_type,
+            moe_token_dispatcher=dispatcher_type,
         ), object(),
     )
     x = torch.tensor([[10.0], [20.0], [30.0]], requires_grad=True)
@@ -191,13 +198,14 @@ def test_combine_sums_already_weighted_expert_outputs(dtype):
 
 def test_two_rank_counts_and_receiver_expert_order(monkeypatch):
     # Rank 1 owns E2/E3. Rank 0 sends it four rows, and rank 1 sends three.
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(
         dispatch_module, "gather_from_sequence_parallel_region",
         lambda counts, group: torch.tensor([1, 1, 2, 2, 1, 2, 1, 2]),
     )
     dispatcher = dispatch_module.MoEAlltoAllTokenDispatcher(
         2, [2, 3], MoEConfig(
-            num_moe_experts=4, expert_model_parallel_size=2,
+            num_moe_experts=4,
             moe_router_topk=2,
         ), object(),
     )
@@ -225,7 +233,7 @@ def test_two_rank_counts_and_receiver_expert_order(monkeypatch):
 
 @pytest.mark.parametrize("use_ids", [False, True], ids=["boolean_routes", "integer_routes"])
 def test_ordinary_flex_uses_expert_column_weights_when_topk_selects_all_experts(use_ids):
-    config = MoEConfig(num_moe_experts=2, moe_router_topk=2, moe_token_dispatcher_type="flex")
+    config = MoEConfig(num_moe_experts=2, moe_router_topk=2, moe_token_dispatcher="flex")
     dispatcher = dispatch_module.MoEFlexTokenDispatcher(2, [0, 1], config, object())
     indices = torch.tensor([[1, 0]])
     weights = torch.tensor([[.25, .75]], requires_grad=True)

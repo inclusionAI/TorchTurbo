@@ -105,7 +105,7 @@ class _HmcExpertCall:
             if max_tokens_per_rank is None:
                 logger.warning_rank0_once(
                     "MegaMoE HotReplica has no per-rank token bound. HMC may grow its workspace "
-                    "during training. Set moe.mega_moe.max_tokens_per_rank "
+                    "during training. Set moe.mega_kernel.max_tokens_per_rank "
                     "to the maximum number of source tokens per rank after sequence parallelism."
                 )
             options["expert_placement"] = MegaMoePlacementOptions(

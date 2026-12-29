@@ -116,7 +116,7 @@ def test_engine_config_round_trip_preserves_all_settings(through_json):
 def test_engine_config_dict_round_trip_restores_runtime_plan_fields():
     from torch.distributed.tensor import Shard
 
-    from torchturbo.engine.config import EngineConfig, MegaMoEConfig
+    from torchturbo.engine.config import EngineConfig, MegaKernelConfig
     from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
     from torchturbo.models.modules.moe.moe_config import MoEConfig
     from torchturbo.models.modules.moe.moe_layer import MoELayer
@@ -151,7 +151,7 @@ def test_engine_config_dict_round_trip_restores_runtime_plan_fields():
     assert spec.replace_module is MoELayer
     config = spec.module_kwargs["config"]
     assert isinstance(config, MoEConfig)
-    assert isinstance(config.mega_moe, MegaMoEConfig)
+    assert isinstance(config.moe_mega_kernel, MegaKernelConfig)
     assert config.hidden_size == 256
     assert config.num_moe_experts == 8
     assert config.activation_func is moe_config.activation_func

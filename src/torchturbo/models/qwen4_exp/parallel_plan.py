@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch.nn.functional as F
+
 from torch.distributed._tensor import Shard
 
 from torchturbo.models.modules.moe.config_converter import get_base_moe_config
@@ -27,20 +29,14 @@ def _replace_qwen4_moe(
 
     text_config = hf_config.text_config
     moe_config_kwargs = get_base_moe_config(
-        hf_config=text_config,
-        ep_size=ep_info["ep_size"],
+        runtime_moe_config=engine_config.moe,
+        hidden_size=text_config.hidden_size,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        moe_ffn_hidden_size=text_config.moe_intermediate_size,
         num_moe_experts=text_config.num_experts,
+        moe_router_topk=text_config.num_experts_per_tok,
         moe_router_pre_softmax=not text_config.norm_topk_prob,
-        moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
-        moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
-        mega_moe=engine_config.moe.mega_moe,
-        moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
-        moe_virtual_expert_load_balance=(
-            engine_config.moe.virtual_expert_load_balance
-        ),
-        moe_apply_probs_on_unpermute=(
-            engine_config.moe.apply_probs_on_unpermute
-        ),
     )
     moe_layer = MoELayer(
         config=MoEConfig(**moe_config_kwargs),

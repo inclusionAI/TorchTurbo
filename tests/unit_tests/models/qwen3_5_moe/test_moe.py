@@ -110,7 +110,7 @@ def test_qwen_preserves_shared_gate_outputs_and_gradients(multimodal, checkpoint
     regular, candidate = replace(), replace()
     assert type(regular.experts) is GroupedMLP
     assert type(candidate.experts) is GroupedMLP
-    assert candidate.config.moe_token_dispatcher_type == "alltoall"
+    assert candidate.config.moe_token_dispatcher == "alltoall"
     with torch.no_grad():
         for parameter in regular.parameters():
             parameter.normal_(std=0.2)

@@ -27,7 +27,7 @@ class MoETokenDispatcher(ABC):
 
     def __init__(self, config: MoEConfig, ep_group: dist.ProcessGroup) -> None:
         self.config = config
-        self.ep_size = config.expert_model_parallel_size or 1
+        self.ep_size = dist.get_world_size(ep_group)
         self.ep_group = ep_group
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:

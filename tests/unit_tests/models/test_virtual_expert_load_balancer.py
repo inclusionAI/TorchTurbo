@@ -111,8 +111,8 @@ def _compare_training_step(layer, state, values):
 
 def _make_layer(group, seed, *, router_weights=((1., 0.), (-1., 0.), (0., 1.), (0., -1.))):
     config = MoEConfig(
-        hidden_size=2, moe_ffn_hidden_size=3, num_moe_experts=4, expert_model_parallel_size=2,
-        moe_router_topk=2, moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        hidden_size=2, moe_ffn_hidden_size=3, num_moe_experts=4,
+        moe_router_topk=2, moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
     )
     layer = MoELayer(config, group)
     generator = torch.Generator().manual_seed(seed)

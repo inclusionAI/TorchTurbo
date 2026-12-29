@@ -41,7 +41,7 @@ def _layer(*, on_input, use_lora=False, dtype=torch.float32, num_experts=2, mega
         moe_router_score_function="sigmoid", moe_router_dtype="fp32",
         moe_apply_probs_on_input=on_input, params_dtype=dtype,
     )
-    config.mega_moe.enable = mega_moe
+    config.moe_mega_kernel.enable = mega_moe
     layer = MoELayer(config, object())
     if use_lora:
         layer.experts = GroupedMLPLoRA(layer.experts, "default", r=2, lora_alpha=2)

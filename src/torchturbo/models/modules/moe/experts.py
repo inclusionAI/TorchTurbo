@@ -302,8 +302,8 @@ class MegaMoeGMM(GroupedMLP):
             ep_group=ep_group, num_experts=config.num_moe_experts,
             top_k=config.moe_router_topk, swiglu_limit=self.swiglu_limit,
             clamp_after_silu=config.moe_swiglu_clamp_gate_after_activation,
-            expert_balance=config.mega_moe.expert_balance,
-            max_tokens_per_rank=config.mega_moe.max_tokens_per_rank,
+            expert_balance=config.moe_mega_kernel.expert_balance,
+            max_tokens_per_rank=config.moe_mega_kernel.max_tokens_per_rank,
         )
 
     def forward(

@@ -1,3 +1,4 @@
+import torch.nn.functional as F
 from ...parallel import FSDPPlanSpec, FSDPParallelPlan
 from ..modules.moe.moe_layer import MoELayer, MoEConfig
 from ..modules.moe.config_converter import get_base_moe_config
@@ -18,21 +19,16 @@ def _replace_llada2_moe_only(
     ), "LLaDA2 diffusion does not support MoE aux/z losses; set both coefficients to 0."
 
     ep_group = ep_info["ep_group"]
-    ep_size = ep_info["ep_size"]
 
     llada_config_kwargs = get_base_moe_config(
-        hf_config=hf_config,
-        ep_size=ep_size,
+        runtime_moe_config=engine_config.moe,
+        hidden_size=hf_config.hidden_size,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        moe_ffn_hidden_size=hf_config.moe_intermediate_size,
         num_moe_experts=hf_config.num_experts,
+        moe_router_topk=hf_config.num_experts_per_tok,
         params_dtype=hf_config.torch_dtype,
-        mega_moe=engine_config.moe.mega_moe,
-        moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
-        moe_virtual_expert_load_balance=(
-            engine_config.moe.virtual_expert_load_balance
-        ),
-        moe_apply_probs_on_unpermute=(
-            engine_config.moe.apply_probs_on_unpermute
-        ),
         moe_router_score_function="sigmoid",
         # LLaDA2.1-mini uses topk=8 and group_topk=4, so the MoE layer's
         # topk // group_topk rule matches the native gate's top-2 group scores.

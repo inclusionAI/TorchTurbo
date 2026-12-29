@@ -345,7 +345,7 @@ def _run_sp_aux_loss_test(rank: int, world_size: int, init_file: str) -> None:
         for dispatcher in ("alltoall", "flex"):
             router = TopKRouter(
                 _router_config(
-                    expert_model_parallel_size=world_size, moe_token_dispatcher_type=dispatcher,
+                    moe_token_dispatcher=dispatcher,
                     moe_virtual_expert_load_balance=dispatcher == "flex",
                 ),
                 sp_group=dist.group.WORLD,

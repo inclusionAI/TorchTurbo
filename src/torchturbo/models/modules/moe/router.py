@@ -316,7 +316,7 @@ class TopKRouter(Router):
                 use_hash_routing=self.use_hash_routing,
                 hash_table=getattr(self, "tid2eid", None),
                 input_ids=input_ids,
-                compact_output=self.config.moe_virtual_expert_load_balance or self.config.mega_moe.enable,
+                compact_output=self.config.moe_virtual_expert_load_balance or self.config.moe_mega_kernel.enable,
             )
         else:
             raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")

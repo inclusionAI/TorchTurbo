@@ -55,8 +55,8 @@ def te_device(request, monkeypatch):
 
 def test_moonep_rejects_transformer_engine_experts():
     config = MoEConfig(
-        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4, expert_model_parallel_size=2,
-        moe_token_dispatcher_type="flex", moe_virtual_expert_load_balance=True,
+        hidden_size=8, moe_ffn_hidden_size=4, num_moe_experts=4,
+        moe_token_dispatcher="flex", moe_virtual_expert_load_balance=True,
     )
     with pytest.raises(ValueError, match="Virtual-expert.*TE"):
         expert_module.GroupedMLP(2, use_te=True, config=config)

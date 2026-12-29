@@ -1,23 +1,32 @@
-import torch.nn.functional as F
-from transformers import PretrainedConfig
+"""Map runtime MoE settings onto module ``MoEConfig`` kwargs."""
+
+import dataclasses
+
+from .moe_config import MoEConfig
 
 
-def get_base_moe_config(
-    hf_config: PretrainedConfig, ep_size: int, **override_config_kwargs
-) -> dict:
-    base_config_kwargs = dict(
-        # model arch
-        hidden_size=hf_config.hidden_size,
-        gated_linear_unit=True,
-        activation_func=F.silu,
-        # parallel
-        expert_model_parallel_size=ep_size,
-        # moe related params
-        moe_ffn_hidden_size=hf_config.moe_intermediate_size,
-        moe_router_load_balancing_type="none",
-        moe_router_topk=hf_config.num_experts_per_tok,
-        moe_token_dispatcher_type="alltoall",
-        moe_virtual_expert_load_balance=False,
-    )
-    base_config_kwargs.update(**override_config_kwargs)
-    return base_config_kwargs
+def get_base_moe_config(runtime_moe_config, **model_kwargs) -> dict:
+    """Keyword arguments for the module ``MoEConfig``.
+
+    Args:
+        runtime_moe_config: Runtime MoE config section provided by the
+            engine (``EngineConfig.moe``). Every field maps onto the
+            ``moe_``-prefixed ``MoEConfig`` field, so adding a runtime MoE
+            option requires no per-model plumbing.
+        **model_kwargs: Fixed model parameters that each model derives from
+            its own config, such as architecture and router behavior.
+            Mapping them onto ``MoEConfig`` fields is the model's
+            responsibility.
+    """
+    module_fields = {field.name for field in dataclasses.fields(MoEConfig)}
+    kwargs = {}
+    for field in dataclasses.fields(runtime_moe_config):
+        name = f"moe_{field.name}"
+        if name not in module_fields:
+            raise ValueError(
+                f"Runtime moe config field '{field.name}' has no MoEConfig "
+                f"field '{name}'."
+            )
+        kwargs[name] = getattr(runtime_moe_config, field.name)
+    kwargs.update(model_kwargs)
+    return kwargs
