@@ -129,11 +129,12 @@ def test_aux_loss_autoscaler_adds_scaled_gradient():
 
     MoEAuxLossAutoScaler.set_loss_scale(0.25)
     attached = MoEAuxLossAutoScaler.apply(main_loss, aux_loss)
+    # A later microbatch must not overwrite this graph's gradient scale.
+    MoEAuxLossAutoScaler.set_loss_scale(1.0)
     attached.backward()
 
     torch.testing.assert_close(attached, main_loss)
     torch.testing.assert_close(logits.grad, expected_grad)
-    MoEAuxLossAutoScaler.set_loss_scale(1.0)
 
 
 def test_token_aux_loss_ignores_padding_tokens():
@@ -807,10 +808,11 @@ def test_supervised_tokens_only_rescale_z_gradient(monkeypatch):
     logits = torch.randn(1, 4, 4, requires_grad=True)
     default = router.routing(logits)[0]
     metrics = router.pop_metrics()
-    scaled = router.routing(logits, z_loss_grad_scale=0.5)[0]
+    router.z_loss_scale = 1.0 / 4
+    scaled = router.routing(logits)[0]
     torch.testing.assert_close(default, scaled)
     torch.testing.assert_close(metrics, router.pop_metrics())
-    # Four routed tokens times 0.5 doubles just the z-loss contribution.
+    # The supervised denominator replaces the 1/GA scale for z-loss only.
     expected = default.square().sum() + z_loss_func(logits.reshape(-1, 4), 0.1) * 0.5
     torch.testing.assert_close(
         torch.autograd.grad(scaled.square().sum(), logits)[0],

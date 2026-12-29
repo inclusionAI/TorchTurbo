@@ -86,9 +86,15 @@ def test_flex_router_metadata_and_training_losses(hash_routing, virtual):
     padding = torch.tensor([[True, False, False], [False, True, False]])
     probs, routes, indices, _ = router(inputs, ids, padding)
     dense, ref_map, ref_indices, _ = reference(ref_inputs, ids, padding)
-    expected = dense.gather(1, ref_indices) if virtual else dense
-    torch.testing.assert_close(routes, ref_indices if virtual else ref_map)
-    torch.testing.assert_close(indices, ref_indices)
+    if virtual:
+        # Compact routes keep top-k order. Only dense routing sorts by expert ID.
+        torch.testing.assert_close(routes, indices)
+        torch.testing.assert_close(indices.sort(dim=-1).values, ref_indices)
+        expected = dense.gather(1, indices)
+    else:
+        torch.testing.assert_close(routes, ref_map)
+        torch.testing.assert_close(indices, ref_indices)
+        expected = dense
     torch.testing.assert_close(probs, expected)
     if not hash_routing:
         torch.testing.assert_close(router.local_tokens_per_expert, reference.local_tokens_per_expert)
@@ -278,13 +284,13 @@ def _router_config() -> MoEConfig:
     )
 
 
-def test_local_token_counts_are_absent_during_meta_construction():
+def test_local_token_counts_reserve_no_storage_during_meta_construction():
     with torch.device("meta"):
         router = TopKRouter(_router_config())
 
-    assert not hasattr(router, "local_tokens_per_expert")
-    assert "local_tokens_per_expert" not in router._buffers
-    assert "local_tokens_per_expert" not in router._non_persistent_buffers_set
+    assert router.local_tokens_per_expert is None
+    assert "local_tokens_per_expert" in router._non_persistent_buffers_set
+    assert "local_tokens_per_expert" not in router.state_dict()
 
 
 def test_local_token_counts_are_absent_when_expert_bias_is_disabled():
@@ -293,13 +299,13 @@ def test_local_token_counts_are_absent_when_expert_bias_is_disabled():
 
     router = TopKRouter(config)
 
-    assert not hasattr(router, "local_tokens_per_expert")
+    assert router.local_tokens_per_expert is None
 
 
-def test_local_token_counts_are_lazily_initialized_and_accumulated():
+def test_local_token_counts_are_initialized_and_accumulated():
     router = TopKRouter(_router_config())
-    assert not hasattr(router, "local_tokens_per_expert")
-    assert "local_tokens_per_expert" not in router._buffers
+    torch.testing.assert_close(router.local_tokens_per_expert, torch.zeros(3))
+    assert "local_tokens_per_expert" in router._non_persistent_buffers_set
 
     logits = torch.tensor(
         [

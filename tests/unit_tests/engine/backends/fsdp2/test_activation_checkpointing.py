@@ -124,7 +124,7 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
     )
     fsdp_kwargs = FSDP2Backend._build_fsdp_kwargs(backend, set())
     FSDP2Backend._apply_fsdp(
-        backend, candidate,
+        backend, list(candidate.named_modules()),
         [_FSDPUnit([candidate.experts], cpu_mesh), _FSDPUnit([candidate], cpu_mesh)],
         fsdp_kwargs,
     )
@@ -165,8 +165,8 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
             sum(y.float().square().sum() for y in expected).backward()
         # Replaying a checkpointed layer must count each valid token once.
         torch.testing.assert_close(
-            candidate.router.get_local_tokens_per_expert(),
-            reference.router.get_local_tokens_per_expert(),
+            candidate.router.local_tokens_per_expert,
+            reference.router.local_tokens_per_expert,
         )
         for output, ref_output in zip(outputs, expected, strict=True):
             torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
@@ -194,11 +194,50 @@ def test_fsdp_mixed_precision_keeps_regular_input_casting(cpu_mesh):
     model = nn.Linear(8, 4)
     backend = mixed_precision_backend()
     FSDP2Backend._apply_fsdp(
-        backend, model, [_FSDPUnit([model], cpu_mesh)],
+        backend, list(model.named_modules()), [_FSDPUnit([model], cpu_mesh)],
         FSDP2Backend._build_fsdp_kwargs(backend, set()),
     )
     output = model(torch.ones(2, 8, dtype=torch.float32))
     assert output.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_z_loss_recompute_uses_each_forwards_supervised_count(cpu_mesh, cpu_ops, use_reentrant):
+    torch.manual_seed(127)
+    layer = MoELayer(
+        MoEConfig(
+            hidden_size=4, moe_ffn_hidden_size=4, num_moe_experts=2,
+            gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+            moe_z_loss_coeff=0.1,
+        ),
+        dist.group.WORLD,
+        submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
+    )
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.normal_(std=0.1)
+    reference = layer.router.weight.detach().clone().requires_grad_()
+    FSDP2Backend._apply_activation_checkpointing(
+        mixed_precision_backend(use_reentrant), layer,
+        SimpleNamespace(modules={"": FSDPPlanSpec(activation_checkpoint=True)}),
+    )
+    fully_shard(layer, mesh=cpu_mesh)
+
+    outputs = []
+    for count in (2, 7):
+        inputs = MoERuntimeInputs()
+        inputs.set_z_loss_scale(torch.tensor(count), sp_size=1)
+        layer.set_runtime_inputs(inputs)
+        x = torch.randn(1, 3, 4, requires_grad=True)
+        outputs.append(layer(x)[0])
+        logits = x.detach() @ reference.T
+        (0.1 * logits.logsumexp(-1).square().sum() / count).backward()
+
+    # A later forward can switch back to the default before these graphs replay.
+    layer.set_runtime_inputs(MoERuntimeInputs())
+    sum(output.sum() * 0 for output in outputs).backward()
+    torch.testing.assert_close(layer.router.weight.grad.to_local(), reference.grad)
+    assert layer.router.z_loss_scale is None
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])

@@ -76,14 +76,22 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
     loss_scale = 1.0
 
     @staticmethod
-    def forward(ctx, output: torch.Tensor, aux_loss: torch.Tensor):
-        ctx.save_for_backward(aux_loss)
+    def forward(
+        ctx,
+        output: torch.Tensor,
+        aux_loss: torch.Tensor,
+        scale: float | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Bind the scale to this graph before another microbatch can change it.
+        if scale is None:
+            scale = MoEAuxLossAutoScaler.loss_scale
+        ctx.save_for_backward(torch.ones_like(aux_loss) * scale)
         return output
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (aux_loss,) = ctx.saved_tensors
-        return grad_output, torch.ones_like(aux_loss) * MoEAuxLossAutoScaler.loss_scale
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+        (grad_aux_loss,) = ctx.saved_tensors
+        return grad_output, grad_aux_loss, None
 
     @classmethod
     def set_loss_scale(cls, scale: float) -> None:

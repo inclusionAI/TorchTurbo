@@ -861,12 +861,12 @@ class TestEngineSetup:
         engine.compute_loss(model, _minimal_packed_inputs(padding_mask=padding_mask))
 
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
-        assert model.moe._runtime_inputs.z_loss_grad_scale is None
+        assert model.moe._runtime_inputs.z_loss_scale is None
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
 
         engine.config.moe.z_loss_normalization = "supervised_tokens"
         engine.compute_loss(model, _minimal_packed_inputs())  # Zero coefficient.
-        assert model.moe._runtime_inputs.z_loss_grad_scale is None
+        assert model.moe._runtime_inputs.z_loss_scale is None
         engine.config.moe.z_loss_coeff = 0.1
         with pytest.raises(ValueError, match="num_items_in_batch"):
             engine.compute_loss(model, _minimal_packed_inputs())
@@ -877,10 +877,10 @@ class TestEngineSetup:
         engine.compute_loss(
             model, _minimal_packed_inputs(), num_items_in_batch=8, gradient_accumulation_steps=2,
         )
-        assert model.moe._runtime_inputs.z_loss_grad_scale == 0.25
+        assert model.moe._runtime_inputs.z_loss_scale == 1.0 / 8
         assert MoEAuxLossAutoScaler.loss_scale == 0.5
         engine.compute_loss(model.eval(), _minimal_packed_inputs())
-        assert model.moe._runtime_inputs.z_loss_grad_scale is None
+        assert model.moe._runtime_inputs.z_loss_scale is None
 
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
@@ -1009,6 +1009,50 @@ class TestEngineSetup:
         assert calls[0][0] == (2, 1)
         assert engine.model.weight.grad is not None
         assert torch.isfinite(engine.model.weight.grad)
+
+    def test_forward_backward_batch_accumulates_expert_counts_across_calls(self, dummy_engine):
+        from torchturbo.models.modules.moe.moe_config import MoEConfig
+        from torchturbo.models.modules.moe.router import TopKRouter
+
+        class RoutedModel(TurboModel, nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.router = TopKRouter(MoEConfig(
+                    hidden_size=2, num_moe_experts=2, moe_router_topk=1,
+                    moe_router_score_function="sigmoid", moe_router_enable_expert_bias=True,
+                ))
+
+            def forward(self, input_ids):
+                logits = torch.nn.functional.one_hot(input_ids, 2).float().requires_grad_()
+                probs, _, _ = self.router.routing(logits)
+                return SimpleNamespace(logits=probs.unsqueeze(0))
+
+        engine = dummy_engine
+        engine.config.moe.expert_bias_update_rate = 1e-4
+        engine.model = RoutedModel()
+        TopKRouter.pack_expert_bias(engine.model, [engine.model.router], update_rate=1e-4)
+        engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+
+        def run(ids, forward_only=False):
+            engine.forward_backward_batch(
+                [{"orig_mb": {}, "padded_mb": {"input_ids": torch.tensor([ids])}}],
+                process_fn=lambda logits, *_: logits.sum(),
+                loss_fn=None,
+                loss_weight_fn=lambda _: torch.tensor(1.0),
+                forward_only=forward_only,
+            )
+
+        router = engine.model.router
+        run([0, 0])
+        with torch.no_grad():
+            run([1, 1], forward_only=True)
+        run([1])
+        assert not router.expert_bias.any()
+        torch.testing.assert_close(router.local_tokens_per_expert, torch.tensor([2., 1.]))
+
+        engine.finalize_model_grads()
+        torch.testing.assert_close(router.expert_bias, torch.tensor([-1e-4, 1e-4]))
+        assert not router.local_tokens_per_expert.any()
 
     def test_forward_backward_batch_forward_only_skips_backward(self):
         engine = object.__new__(TorchTurboEngine)

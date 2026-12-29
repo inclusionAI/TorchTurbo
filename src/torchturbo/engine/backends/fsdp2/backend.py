@@ -39,7 +39,11 @@ from torchturbo.models.modules.cpu_resident import (
     CPUResidentParameter,
 )
 from torchturbo.models.modules.lm_head import LMHead
-from torchturbo.models.modules.loss import chunk_loss, logits_loss
+from torchturbo.models.modules.loss import (
+    chunk_loss,
+    compute_supervised_token_normalizer,
+    logits_loss,
+)
 from torchturbo.models.modules.moe.router import TopKRouter
 from torchturbo.models.modules.vision import register_vision_balance
 from torchturbo.parallel import (
@@ -53,7 +57,6 @@ from ....logging import get_logger
 from ...backend_registry import register_backend
 from ...config import EngineConfig, ParameterGroup
 from ...distributed import assert_finite, init_process_group_if_needed
-from ...loss_normalization import compute_supervised_token_normalizer
 from ..base import BaseBackend
 from .checkpoint import FSDP2CheckpointManager
 from .config import CPUOffloadMode, FSDPConfig

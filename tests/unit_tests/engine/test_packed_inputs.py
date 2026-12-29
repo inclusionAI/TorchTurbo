@@ -59,8 +59,9 @@ def test_compute_loss_passes_cu_through_backend_and_model(
     engine = TorchTurboEngine.__new__(TorchTurboEngine)
     engine.backend = backend
 
-    def prepare_moe(model, inputs, gradient_accumulation_steps):
+    def prepare_moe(model, inputs, gradient_accumulation_steps, num_items_in_batch):
         calls.append("moe")
+        assert num_items_in_batch is None
         assert inputs["cu_seq_lens_q"].tolist() == [0, 2, 5]
 
     engine._prepare_moe_runtime = prepare_moe
@@ -83,7 +84,7 @@ def test_compute_loss_passes_cu_through_backend_and_model(
 
 
 def test_nonpacked_mask_is_rejected():
-    class ContractModel(TurboModel):
+    class ContractModel(TurboModel, torch.nn.Module):
         pass
 
     batch = {

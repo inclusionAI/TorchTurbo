@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from ..loss import compute_supervised_token_normalizer
 from .moe_config import MoEConfig
 from .router import TopKRouter
 from .token_dispatcher import (
@@ -34,11 +35,19 @@ class MoESubmodules:
 
 @dataclass
 class MoERuntimeInputs:
+    """MoE inputs captured with each forward for activation recomputation."""
+
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True
-    # Multiplier for the sum over routed tokens when using the LM denominator.
-    z_loss_grad_scale: float | torch.Tensor | None = None
+    z_loss_scale: float | torch.Tensor | None = None
+
+    def set_z_loss_scale(self, num_items_in_batch: int | torch.Tensor, sp_size: int) -> None:
+        """Use the full step's supervised-token denominator for z-loss gradients."""
+        normalizer = compute_supervised_token_normalizer(num_items_in_batch, sp_size)
+        if normalizer <= 0:
+            raise ValueError("The global optimizer step has no supervised tokens")
+        self.z_loss_scale = 1.0 / normalizer
 
 
 class BaseMoELayer(torch.nn.Module, ABC):
@@ -161,6 +170,10 @@ class MoELayer(BaseMoELayer):
                 self.submodules.shared_experts, config=self.config
             )
 
+    def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
+        super().set_runtime_inputs(inputs)
+        self.router.z_loss_scale = inputs.z_loss_scale
+
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Compute optional shared-expert outputs on the original hidden layout."""
         output = None
@@ -182,7 +195,6 @@ class MoELayer(BaseMoELayer):
             probs, routing_map, expert_indices, logits = self.router(
                 hidden_states, input_ids, self._runtime_inputs.padding_mask,
                 self._runtime_inputs.accumulate_tokens_per_expert,
-                z_loss_grad_scale=self._runtime_inputs.z_loss_grad_scale,
             )
             logits = logits.view(-1, logits.shape[-1])
             # Reuse stage variables so completed layouts are not kept alive here.

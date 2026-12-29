@@ -96,6 +96,27 @@ def test_repeated_training_advances_metrics_and_profiler_once_per_step(setup_tra
     assert plugin.close.call_count == 3
 
 
+def test_expert_bias_finalizes_after_last_backward_before_clipping(setup_trainer):
+    options, engine, _ = setup_trainer
+    trainer = _Trainer(**options)
+    accelerator = trainer.accelerator
+    weight = torch.tensor(1.0, requires_grad=True)
+    events = []
+    engine.finalize_model_grads.side_effect = lambda: events.append(("finalize", weight.grad.item()))
+    engine.clip_grad_norm_.side_effect = lambda *_: events.append(("clip", weight.grad.item()))
+
+    # One full accumulation window followed by a single remaining microbatch.
+    for sync in (False, True, True):
+        accelerator.sync_gradients = sync
+        accelerator.backward(2 * weight)
+        if sync:
+            accelerator.clip_grad_norm_([weight], 1.0)
+            weight.grad = None
+
+    assert events == [("finalize", 4.0), ("clip", 4.0), ("finalize", 2.0), ("clip", 2.0)]
+    engine.finish_step.assert_not_called()
+
+
 def test_profiling_failure_still_closes_plugin(setup_trainer, monkeypatch):
     options, engine, plugin = setup_trainer
     monkeypatch.setattr(engine_args, "get_torchturbo_args", lambda: engine_args.TorchTurboArgs(profiling=True))

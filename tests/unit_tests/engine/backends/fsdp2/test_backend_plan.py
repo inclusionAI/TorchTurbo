@@ -467,6 +467,44 @@ def test_inactive_modules_to_save_copy_gets_its_own_fsdp_unit(monkeypatch):
     assert set(inactive.parameters()).isdisjoint(ignored_params)
 
 
+def test_expert_bias_materialization_skips_inactive_peft_copy(monkeypatch):
+    other = pytest.importorskip("peft.utils.other")
+    from torchturbo.engine.config import EngineConfig
+    from torchturbo.models.modules.moe.moe_config import MoEConfig
+    from torchturbo.models.modules.moe.router import TopKRouter
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed.fsdp, "fully_shard", lambda *args, **kwargs: None)
+    config = EngineConfig.from_dict({"moe": {"expert_bias_update_rate": 1e-4}})
+    backend = FSDP2Backend(config, CpuRuntime())
+    model = TaggedModule("root")
+    with torch.device("meta"):
+        block = TaggedModule("block")
+        block.router = TopKRouter(MoEConfig(
+            hidden_size=2, num_moe_experts=4,
+            moe_router_score_function="sigmoid", moe_router_enable_expert_bias=True,
+        ))
+        model.block = other.ModulesToSaveWrapper(block, "default")
+        backend._resolved_parallel_plan = resolve_plan(model)
+        backend._shard_model(model, backend._resolved_parallel_plan)
+
+    backend.materialize(model)
+    active = model.block.modules_to_save["default"].router
+    inactive = model.block.original_module.router
+    active.expert_bias.fill_(0.25)
+    inactive.expert_bias.fill_(0.5)
+    backend.finalize_model_load(model)
+    ((bias, counts),) = TopKRouter._bias_buffers[model]
+    assert bias.shape == counts.shape == (1, 4)
+    assert active.expert_bias.data_ptr() == bias.data_ptr()
+    assert active.local_tokens_per_expert.data_ptr() == counts.data_ptr()
+    assert not counts.any()
+    assert inactive.local_tokens_per_expert is None
+    torch.testing.assert_close(bias, torch.full_like(bias, 0.25))
+    torch.testing.assert_close(inactive.expert_bias, torch.full((4,), 0.5))
+
+
 def test_no_shard_module_skips_descendant_wrapping(monkeypatch):
     calls = []
 

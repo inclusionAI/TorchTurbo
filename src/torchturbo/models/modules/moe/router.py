@@ -127,6 +127,7 @@ class TopKRouter(Router):
         self.input_jitter = None
         self.layer_number = layer_number
         self.sp_group = sp_group
+        self.z_loss_scale: float | torch.Tensor | None = None
         self._metrics = None
         self.use_hash_routing = self._is_hash_routing_layer()
 
@@ -267,7 +268,6 @@ class TopKRouter(Router):
         self,
         logits: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply router z-loss through the MoE loss autoscaler."""
         z_loss_coeff = self.config.moe_z_loss_coeff
@@ -309,12 +309,10 @@ class TopKRouter(Router):
             "z_loss": (z_loss / z_loss_coeff).detach(),
             "z_loss_scaled": z_loss.detach(),
         }
-        if z_loss_grad_scale is not None:
-            # Keep the reported z-loss as the routed-token mean. Only the
-            # backward contribution is rescaled to the supervised-token
-            # denominator used by the language-model loss.
-            z_loss = z_loss * (total_num_tokens * z_loss_grad_scale)
-        return MoEAuxLossAutoScaler.apply(logits, z_loss)
+        # Metrics use the routed-token mean. For supervised tokens the step
+        # denominator already includes all microbatches, so it replaces 1/GA.
+        scale = total_num_tokens * self.z_loss_scale if self.z_loss_scale is not None else None
+        return MoEAuxLossAutoScaler.apply(logits, z_loss, scale)
 
     def pop_metrics(self) -> dict[str, torch.Tensor]:
         metrics = self._metrics or {}
@@ -327,7 +325,6 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
-        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Top-k routing function
 
@@ -348,11 +345,7 @@ class TopKRouter(Router):
         if self.use_hash_routing and input_ids is None:
             raise ValueError("Hash routing requires input_ids.")
 
-        logits = self.apply_z_loss(
-            logits,
-            padding_mask=padding_mask,
-            z_loss_grad_scale=z_loss_grad_scale,
-        )
+        logits = self.apply_z_loss(logits, padding_mask=padding_mask)
 
         if self.routing_type == "none":
             # A naive top-k routing without load balancing
@@ -413,7 +406,6 @@ class TopKRouter(Router):
         input_ids: Optional[torch.Tensor] = None,
         padding_mask: torch.Tensor | None = None,
         accumulate_tokens_per_expert: bool = True,
-        z_loss_grad_scale: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Forward pass of the router.
@@ -424,11 +416,7 @@ class TopKRouter(Router):
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(
-            logits,
-            input_ids,
-            padding_mask,
-            accumulate_tokens_per_expert,
-            z_loss_grad_scale,
+            logits, input_ids, padding_mask, accumulate_tokens_per_expert
         )
 
         return probs, routing_map, expert_indices, logits
