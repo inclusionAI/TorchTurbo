@@ -102,7 +102,8 @@ def test_prepare_preserves_nested_tied_head_and_hooks(backend):
     expected = torch.autograd.grad(sum(t.sum() for t in reference), params)
     hook = Mock(return_value=None)
     with head.register_forward_hook(hook):
-        backend.prepare_model(model)
+        model = backend.setup_model_topology(model)
+        backend.apply_parallel_plan(model)
         logits = head(inputs), head(inputs * 2, detach_weight=True)
     assert hook.call_count == 2
     assert model.get_lm_head() is head
@@ -144,7 +145,8 @@ def test_detached_loss_matches_gradient_accumulation(backend, chunked, scale, fr
     model.requires_grad_(freeze != "main")
     model.mtp.requires_grad_(freeze != "mtp")
     reference = deepcopy(model)
-    backend.prepare_model(model)
+    model = backend.setup_model_topology(model)
+    backend.apply_parallel_plan(model)
 
     ids = torch.tensor([[1, 2, 3, 4]])
     weights = torch.tensor([[0.0, 1.0, 0.25, 2.0]])
@@ -191,7 +193,8 @@ def test_detached_loss_replays_backbone_and_backpropagates_once(backend, chunked
     reference = deepcopy(model)
     checkpointed = FSDPPlanSpec(activation_checkpoint=True)
     plan = FSDPParallelPlan(plan={"backbone": checkpointed, "lm_head": checkpointed})
-    backend.prepare_model(model, parallel_plan=plan)
+    model = backend.setup_model_topology(model, parallel_plan=plan)
+    backend.apply_parallel_plan(model, parallel_plan=plan)
     assert isinstance(model.get_lm_head(), LMHead)
     backend.finalize_model_load(model)
 
@@ -226,7 +229,8 @@ def test_direct_forward_and_engine_loss_share_detach_policy(backend, chunked, de
     reference = model(input_ids=ids, labels=ids, detach_draft=detach_heads).loss
     expected = torch.autograd.grad(reference, params, allow_unused=True)
 
-    backend.prepare_model(model)
+    model = backend.setup_model_topology(model)
+    backend.apply_parallel_plan(model)
     direct = model(input_ids=ids, labels=ids).loss
     torch.testing.assert_close(direct, reference)
     direct.backward()
@@ -247,12 +251,13 @@ def test_lora_with_detached_mtp_isolates_adapter_gradients(backend):
 
     model = _PredictorModel()
     model.config = PretrainedConfig()
-    wrapped = backend.prepare_model(
+    wrapped = backend.setup_model_topology(
         model,
         peft_config=peft.LoraConfig(
             r=2, target_modules=["backbone.0", "mtp"], init_lora_weights=False
         ),
     )
+    wrapped = backend.apply_parallel_plan(wrapped)
     assert isinstance(model.lm_head, LMHead)
     assert not model.lm_head.weight.requires_grad
     backbone = (
