@@ -7,7 +7,6 @@ Structure::
     ├── args.py              # TorchTurboArgs CLI definitions
     ├── config.py            # EngineConfig + common configs
     ├── core.py              # TorchTurboEngine facade
-    ├── expert_bias.py       # Router load-feedback controller
     ├── loss_normalization.py  # Engine-level loss normalization helpers
     ├── backend_registry.py  # register_backend / get_backend
     └── backends/
@@ -37,7 +36,6 @@ from .backends.fsdp2 import (
 )
 from .backends.base import BaseBackend, BaseCheckpointManager
 from .checkpoint import CheckpointFormat, ComponentStatus
-from .collectives import ProcessGroupCollectives
 from .config import (
     ActivationCheckpointingConfig,
     CheckpointConfig,
@@ -61,12 +59,6 @@ from .config import (
 )
 from .core import TorchTurboEngine
 from .distributed import init_process_group_if_needed
-from .expert_bias import (
-    ExpertBiasCollectives,
-    ExpertBiasController,
-    ExpertBiasRouter,
-    prepare_expert_bias_controller,
-)
 from .metrics import MetricTracker
 from .model_fqn import ModelFQNMap, build_model_fqn_map
 from .optimizers import (
@@ -106,10 +98,6 @@ __all__ = [
     "DSparkTrainingConfig",
     "EngineConfig",
     "FreezePolicy",
-    "ExpertBiasCollectives",
-    "ExpertBiasController",
-    "ExpertBiasRouter",
-    "prepare_expert_bias_controller",
     "LossChunkConfig",
     "MixedPrecisionPolicy",
     "MetricTracker",
@@ -128,7 +116,6 @@ __all__ = [
     "BaseCheckpointManager",
     "ComponentStatus",
     "CheckpointFormat",
-    "ProcessGroupCollectives",
     "FSDP2Backend",
     "FSDPConfig",
     # Optimizers

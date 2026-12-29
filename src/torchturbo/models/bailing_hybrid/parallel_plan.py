@@ -43,7 +43,7 @@ def _replace_moe_only(
         moe_router_topk_scaling_factor=hf_config.routed_scaling_factor,
         moe_router_score_function=hf_config.scoring_func,
         moe_router_dtype=hf_config.router_dtype,
-        moe_router_enable_expert_bias=True,
+        moe_router_enable_expert_bias=hf_config.moe_router_enable_expert_bias,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance

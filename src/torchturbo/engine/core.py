@@ -157,6 +157,10 @@ class TorchTurboEngine:
     Owns model preparation, distributed sharding, optimizer setup, loss
     computation, profiling, and checkpoint I/O.
 
+    In a custom loop using ``loss.backward()``, call ``finalize_model_grads()``
+    once after the last backward of a global batch, before clipping or
+    stepping the optimizer. The ms-swift adapter handles this automatically.
+
     Parameters
     ----------
     config:
@@ -168,7 +172,6 @@ class TorchTurboEngine:
 
         # Setup
         engine.prepare_model("/path/to/model")
-        engine.prepare_expert_bias()
         engine.prepare_optimizer(
             optimizer_cls=torch.optim.AdamW,
             lr=1e-4,
@@ -225,7 +228,6 @@ class TorchTurboEngine:
         self.model: nn.Module | None = None
         self.model_name_or_path: str | None = None
         self.optimizer: torch.optim.Optimizer | None = None
-        self.expert_bias_controller: Any = None
         self.lr_scheduler: Any = None
         self.parallel_plan: Any = None
 
@@ -626,34 +628,6 @@ class TorchTurboEngine:
 
     def _get_parallel_context(self) -> dict[str, Any]:
         return self.backend.get_parallel_context()
-
-    # ------------------------------------------------------------------
-    # Router policy
-    # ------------------------------------------------------------------
-
-    def prepare_expert_bias(self) -> Any:
-        """Prepare Expert Bias feedback for the prepared model."""
-        if self.model is None:
-            raise RuntimeError("No model prepared. Call engine.prepare_model() first.")
-        if self.expert_bias_controller is not None:
-            return self.expert_bias_controller
-
-        from .expert_bias import prepare_expert_bias_controller
-
-        moe = self.config.moe
-        get_collectives = getattr(self.backend, "get_expert_bias_collectives", None)
-        self.expert_bias_controller = prepare_expert_bias_controller(
-            self.model,
-            update_rate=moe.expert_bias_update_rate,
-            zero_mean=moe.expert_bias_zero_mean,
-            collectives=get_collectives() if get_collectives is not None else None,
-        )
-        return self.expert_bias_controller
-
-    def update_expert_bias(self) -> None:
-        """Apply Expert Bias feedback after a logical training step."""
-        if self.expert_bias_controller is not None:
-            self.expert_bias_controller.update_expert_bias()
 
     # ------------------------------------------------------------------
     # Optimizer & LR scheduler
@@ -1159,6 +1133,18 @@ class TorchTurboEngine:
         for module in moe_layers:
             module.set_runtime_inputs(runtime_inputs)
 
+    def finalize_model_grads(self) -> None:
+        """Finalize global-batch router counts after FSDP backward, before clipping."""
+        moe = self.config.moe
+        if moe.expert_bias_update_rate or moe.expert_bias_zero_mean:
+            from ..models.modules.moe.router import TopKRouter
+
+            TopKRouter.update_expert_bias(
+                self.model,
+                update_rate=moe.expert_bias_update_rate,
+                zero_mean=moe.expert_bias_zero_mean,
+            )
+
     def compute_loss(
         self,
         model: nn.Module,
@@ -1380,6 +1366,9 @@ class TorchTurboEngine:
         ] = None,
     ) -> None:
         """Run packed-token forward and optional backward over micro-batches.
+
+        A training step may span multiple calls. For expert bias updates, call
+        ``finalize_model_grads()`` once after the last backward, before clipping.
 
         ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
         each packed micro-batch (matching its ``Callable[..., torch.Tensor]``

@@ -40,6 +40,7 @@ from torchturbo.models.modules.cpu_resident import (
 )
 from torchturbo.models.modules.lm_head import LMHead
 from torchturbo.models.modules.loss import chunk_loss, logits_loss
+from torchturbo.models.modules.moe.router import TopKRouter
 from torchturbo.models.modules.vision import register_vision_balance
 from torchturbo.parallel import (
     FSDPParallelPlan,
@@ -50,7 +51,6 @@ from torchturbo.utils.torch_utils import torch_version
 
 from ....logging import get_logger
 from ...backend_registry import register_backend
-from ...collectives import ProcessGroupCollectives
 from ...config import EngineConfig, ParameterGroup
 from ...distributed import assert_finite, init_process_group_if_needed
 from ...loss_normalization import compute_supervised_token_normalizer
@@ -178,6 +178,7 @@ class FSDP2Backend(BaseBackend):
         self.gradient_scaling_factor = 1.0
         self.parallel_plan: FSDPParallelPlan = None
         self._resolved_parallel_plan: _ResolvedFSDPPlan | None = None
+        self._pending_routers: list[TopKRouter] = []
 
     def _create_sp_group(self, sp_size: int) -> dist.ProcessGroup | None:
         """Create sequence parallel process group.
@@ -603,6 +604,11 @@ class FSDP2Backend(BaseBackend):
         # Register after loading or materialization because assign=True can
         # replace parameter objects and discard hooks registered earlier.
         self._register_no_shard_params_grad_sync(model)
+        # assign=True also replaces router buffers. Bind only the loaded values.
+        TopKRouter.pack_expert_bias(
+            model, self._pending_routers, update_rate=self.config.moe.expert_bias_update_rate
+        )
+        self._pending_routers.clear()
         return model
 
     def _build_fsdp_kwargs(
@@ -639,7 +645,7 @@ class FSDP2Backend(BaseBackend):
 
     def _apply_fsdp(
         self,
-        model: nn.Module,
+        named_modules: Sequence[tuple[str, nn.Module]],
         units: list[_FSDPUnit],
         fsdp_kwargs: dict[str, Any],
     ) -> None:
@@ -649,7 +655,7 @@ class FSDP2Backend(BaseBackend):
 
         expert_modules = {
             module.experts
-            for module in model.modules()
+            for _, module in named_modules
             if isinstance(module, BaseMoELayer)
         }
         mp_policy = fsdp_kwargs.get("mp_policy")
@@ -660,7 +666,7 @@ class FSDP2Backend(BaseBackend):
 
         applied: set[int] = set()
 
-        for _, module in reversed(list(model.named_modules())):
+        for _, module in reversed(named_modules):
             item = unit_by_module_id.get(id(module))
             if item is None:
                 continue
@@ -1207,8 +1213,6 @@ class FSDP2Backend(BaseBackend):
         return weight, prepared_reference, loss_anchor
 
     def _shard_model(self, model: nn.Module, plan: _ResolvedFSDPPlan) -> nn.Module:
-        named_modules = list(model.named_modules())
-
         # no_shard identification is shared with _register_no_shard_params_grad_sync
         # via _collect_no_shard so both stay in sync. Module-level matches replicate
         # a whole subtree: mark _fsdp_no_shard so the wrap passes below skip it.
@@ -1221,6 +1225,14 @@ class FSDP2Backend(BaseBackend):
             for root in inactive_roots
             for child in root.modules()
         }
+        # Keep the active routers in model order until checkpoint assignment.
+        named_modules = []
+        self._pending_routers = []
+        for name, module in model.named_modules():
+            named_modules.append((name, module))
+            if isinstance(module, TopKRouter) and id(module) not in inactive_subtree_modules:
+                self._pending_routers.append(module)
+
         for submodule in no_shard_modules:
             for child in submodule.modules():
                 if id(child) in inactive_subtree_modules:
@@ -1307,7 +1319,7 @@ class FSDP2Backend(BaseBackend):
                 _add_unit(child, self._world_mesh)
 
         units = self._optimize_fsdp_units(model, units)
-        self._apply_fsdp(model=model, units=units, fsdp_kwargs=fsdp_kwargs)
+        self._apply_fsdp(named_modules, units, fsdp_kwargs)
 
         return model
 
@@ -1395,15 +1407,6 @@ class FSDP2Backend(BaseBackend):
             "sp": self.get_sp_info(),
             "ep": self.get_ep_info(),
         }
-
-    def get_expert_bias_collectives(self):
-        """Provide the world reduction used by Engine-owned bias feedback."""
-        moe = self.config.moe
-        if not (moe.expert_bias_update_rate or moe.expert_bias_zero_mean):
-            return None
-        return ProcessGroupCollectives(
-            self._world_mesh.get_group() if self._world_mesh is not None else None
-        )
 
     def prepare_optimizer(
         self,
