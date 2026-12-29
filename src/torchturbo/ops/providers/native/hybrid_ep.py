@@ -25,6 +25,20 @@ class TorchHybridEPDispatch(OpImpl):
     _permute = TorchMoEMaskPermutation()
     _sort_chunks = TorchMoESortChunks()
     _chunk_metadata_on_device = False
+    # Pinned staging buffer for host count metadata, reused across dispatches.
+    _host_counts_cache: torch.Tensor | None = None
+
+    def _pinned_counts(
+        self, numel: int, dtype: torch.dtype, device: torch.device,
+    ) -> torch.Tensor:
+        cache = self._host_counts_cache
+        if cache is None or cache.numel() != numel or cache.dtype != dtype:
+            # Only pin accelerator sources; pinning is unavailable on plain CPU.
+            cache = torch.empty(
+                numel, dtype=dtype, device="cpu", pin_memory=device.type != "cpu",
+            )
+            self._host_counts_cache = cache
+        return cache
 
     @override
     def __call__(
@@ -94,12 +108,10 @@ class TorchHybridEPDispatch(OpImpl):
         else:
             num_global_tokens_per_local_expert = num_local_tokens_per_expert.unsqueeze(0)
 
-        # Copy count metadata to pinned host memory on the caller's D2H side
-        # stream, overlapping the permutation (a pageable copy would block
-        # even with ``non_blocking=True``). Device-counts backends keep
-        # ep_size == 1 counts on device and skip the copy. Only pin
-        # accelerator sources; pinning is meaningless (and unavailable) on
-        # plain CPU.
+        # Copy count metadata into the pinned staging buffer on the caller's
+        # D2H side stream, overlapping the permutation (a pageable copy would
+        # block even with ``non_blocking=True``). Device-counts backends keep
+        # ep_size == 1 counts on device and skip the copy.
         needs_host_counts = ep_size > 1 or not self._chunk_metadata_on_device
         if needs_host_counts:
             current_stream = self.device_runtime.current_stream()
@@ -107,24 +119,25 @@ class TorchHybridEPDispatch(OpImpl):
                 dtoh_stream.wait_stream(current_stream)
 
         if ep_size > 1:
+            host_metadata = self._pinned_counts(
+                ep_size * (num_local_experts + 1),
+                num_global_tokens_per_local_expert.dtype,
+                num_global_tokens_per_local_expert.device,
+            )
             with self.device_runtime.stream(dtoh_stream):
-                metadata = torch.cat((
-                    input_splits_tensor,
-                    num_global_tokens_per_local_expert.flatten(),
-                ))
-                host_metadata = torch.empty_like(
-                    metadata, device="cpu",
-                    pin_memory=metadata.device.type != "cpu",
+                host_metadata[:ep_size].copy_(input_splits_tensor, non_blocking=True)
+                host_metadata[ep_size:].copy_(
+                    num_global_tokens_per_local_expert.reshape(-1), non_blocking=True,
                 )
-                host_metadata.copy_(metadata, non_blocking=True)
         elif not self._chunk_metadata_on_device:
+            host_tokens_per_expert = self._pinned_counts(
+                num_local_tokens_per_expert.numel(),
+                num_local_tokens_per_expert.dtype,
+                num_local_tokens_per_expert.device,
+            )
             with self.device_runtime.stream(dtoh_stream):
-                host_tokens_per_expert = torch.empty_like(
-                    num_local_tokens_per_expert, device="cpu",
-                    pin_memory=num_local_tokens_per_expert.device.type != "cpu",
-                )
                 host_tokens_per_expert.copy_(
-                    num_local_tokens_per_expert, non_blocking=True,
+                    num_local_tokens_per_expert.reshape(-1), non_blocking=True,
                 )
 
         # Routes carry no padding, so the permutation starts on the main
@@ -134,20 +147,25 @@ class TorchHybridEPDispatch(OpImpl):
         )
 
         # Host split lists feed all_to_all. Wait for the side-stream copy to
-        # land before converting to Python lists; the permutation was already
-        # enqueued on the main stream and can run while the copy is in flight.
+        # land, then build the split lists in plain Python; the permutation
+        # was already enqueued and can run while the copy is in flight.
         if needs_host_counts:
             self.device_runtime.synchronize_stream(dtoh_stream)
         if ep_size > 1:
-            input_splits = host_metadata[:ep_size].tolist()
-            received_counts = host_metadata[ep_size:].view(ep_size, num_local_experts)
-            output_splits = received_counts.sum(dim=1).tolist()
+            metadata = host_metadata.tolist()
+            input_splits = metadata[:ep_size]
+            received_flat = metadata[ep_size:]
+            output_splits = [
+                sum(received_flat[rank * num_local_experts:(rank + 1) * num_local_experts])
+                for rank in range(ep_size)
+            ]
             if self._chunk_metadata_on_device:
                 # Keep per-expert counts on device so the expert grouped
                 # matmuls use them directly instead of paying a D2H/H2D round
                 # trip through host_metadata.
                 tokens_per_expert = num_global_tokens_per_local_expert.sum(dim=0)
             else:
+                received_counts = host_metadata[ep_size:].view(ep_size, num_local_experts)
                 tokens_per_expert = received_counts.sum(dim=0)
                 num_global_tokens_per_local_expert = received_counts
         else:
