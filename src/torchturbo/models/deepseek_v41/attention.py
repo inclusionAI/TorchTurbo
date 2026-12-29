@@ -13,11 +13,15 @@ from ..modules.attention.ulysses import (
     slice_input_tensor,
 )
 from .modeling_deepseek_v41 import (
+    AttentionLossInputs,
+    DeepseekV41Attention,
     DeepseekV41Compressor,
     DeepseekV41DecoderLayer,
     DeepseekV41Indexer,
     DeepseekV41InnerAttentionOps,
     SharedAttentionState,
+    _select_kv_rows,
+    get_window_topk_idxs,
 )
 from .packed_metadata import (
     IndexerLayout,
@@ -259,3 +263,111 @@ def select_indexer_blocks(
     indices = out.unsqueeze(0)
     metadata.record_indexer_selection(indices, ratio, in_range)
     return indices, pool
+
+
+def packed_indexer_kl_sum(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    selected: torch.Tensor,
+    targets: torch.Tensor,
+    metadata: PackedAttentionMetadata,
+    *,
+    ratio: int,
+) -> torch.Tensor:
+    """Pack only local queries with the visible prefix of each sample's keys."""
+    width = query.size(1)
+    metadata.validate_selection(width, selected, ratio)
+    layout = metadata.indexer_layout(width, ratio)
+    if not layout.query_runs:
+        return query.reshape(-1)[:0].float().sum() + key.reshape(-1)[:0].sum() + weights.reshape(-1)[:0].sum()
+
+    # Preserve the Indexer slot order so every target stays paired with its key.
+    picks = pack_rows(selected, layout.query_runs)
+    slots = torch.where(picks >= 0, picks - layout.key_offsets, -1).int()
+    probabilities = pack_rows(targets, layout.query_runs)
+    return ops.sli_kl_loss(
+        *_pack_indexer_inputs(layout, query, key, weights), slots.unsqueeze(1), probabilities.unsqueeze(1),
+        cu_seqlens_q=layout.query_cu, cu_seqlens_k=layout.key_cu, cmp_residual_k=layout.residuals,
+        cmp_ratio=ratio, max_seqlen_q=layout.max_query, max_seqlen_k=layout.max_key,
+    )
+
+
+def _target_logits(
+    q: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, scale: float,
+) -> torch.Tensor:
+    rows = _select_kv_rows(kv, slots.clamp_min(0).long()).float()
+    logits = (q @ rows.transpose(-1, -2)) * scale
+    return logits.masked_fill_(slots.unsqueeze(2) < 0, -torch.inf)
+
+
+@torch.no_grad()
+def compressed_attention_target(
+    query: torch.Tensor,
+    original: torch.Tensor,
+    compressed: torch.Tensor,
+    window_slots: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    sinks: torch.Tensor,
+    scale: float,
+    *,
+    window_offset: int = 0,
+    block_offset: int = 0,
+) -> torch.Tensor:
+    """Build detached, per-query CSA2 teacher distributions in bounded chunks."""
+
+    def block_target(rows: slice) -> torch.Tensor:
+        q = query[:, rows].float()
+        picks = compressed_slots[:, rows]
+        # Negative slots stay masked after rebasing the compact KV buffers.
+        window = window_slots[:, rows]
+        if window_offset:
+            window = window - window_offset
+        if block_offset:
+            picks = picks - block_offset
+        window_logits = _target_logits(q, original, window, scale)
+        compressed_logits = _target_logits(q, compressed, picks, scale)
+        sink = sinks.float().view(1, 1, -1, 1).expand(q.size(0), q.size(1), -1, -1)
+        joint = torch.cat((window_logits, sink, compressed_logits), dim=-1).softmax(-1)
+        # Include SWA and sink in each head before normalizing across compressed keys.
+        target = joint[..., -picks.size(-1):].sum(dim=2)
+        return target / target.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(target.dtype).tiny)
+
+    # Release the gathered KV and logits before starting the next block.
+    block_size = 32
+    targets = query.new_empty(compressed_slots.shape, dtype=torch.float32)
+    for start in range(0, query.size(1), block_size):
+        rows = slice(start, start + block_size)
+        targets[:, rows] = block_target(rows)
+    return targets
+
+
+def indexer_attention_loss(
+    attention: DeepseekV41Attention,
+    inputs: AttentionLossInputs,
+) -> torch.Tensor:
+    """Compute the local loss contribution without backpropagating into the backbone."""
+    if (
+        inputs.index_key is None or inputs.compressed is None
+        or inputs.selected is None or inputs.selected.size(-1) == 0
+    ):
+        # Keep zero gradients for FSDP even when only other shards contribute.
+        return sum(parameter.reshape(-1)[:0].float().sum() for parameter in attention.indexer.parameters())
+    window_slots = inputs.window_slots
+    if window_slots is None:
+        rows = inputs.metadata.query_span(inputs.query.size(1))
+        window_slots = get_window_topk_idxs(
+            attention.pre_attention_ops.window_size, inputs.original.size(0), inputs.metadata.segment_ids.size(1),
+            inputs.original.device, inputs.metadata.segment_ids, query_start=rows.start, query_end=rows.stop,
+        )
+    layout = inputs.metadata.indexer_layout(inputs.query.size(1), attention.compress_ratio)
+    target = compressed_attention_target(
+        inputs.query, inputs.original, inputs.compressed, window_slots, inputs.selected,
+        attention.attn_sink, attention.inner_attention_ops.softmax_scale,
+        window_offset=inputs.metadata.window_offset(inputs.original.size(1), inputs.query.size(1)),
+        block_offset=layout.storage_offset(inputs.compressed.size(1)),
+    )
+    return packed_indexer_kl_sum(
+        inputs.index_query, inputs.index_key, inputs.index_weights, inputs.selected, target,
+        inputs.metadata, ratio=attention.compress_ratio,
+    )

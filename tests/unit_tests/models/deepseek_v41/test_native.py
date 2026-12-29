@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.models import get_model
@@ -14,6 +15,20 @@ from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41Fo
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 
 from .helpers import packed_batch
+
+
+def test_packed_kl_does_not_request_ce_mask_or_loss_hook(config):
+    config.text_config.indexer_kl_loss_coeff = 0.25
+    model = TurboDeepseekV41ForCausalLM(config).eval()
+    batch = packed_batch()
+    assert "loss_mask" not in model.on_prepare_inputs(batch)
+    labels = batch.pop("labels")
+    with torch.no_grad():
+        outputs = model(**model.on_prepare_inputs(batch))
+    assert type(outputs) is CausalLMOutputWithPast
+    model.train()
+    assert not hasattr(model, "on_lm_loss")
+    assert "loss_mask" not in model.on_prepare_inputs(dict(batch, labels=labels))
 
 
 def test_registration_and_hf_round_trip(model, model_path):

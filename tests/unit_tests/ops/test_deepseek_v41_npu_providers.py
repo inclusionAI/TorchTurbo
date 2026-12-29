@@ -1,6 +1,7 @@
 """Exercise NPU provider discovery and the model call sites with CPU tensors."""
 
 import importlib
+import math
 import sys
 from dataclasses import replace
 from types import MethodType, ModuleType, SimpleNamespace
@@ -321,3 +322,46 @@ def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):
     assert x.grad[:, 5].count_nonzero() == 0
     for weight in (model.wkv.weight, model.wgate.weight, model.norm.weight):
         assert weight.grad.dtype == torch.float32
+
+
+def test_kl_paired_slots_sum_and_upstream_gradient(vendor, monkeypatch):
+    from torchturbo.ops.providers.npu import sparse_lightning_indexer_kl_loss_grad as kl
+
+    monkeypatch.setattr(kl, "_SORT_ELEMENTS", 6)  # Two rows and a partial final chunk.
+    metadata = torch.tensor([42])
+
+    def make_metadata(*dims, **kwargs):
+        assert dims == (2, 1, 4)
+        assert kwargs["batch_size"] == 1 and kwargs["topk"] == 3
+        assert kwargs["layout_q"] == kwargs["layout_k"] == "TND"
+        assert kwargs["mask_mode"] == 3 and kwargs["cmp_ratio"] == 1
+        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 3
+        return metadata
+
+    def grad(q, k, w, indices, target, **kwargs):
+        assert q.dtype == k.dtype == torch.bfloat16 and w.dtype == torch.float32
+        assert kwargs["metadata"] is metadata and kwargs["cmp_ratio"] == 1
+        assert "max_seqlen_q" not in kwargs and "max_seqlen_k" not in kwargs
+        assert indices.tolist() == [[[0, -1, -1]], [[1, 0, -1]], [[2, 1, -1]]]
+        assert target.tolist() == [[[0, 0, 0]], [[0.375, 0.125, 0]], [[0.125, 0.125, 0]]]
+        prob = torch.tensor([[[1, math.nan, math.nan]], [[0.5, 0.5, math.nan]], [[0.5, 0.5, math.nan]]])
+        return q, k * 2, w * 3, prob
+
+    vendor.sparse_lightning_indexer_kl_loss_grad_metadata = make_metadata
+    vendor.sparse_lightning_indexer_kl_loss_grad = grad
+    _dispatch(monkeypatch, "sli_kl_loss")
+    inputs = [torch.ones(shape, requires_grad=True) for shape in ((3, 2, 4), (3, 1, 4), (3, 2))]
+    # One ignored row, one half-mass row, and one exact match after normalization.
+    target = torch.tensor([[[0, 0, 0]], [[0, 0.375, 0.125]], [[0.125, 0, 0.125]]], requires_grad=True)
+    packed = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 3], dtype=torch.int32), 3)
+    slots = torch.tensor([[[0, -1, -1], [-1, 1, 0], [2, -1, 1]]])
+    q, k, w = inputs
+    loss = attention.packed_indexer_kl_sum(
+        q[None], k.transpose(0, 1), w[None], slots, target.transpose(0, 1),
+        packed, ratio=1,
+    )
+    assert loss.item() == pytest.approx(0.5 * (0.75 * math.log(1.5) + 0.25 * math.log(0.5)))
+    (loss * 0.25).backward()
+    assert target.grad is None
+    for i, tensor in enumerate(inputs, 1):
+        torch.testing.assert_close(tensor.grad, tensor.detach() * (i * 0.25), rtol=0, atol=0)

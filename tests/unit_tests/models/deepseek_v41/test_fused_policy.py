@@ -53,6 +53,21 @@ def test_packed_native_dispatch_matches_model(config, npu_dispatcher, policy):
     torch.testing.assert_close(run(), reference, atol=1e-6, rtol=1e-5)
 
 
+def test_native_indexer_kl_is_differentiable(config, npu_dispatcher):
+    torch.manual_seed(1806)
+    config.text_config.indexer_kl_loss_coeff = 0.25
+    npu_dispatcher({}, policy=OpPolicy.NATIVE)
+    engine = EngineConfig(ops=OpsConfig(policy=OpPolicy.NATIVE))
+    with TurboDeepseekV41ForCausalLM.init_context(config, engine):
+        model = TurboDeepseekV41ForCausalLM._from_config(config)
+        model.on_parallelized({"sp": {"sp_size": 1, "sp_rank": 0, "sp_group": None}})
+    out = model.train()(input_ids=torch.tensor([[4, 5, 6, 7, 8, 9]]), indexer_step_tokens=6)
+    (out.logits.sum() * 0).backward()
+    grads = [p.grad for p in model.layers[1].attn.indexer.parameters()]
+    assert all(g is not None and g.isfinite().all() for g in grads)
+    assert any(g.count_nonzero() for g in grads)
+
+
 def test_custom_policy_rejects_missing_mla(config, npu_dispatcher):
     config.text_config.hidden_size, config.text_config.hc_mult = 1024, 4
     config.text_config.head_dim = 512
@@ -70,6 +85,13 @@ def test_native_policy_honors_explicit_override(config, npu_dispatcher):
     rms.assert_called_once()
     assert model.layers[0].hc_post.forward.__func__ is npu._mhc_post
     assert model.sequence_parallel is None
+
+
+def test_kl_override_requires_positive_coefficient(config, npu_dispatcher):
+    overrides = {"sli_kl_loss": "test::sli_kl_loss"}
+    npu_dispatcher({"sli_kl_loss": torch.mul}, overrides)
+    with pytest.raises(ValueError, match="positive indexer_kl_loss_coeff"):
+        _build(config, EngineConfig(ops=OpsConfig(overrides=overrides)))
 
 
 @pytest.mark.parametrize("value", [[], ["rms_norm"]])
@@ -100,6 +122,10 @@ def test_sp_honors_fused_mla_override_under_native_policy(config, npu_dispatcher
     npu_dispatcher({"sparse_flash_mla": torch.add}, overrides, policy=OpPolicy.NATIVE)
     engine = EngineConfig(ops=OpsConfig(policy=OpPolicy.NATIVE, overrides=overrides))
     npu.validate_training(config.text_config, engine, sp_size=16)
+
+    config.text_config.indexer_kl_loss_coeff = 0.25
+    with pytest.raises(RuntimeError, match="sli_kl_loss"):
+        npu.validate_training(config.text_config, engine, sp_size=16)
 
 
 def test_explicit_mhc_override_requires_fixed_iterations(config, npu_dispatcher):
@@ -215,6 +241,65 @@ def test_unpooled_compressor_gathers_projected_rows_before_trimming(config, npu_
     params = (x, *module.parameters())
     torch.testing.assert_close(torch.autograd.grad(actual, params, upstream),
                                torch.autograd.grad(expected, params, upstream), atol=1e-4, rtol=1e-4)
+
+
+def test_fused_mla_reuses_projections_and_trains_all_valid_queries(config, monkeypatch, npu_dispatcher):
+    text = config.text_config
+    text.head_dim, text.sliding_window, text.index_head_dim = 512, 128, 128
+    text.index_topk, text.indexer_kl_loss_coeff = 512, 0.25
+    text.index_source_layer_ids, text.candidate_source_layer_id = [1, 2], 1
+    ids = torch.tensor([[4, 5, 6, 7]])
+    slots = torch.zeros((ids.numel(), 1, 1), dtype=torch.int32)
+    pool = slots.new_zeros((ids.numel(), 1, text.candidate_topk_blocks))
+    reindex = Mock(return_value=slots)
+    kl = Mock(side_effect=lambda q, k, w, *args, **kwargs: q.float().sum() + k.float().sum() + w.sum())
+    npu_dispatcher({
+        "sparse_flash_mla": lambda q, *args, **kwargs: q,
+        "lightning_indexer_v2": lambda *args, **kwargs: (slots, pool),
+        "sparse_lightning_indexer": reindex,
+        "sli_kl_loss": kl,
+    })
+    with TurboDeepseekV41ForCausalLM.init_context(config, EngineConfig()):
+        model = TurboDeepseekV41ForCausalLM._from_config(config)
+        model.on_parallelized({"sp": {"sp_size": 1, "sp_group": None, "sp_rank": 0}})
+    windows = Mock(wraps=attention.get_window_topk_idxs)
+    monkeypatch.setattr(attention, "get_window_topk_idxs", windows)
+    monkeypatch.setattr(modeling_deepseek_v41, "get_window_topk_idxs", windows)
+    segments = torch.tensor([[1, 1, 2, 2]])
+    reference = model.eval()(input_ids=ids, attention_mask=segments).logits
+    empty = model.train()(input_ids=ids, attention_mask=torch.arange(1, 5)[None], indexer_step_tokens=1)
+    windows.assert_not_called()
+    params = [p for layer in model.layers[1:] for p in layer.attn.indexer.parameters()]
+    assert all(g.count_nonzero() == 0 for g in torch.autograd.grad(empty.logits.sum(), params))
+    reindex.reset_mock()
+
+    projections = []
+    for layer in model.layers[1:]:
+        indexer = layer.attn.indexer
+        for module in (layer.attn_norm, layer.attn.wq_a, indexer.wq_b, indexer.weights_proj):
+            spy = Mock(wraps=module.forward)
+            monkeypatch.setattr(module, "forward", spy)
+            projections.append(spy)
+    output = model(input_ids=ids, attention_mask=segments, indexer_step_tokens=1)
+    reindex.assert_called_once()
+    assert reindex.call_args.args[4] is pool
+    # One supervised LM label, two queries with visible compressed blocks.
+    probabilities = kl.call_args.args[4]
+    torch.testing.assert_close(probabilities.flatten(), torch.tensor([0.0, 1.0, 0.0, 1.0]))
+    assert "auxiliary_loss_sum" not in output
+    for name in ("cu_seqlens_q", "cu_seqlens_k", "cmp_residual_k"):
+        assert reindex.call_args.kwargs[name] is kl.call_args.kwargs[name]
+    assert windows.call_count == 2
+    for spy in projections:
+        spy.assert_called_once()
+    torch.testing.assert_close(output.logits, reference)
+    # A zero incoming LM gradient leaves only the detached Indexer branch active.
+    (output.logits.sum() * 0).backward()
+    for name, param in model.named_parameters():
+        if ".indexer." in name:
+            assert param.grad is not None, name
+        elif param.grad is not None:
+            assert not param.grad.any(), name
 
 
 @pytest.mark.parametrize("name", ["lightning_indexer_v2", "sparse_lightning_indexer"])

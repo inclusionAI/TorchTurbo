@@ -8,6 +8,7 @@ Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
+from collections.abc import Callable
 from functools import wraps
 from typing import Any, NamedTuple, NoReturn, Optional, Self
 
@@ -725,9 +726,26 @@ class DeepseekV41PostAttentionOps(nn.Module):
         return wo_b(o.reshape(bsz, seqlen, -1))
 
 
+class AttentionLossInputs(NamedTuple):
+    """Projections shared by block selection and the optional training objective."""
+
+    query: torch.Tensor
+    original: torch.Tensor
+    compressed: torch.Tensor | None
+    window_slots: torch.Tensor | None
+    selected: torch.Tensor | None
+    index_query: torch.Tensor | None
+    index_key: torch.Tensor | None
+    index_weights: torch.Tensor | None
+    metadata: packed.PackedAttentionMetadata
+
+
 class AttentionOutput(NamedTuple):
     hidden_states: torch.Tensor
     selection: tuple[torch.Tensor, torch.Tensor | None] | None
+
+
+AttentionOutputHook = Callable[["DeepseekV41Attention", torch.Tensor, AttentionLossInputs], torch.Tensor]
 
 
 class DeepseekV41Attention(nn.Module):
@@ -791,6 +809,7 @@ class DeepseekV41Attention(nn.Module):
         candidates: Optional[torch.Tensor],
         metadata: packed.PackedAttentionMetadata,
         freqs_cis: torch.Tensor,
+        attention_output_hook: AttentionOutputHook | None = None,
         **kwargs,
     ) -> AttentionOutput:
         bsz, seqlen, _ = hidden_states.size()
@@ -806,8 +825,9 @@ class DeepseekV41Attention(nn.Module):
             metadata,
         )
 
-        selection = None
+        selection = index_query = index_weights = None
         if self.indexer is not None and index_k is not None:
+            # TopK and KL share the projections. Only the Indexer receives KL gradients.
             index_query, index_weights = self.indexer.project_queries(
                 hidden_states.detach(), qr.detach(), freqs_cis,
             )
@@ -828,7 +848,6 @@ class DeepseekV41Attention(nn.Module):
         o = self.inner_attention_ops(
             q, kv, window_topk, compress_kv, topk_idxs, self.attn_sink, metadata=metadata,
         )
-
         attn_output = self.post_attention_ops(
             o,
             freqs_cis,
@@ -838,6 +857,13 @@ class DeepseekV41Attention(nn.Module):
             self.wo_a,
             self.wo_b,
         )
+        if attention_output_hook is not None and self.indexer is not None:
+            inputs = AttentionLossInputs(
+                query=q, original=kv, compressed=compress_kv, window_slots=window_topk,
+                selected=topk_idxs, index_query=index_query, index_key=index_k,
+                index_weights=index_weights, metadata=metadata,
+            )
+            attn_output = attention_output_hook(self, attn_output, inputs)
         return AttentionOutput(attn_output, selection)
 
     def init_weights(self, init_std: float):
@@ -1072,6 +1098,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         shared: SharedAttentionState,
         metadata: packed.PackedAttentionMetadata,
         rotary: RotaryFrequencies,
+        attention_output_hook: AttentionOutputHook | None = None,
         **kwargs,
     ) -> DecoderOutput:
         """Run the sublayers on the stream after this layer's Engram."""
@@ -1091,6 +1118,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             *shared,
             metadata,
             rotary.yarn if self.attn.compress_ratio else rotary.plain,
+            attention_output_hook,
         )
         if attention.selection is not None:
             topk, candidates = attention.selection
@@ -1295,9 +1323,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.post_init()
         self._freeze_fixed_parameters()
 
-    def _freeze_fixed_parameters(self) -> None:
+    def _freeze_fixed_parameters(self, *, freeze_indexer: bool = True) -> None:
         for module in self.modules():
-            if isinstance(module, DeepseekV41Indexer):
+            if isinstance(module, DeepseekV41Indexer) and freeze_indexer:
                 module.requires_grad_(False)
             elif isinstance(module, DeepseekV41Gate):
                 module.bias.requires_grad_(False)
@@ -1370,6 +1398,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        attention_output_hook: AttentionOutputHook | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast | tuple:
@@ -1418,7 +1447,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             if decoder_layer.engram is not None:
                 hidden_states = decoder_layer.engram(hidden_states, engram_inputs[decoder_layer.engram_hash_index])
 
-            layer_args = (hidden_states, pre_mix, shared, metadata, rotary)
+            layer_args = (hidden_states, pre_mix, shared, metadata, rotary, attention_output_hook)
             if self.gradient_checkpointing and self.training:
                 output = self._gradient_checkpointing_func(decoder_layer.__call__, *layer_args)
             else:

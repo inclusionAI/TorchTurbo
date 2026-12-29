@@ -28,6 +28,43 @@ def test_engram_uses_config_source_without_weights(config, model_path, tmp_path,
     assert model.engram_hash.token_map.numel() == config.text_config.vocab_size
 
 
+@pytest.mark.parametrize("framework", ["lf", "swift"])
+def test_trainer_binds_indexer_step_tokens(config, model_path, monkeypatch, npu_dispatcher, framework, node_group):
+    from torchturbo import TorchTurboEngine, get_adapter
+    from torchturbo.adapters.msswift import engine_registry
+
+    previous = engine_registry.get_engine_or_none()
+    try:
+        engine = TorchTurboEngine()
+        if framework == "lf":
+            monkeypatch.setattr(get_adapter("llamafactory_v0"), "engine", engine)
+        else:
+            engine_registry.set_engine(engine)
+
+        text = config.text_config
+        text.head_dim, text.sliding_window, text.index_head_dim = 512, 128, 128
+        text.index_topk, text.indexer_kl_loss_coeff = 512, 0.25
+        AutoModelForCausalLM.from_config(config).save_pretrained(model_path, max_shard_size="64KB")
+        npu_dispatcher({
+            "sparse_flash_mla": lambda q, *args, **kwargs: q,
+            "lightning_indexer_v2": lambda q, *args, **kwargs: (q.new_zeros((len(q), 1, 1), dtype=torch.int32), None),
+            "sli_kl_loss": lambda q, k, w, *args, **kwargs: q.float().sum() + k.float().sum() + w.sum(),
+        })
+        model = engine.prepare_model(str(model_path)).train()
+        received = []
+        model.register_forward_pre_hook(
+            lambda _, args, kwargs: received.append(kwargs["indexer_step_tokens"]), with_kwargs=True,
+        )
+        # The optimizer step includes additional microbatches.
+        loss = engine.compute_loss(model, packed_batch(), num_items_in_batch=13)
+        assert received == [13]
+        loss.backward()
+        grad = model.layers[1].attn.indexer.wq_b.weight.grad.to_local()
+        assert torch.isfinite(grad).all() and torch.count_nonzero(grad) > 0
+    finally:
+        engine_registry.set_engine(previous)
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_engine_sp1_training_and_hf_conversion(model, model_path, tmp_path, chunked, checkpointed, node_group):

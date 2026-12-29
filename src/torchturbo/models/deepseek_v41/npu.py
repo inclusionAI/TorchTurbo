@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ...engine.config import EngineConfig, MixedPrecisionPolicy
-from ...ops import OpImpl, OpImplKind, get_ops, ops
+from ...ops import OpImpl, OpImplKind, OpPolicy, get_ops, ops
 from ...runtime import TurboDevice, get_device_runtime
 from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
@@ -34,9 +34,17 @@ def validate_training(
     """Check dependencies collectively before the first packed training step."""
     if text.hc_sinkhorn_iters != 20 and "mhc_pre_sinkhorn_premix" in engine_config.ops.overrides:
         raise ValueError("An explicit mhc_pre_sinkhorn_premix override requires hc_sinkhorn_iters=20.")
+    kl = bool(text.indexer_kl_loss_coeff)
+    if not kl and "sli_kl_loss" in engine_config.ops.overrides:
+        raise ValueError("Explicit Indexer KL overrides require a positive indexer_kl_loss_coeff.")
+    if kl and not text.index_source_layer_ids:
+        raise ValueError("Indexer KL requires an Indexer source layer.")
+    native = engine_config.ops.policy is OpPolicy.NATIVE
     if get_device_runtime().turbo_device is not TurboDevice.NPU:
         if sp_size > 1:
             raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
+        if kl and not native:
+            raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path or native policy.")
         return
 
     dispatcher = get_ops()
@@ -60,6 +68,16 @@ def validate_training(
     _validate_packed_layout(indexer, **layout)
     if source >= 0 and any(layer > source for layer in text.index_source_layer_ids):
         _validate_packed_layout(dispatcher.get_impl("sparse_lightning_indexer"), **layout)
+    if not kl:
+        return
+    kl_impl = dispatcher.get_impl("sli_kl_loss")
+    if kl_impl.op_spec().kind is OpImplKind.NATIVE:
+        if native and sp_size == 1:
+            return
+        raise RuntimeError("Indexer KL requires a fused provider for op='sli_kl_loss'.")
+    _validate_packed_layout(kl_impl, dtype=dtype, head_dim=text.index_head_dim, topk=text.index_topk)
+    if mla.op_spec().kind is OpImplKind.NATIVE or indexer.op_spec().kind is OpImplKind.NATIVE:
+        raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
 
 
 def apply_patches(model: TurboDeepseekV41ForCausalLM) -> None:

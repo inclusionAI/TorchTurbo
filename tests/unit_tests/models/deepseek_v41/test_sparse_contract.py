@@ -106,11 +106,11 @@ def test_window_exchange_matches_global_kv_and_gradients(model, monkeypatch, npu
 def test_shared_keys_retain_only_visible_storage(config, monkeypatch, npu_dispatcher, ratio, bounds, visible):
     npu_dispatcher({})
     config.text_config.compress_ratios = [0, ratio, ratio]
+    config.text_config.indexer_kl_loss_coeff = 0.25
     model = TurboDeepseekV41ForCausalLM(config)
     model._bind_packed_attention(sp_group=object(), sp_size=2, sp_rank=1)
     monkeypatch.setattr(SequenceParallelContext, "gather", lambda self, x: torch.cat((x, x), dim=1))
     layer = model.layers[1]
-    layer.attn.indexer.wk.weight.requires_grad_(True)
     x = torch.randn(1, 8, config.text_config.hidden_size, requires_grad=True)
     metadata = model._prepare_metadata(x, None, None, torch.tensor(bounds, dtype=torch.int32))
     # Build SWA first. Trimming its halo must not move the first compressed block.
