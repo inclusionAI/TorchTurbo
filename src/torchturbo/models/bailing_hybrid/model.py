@@ -347,6 +347,21 @@ class BailingV3WeightConverter(BaseWeightConverter):
     def get_hf_gate_bias_name(self):
         return "gate.expert_bias"
 
+    @override
+    def validate_hf_export(
+        self, source_weight_map: dict[str, str], exported_weight_map: dict[str, str]
+    ) -> None:
+        """Check the trained tail layers after conversion back to HF names."""
+        start = self.config.num_hidden_layers
+        for index in range(start, start + self.config.num_nextn_predict_layers):
+            prefix = f"model.layers.{index}."
+            expected = {key for key in source_weight_map if key.startswith(prefix)}
+            if not expected:
+                raise RuntimeError(f"Source checkpoint index is missing MTP layer {prefix}")
+            missing = expected - exported_weight_map.keys()
+            if missing:
+                raise RuntimeError(f"HF export is missing MTP weights: {sorted(missing)[:20]}")
+
 
 @register_model(
     "bailing_hybrid", config_cls=BailingMoeV3Config, auto_class=AutoModelForCausalLM
