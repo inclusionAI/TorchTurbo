@@ -295,6 +295,8 @@ class FSDP2CheckpointManager(BaseCheckpointManager):
         return full
 
     def save_native(self, model: nn.Module, output_dir: str) -> None:
+        if self._device_runtime.device.type == "cuda":
+            self._device_runtime.empty_cache()
         self._dcp.save_model(model, output_dir)
 
     def load_native(self, model: nn.Module, checkpoint_dir: str) -> None:

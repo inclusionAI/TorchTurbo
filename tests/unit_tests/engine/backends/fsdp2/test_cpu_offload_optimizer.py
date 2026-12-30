@@ -64,7 +64,7 @@ def _clone_groups(params):
 
 @requires_cpu_fused_adamw
 def test_cpu_offload_adamw_matches_adamw(monkeypatch):
-    def _workspace_init(self, _runtime, _fraction):
+    def _workspace_init(self, _runtime, _fraction, _largest_state_bytes):
         self._storage = torch.empty(1024, dtype=torch.uint8)
 
     monkeypatch.setattr(DeviceWorkspace, "__init__", _workspace_init)
@@ -220,6 +220,24 @@ def test_device_workspace_synchronizes_capacity_across_ranks(monkeypatch):
     assert workspace.capacity_bytes == 32
 
 
+def test_cuda_workspace_counts_cached_memory_when_free_memory_is_short():
+    runtime = types.SimpleNamespace(
+        turbo_device=TurboDevice.CUDA,
+        device=torch.device("cpu"),
+        memory_info=lambda: (100, 10_000),
+        memory_reserved=lambda: 1000,
+        memory_allocated=lambda: 200,
+    )
+
+    # 50 free bytes cannot hold one 64-byte state pair; cached memory can.
+    workspace = DeviceWorkspace(runtime, memory_fraction=0.5, largest_state_bytes=64)
+    assert workspace.capacity_bytes == 128
+
+    # Enough free memory: sizing is unchanged.
+    workspace = DeviceWorkspace(runtime, memory_fraction=0.5, largest_state_bytes=8)
+    assert workspace.capacity_bytes == 50
+
+
 @requires_cpu_fused_adamw
 def test_workspace_capacity_error_includes_param_name():
     params = [torch.nn.Parameter(torch.ones(8))]
@@ -279,7 +297,7 @@ def test_workspace_stages_multiple_batches_when_each_state_pair_fits():
 
 @requires_cpu_fused_adamw
 def test_workspace_adamw_matches_adamw(monkeypatch):
-    def _workspace_init(self, _runtime, _fraction):
+    def _workspace_init(self, _runtime, _fraction, _largest_state_bytes):
         self._storage = torch.empty(512, dtype=torch.uint8)
 
     monkeypatch.setattr(DeviceWorkspace, "__init__", _workspace_init)
@@ -296,9 +314,10 @@ def test_workspace_adamw_matches_adamw(monkeypatch):
         reference_param.grad = grad
         workspace_param.grad = grad.clone()
         reference.step()
-        assert workspace_update._acquire_workspace() is not None
+        params_with_groups = [(workspace_param, workspace_update.param_groups[0])]
+        assert workspace_update._acquire_workspace(params_with_groups) is not None
         entries, next_index = workspace_update._stage_workspace_batch(
-            [(workspace_param, workspace_update.param_groups[0])], 0
+            params_with_groups, 0
         )
         assert next_index == 1
         assert (
