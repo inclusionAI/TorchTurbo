@@ -8,7 +8,14 @@ from torch.utils.checkpoint import checkpoint
 
 import torchturbo.ops as turbo_ops
 from torchturbo.models.bailing_hybrid import modeling_bailing_moe_v3 as modeling
-from torchturbo.models.bailing_hybrid.model import TurboBailingMoeV3ForCausalLM
+from torchturbo.models.bailing_hybrid.model import (
+    TurboBailingMoeV3ForCausalLM,
+    _mtp_decoder_forward,
+    _mtp_forward_text,
+)
+from torchturbo.runtime.cpu import CpuRuntime
+
+from .fixtures import hybrid_config
 
 
 class _CapturedKDA(Exception):
@@ -109,8 +116,9 @@ def test_model_preserves_packed_boundaries_for_kda(monkeypatch, cu_seq_lens, num
     assert captured == [expected] * 4
 
 
+@pytest.mark.parametrize("forward", [modeling.BailingMoeV3Model.forward, _mtp_decoder_forward])
 @pytest.mark.parametrize("use_checkpoint", [False, True])
-def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
+def test_backbone_and_mtp_attention_keep_prefix_metadata(forward, use_checkpoint):
     captured = []
 
     def attention(hidden_states, **kwargs):
@@ -156,8 +164,9 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         word_embeddings=torch.nn.Embedding(16, 2),
         layers=[Layer(), Layer(mtp=True)],
     )
+    model._forward_text = partial(_mtp_forward_text, model)
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
-    output = modeling.BailingMoeV3Model.forward(
+    output = forward(
         model,
         input_ids=torch.tensor([[1, 2, 3, 4, 5, 0]]),
         position_ids=torch.tensor([[0, 1, 0, 1, 2, 0]]),
@@ -174,3 +183,87 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         torch.testing.assert_close(kwargs["cu_seq_lens_k"], cu)
         assert kwargs["max_length_q"] == kwargs["max_length_k"] == 3
     assert cu.tolist() == [0, 2, 5]
+
+
+@pytest.fixture
+def make_hybrid(monkeypatch):
+    # Restore the class-wide RMSNorm patch after each test.
+    monkeypatch.setattr(modeling.BailingMoeV3RMSNorm, "forward", modeling.BailingMoeV3RMSNorm.forward)
+    ops = turbo_ops.OpDispatcher(device_runtime=CpuRuntime(), registry=turbo_ops.registry)
+    monkeypatch.setattr(turbo_ops, "ops", ops)
+    return lambda heads: TurboBailingMoeV3ForCausalLM(hybrid_config(heads)).train()
+
+
+def test_no_mtp_keeps_native_hybrid_and_model_entry_slicing(make_hybrid):
+    model = make_hybrid(0)
+    assert model.forward.__func__ is modeling.BailingMoeV3ForCausalLM.forward
+    assert model.model.forward.__func__ is modeling.BailingMoeV3Model.forward
+    assert "_forward_text" not in vars(model.model)
+    assert model.get_sequence_parallel_input_slicing_spec().module is model
+    assert model(input_ids=torch.tensor([[2, 3]])).mtp_logits is None
+
+
+def test_mtp_decoder_prepares_global_positions_and_checks_shifted_ids(make_hybrid):
+    decoder = make_hybrid(1).model
+    ids = torch.tensor([[2, 3, 4, 5, 6, 31]])
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    explicit = torch.tensor([[3, 4, 5, 6, 7, 0]])
+    positions = []
+    with decoder.rotary_emb.register_forward_pre_hook(lambda _, args: positions.append(args[1])):
+        decoder(ids, cu_seq_lens_q=cu, cu_seq_lens_k=cu)
+        decoder(ids, position_ids=explicit, cu_seq_lens_q=cu, cu_seq_lens_k=cu)
+    assert positions[0].tolist() == [[0, 1, 0, 1, 2, 0]]
+    torch.testing.assert_close(positions[1], explicit)
+    with pytest.raises(ValueError, match="padded global batch"):
+        decoder(inputs_embeds=decoder.word_embeddings(ids), mtp_shifted_input_ids=(ids[:, :-1],))
+
+
+@pytest.mark.parametrize("with_labels", [False, True])
+@pytest.mark.parametrize("router", [False, True])
+def test_hybrid_mtp_tuple_matches_named_outputs(make_hybrid, with_labels, router):
+    model = make_hybrid(1)
+    ids = torch.tensor([[2, 3, 4, 5]])
+    inputs = dict(input_ids=ids, labels=ids if with_labels else None, output_router_logits=router)
+    outputs = model(**inputs)
+    expected = (outputs.logits,)
+    if router:
+        assert outputs.router_logits
+        expected = (outputs.aux_loss, outputs.logits, outputs.router_logits)
+    if with_labels:
+        expected = (outputs.loss,) + expected
+    torch.testing.assert_close(model(**inputs, return_dict=False), expected)
+
+
+def test_packed_hybrid_mtp_matches_independent_samples_and_router_tuple(make_hybrid):
+    model = make_hybrid(2)
+    ids = torch.tensor([[2, 3, 4, 5, 6, 7, 31]])
+    cu = torch.tensor([0, 2, 6], dtype=torch.int32)
+    inputs = dict(
+        input_ids=ids,
+        position_ids=torch.tensor([[0, 1, 0, 1, 2, 3, 0]]),
+        cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=4, max_length_k=4,
+        output_router_logits=True,
+    )
+    seen = []
+    with model.model.word_embeddings.register_forward_pre_hook(
+        lambda module, args: seen.append(args[0])
+    ):
+        packed = model(**inputs)
+    # Hybrid fills draft tails with zero even when the tokenizer pads with a different ID.
+    assert seen[1].tolist() == [[3, 0, 5, 6, 7, 0, 0]]
+    assert seen[2].tolist() == [[0, 0, 6, 7, 0, 0, 0]]
+    separate = [model(input_ids=ids[:, :2]), model(input_ids=ids[:, 2:6])]
+    torch.testing.assert_close(packed.logits[:, :6], torch.cat([o.logits for o in separate], 1))
+    for head, logits in enumerate(packed.mtp_logits):
+        reference = torch.cat([o.mtp_logits[head] for o in separate], 1)
+        torch.testing.assert_close(logits[:, :6], reference)
+
+    aux, selected, routers = model(**inputs, return_dict=False, logits_to_keep=2)
+    assert aux is None
+    torch.testing.assert_close(selected, packed.logits[:, -2:])
+    assert routers
+    torch.testing.assert_close(routers, packed.router_logits)
+    outputs = model(**inputs, logits_to_keep=2)
+    for actual, full in zip(outputs.mtp_logits, packed.mtp_logits, strict=True):
+        torch.testing.assert_close(actual, full[:, -2:])
+    assert "mtp_detach_from_backbone" not in outputs

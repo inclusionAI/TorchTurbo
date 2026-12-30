@@ -675,9 +675,8 @@ def _make_bailing_model(monkeypatch, architecture, mtp):
     return TurboBailingMoeV3ForCausalLM(config)
 
 
-@pytest.mark.parametrize(
-    "architecture,use_reentrant", [("hybrid", None), ("hybrid", True), ("vl", None), ("vl", False)]
-)
+@pytest.mark.parametrize("architecture", ["hybrid", "vl"])
+@pytest.mark.parametrize("use_reentrant", [None, False, True])
 @pytest.mark.parametrize("loss_path", ["direct", "regular", "chunked"])
 def test_bailing_mtp_isolates_tail_gradients(
     monkeypatch, single_rank_group, architecture, use_reentrant, loss_path
@@ -725,6 +724,54 @@ def test_bailing_mtp_isolates_tail_gradients(
     loss.backward()
     for param, grad in zip(shared + draft, main_grads + draft_grads, strict=True):
         torch.testing.assert_close(param.grad, grad)
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_vl_mtp_hf_checkpoint_matches_uncheckpointed_gradients(monkeypatch, use_reentrant):
+    import torchturbo.models.bailing_moe_v3_vl.model as wrapper
+    from torchturbo.models.modules.lm_head import LMHead
+    from torchturbo.ops import get_or_create_ops
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=CpuRuntime())
+    torch.manual_seed(42)
+    config = make_config(mtp=2)
+    config.text_config.q_lora_rank = 8
+    model = TurboBailingMoeV3VLForConditionalGeneration(config).train()
+    model.lm_head.__class__ = LMHead
+    model._mtp_detach_heads = model.model._mtp_detach_heads = True
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    inputs = dict(
+        input_ids=torch.tensor([[2, 62, 60, 63, 3, 4, 5, 6]]),
+        pixel_values=torch.randn(4, 24),
+        image_grid_thw=torch.tensor([[1, 2, 2]]),
+        cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=5, max_length_k=5,
+    )
+
+    # The second head must backpropagate through the first, but stop at the backbone.
+    model(**inputs).mtp_logits[-1].sum().backward()
+    expected = {name: p.grad for name, p in model.named_parameters()}
+    model.zero_grad(set_to_none=True)
+    norm = wrapper.BailingMoeV3RMSNorm
+    monkeypatch.setattr(norm, "forward", norm.forward)
+    monkeypatch.setattr(wrapper, "patch_kda_forward", lambda *args: None)
+    monkeypatch.setattr(model, "register_sp_attention_interface", lambda *args: None)
+    model.on_parallelized({"sp": {"sp_group": None, "sp_size": 1, "sp_rank": 0}})
+    model.gradient_checkpointing_enable({"use_reentrant": use_reentrant})
+    model(**inputs).mtp_logits[-1].sum().backward()
+    torch.testing.assert_close({name: p.grad for name, p in model.named_parameters()}, expected)
+    assert model.model.norm.forward.__func__ is norm.forward
+    for layer in model.model.layers[-2:]:
+        assert layer.eh_proj.weight.grad.norm() > 0
+        assert layer.enorm.forward.__func__ is not norm.forward
+        for module in (
+            layer.enorm, layer.hnorm, layer.attention.q_a_layernorm, layer.attention.kv_a_layernorm
+        ):
+            assert module.weight.grad.norm() > 0
+    assert model.model.norm.weight.grad is None
+    assert model.model.word_embeddings.weight.grad is None
+    assert model.lm_head.weight.grad is None
 
 
 @pytest.mark.parametrize("hybrid", [False, True])

@@ -1,11 +1,14 @@
 """TorchTurbo lifecycle and parallel input contract for Bailing V3 VL."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from functools import partial
+from types import MethodType
 from typing import Any
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM
 
 from torchturbo.engine.config import EngineConfig, ParameterGroup
@@ -29,6 +32,21 @@ from .modeling_bailing_moe_v3_vl import (
     BailingMoeV3VLModel,
     Qwen3VLMoeVisionRotaryEmbedding,
 )
+
+# Keep the native forward before the backbone installs its class-wide RMSNorm patch.
+_mtp_norm_forward = BailingMoeV3RMSNorm.forward
+
+
+def _checkpoint_text_layer(
+    checkpoint_fn: Callable, layer: Callable, *inputs: torch.Tensor, **kwargs: Any
+) -> tuple:
+    """Bind layer kwargs outside the positional-only reentrant checkpoint call."""
+    run = partial(layer, **kwargs)
+    if torch.is_grad_enabled() and not any(x.requires_grad for x in inputs):
+        # The first detached MTP layer needs a grad-bearing input for recomputation.
+        anchor = inputs[0].new_zeros((), requires_grad=True)
+        return checkpoint_fn(lambda _, *args: run(*args), anchor, *inputs)
+    return checkpoint_fn(run, *inputs)
 
 
 class BailingVLWeightConverter(BailingV3WeightConverter):
@@ -71,6 +89,24 @@ class TurboBailingMoeV3VLForConditionalGeneration(
             f"model.layers.{i}"
             for i in range(self.model.config.num_hidden_layers, len(self.model.layers))
         )
+        for name in self.mtp_module_names:
+            for norm in self.get_submodule(name).children():
+                if isinstance(norm, BailingMoeV3RMSNorm):
+                    norm.forward = MethodType(_mtp_norm_forward, norm)
+
+    def _set_gradient_checkpointing(
+        self,
+        enable: bool = True,
+        gradient_checkpointing_func: Callable = checkpoint,
+        **kwargs: Any,
+    ) -> None:
+        super()._set_gradient_checkpointing(enable, gradient_checkpointing_func, **kwargs)
+        if not enable or not self.mtp_module_names:
+            return
+        # HF binds checkpoint options in a partial shared with the vision tower.
+        fn = self.model._gradient_checkpointing_func
+        if isinstance(fn, partial) and fn.keywords.get("use_reentrant", True):
+            self.model._gradient_checkpointing_func = partial(_checkpoint_text_layer, fn)
 
     @classmethod
     @contextmanager
