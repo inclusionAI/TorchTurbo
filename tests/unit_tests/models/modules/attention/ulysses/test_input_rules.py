@@ -7,6 +7,7 @@ from torch import nn
 from torchturbo.models.modules.attention.ulysses import (
     SequencePadding,
     SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
     patch_forward_for_sp_input_slicing,
     slice_input_tensor,
     ulysses_pad_inputs,
@@ -23,9 +24,13 @@ def test_padded_batch_is_sliced_once_at_the_boundary(monkeypatch, sp_rank):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
     model = _CaptureInputs()
     spec = SequenceParallelInputSlicingSpec(
-        model,
-        _CaptureInputs.forward,
-        sliced_inputs=(("input_ids", 1), ("coordinates", -1)),
+        boundaries=(
+            SequenceParallelSlicingBoundary(
+                model,
+                _CaptureInputs.forward,
+                sliced_inputs=(("input_ids", 1), ("coordinates", -1)),
+            ),
+        ),
         padded_inputs=(
             ("input_ids", SequencePadding.ZERO),
             ("coordinates", SequencePadding.POSITION),
@@ -61,7 +66,11 @@ def test_padded_batch_is_sliced_once_at_the_boundary(monkeypatch, sp_rank):
 
 @pytest.mark.parametrize("seq_len, sp_size", [(5, 1), (4, 2)])
 def test_aligned_batches_are_copied_without_padding(seq_len, sp_size):
-    spec = SequenceParallelInputSlicingSpec(_CaptureInputs(), _CaptureInputs.forward)
+    spec = SequenceParallelInputSlicingSpec(
+        boundaries=(
+            SequenceParallelSlicingBoundary(_CaptureInputs(), _CaptureInputs.forward),
+        )
+    )
     inputs = {"input_ids": torch.ones(1, seq_len, dtype=torch.long)}
 
     batch = ulysses_pad_inputs(inputs, spec, sp_size)
@@ -74,7 +83,12 @@ def test_unaligned_inputs_are_rejected_instead_of_truncated(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
     model = _CaptureInputs()
     patch_forward_for_sp_input_slicing(
-        SequenceParallelInputSlicingSpec(model, _CaptureInputs.forward), object(), 2, 1
+        SequenceParallelInputSlicingSpec(
+            boundaries=(SequenceParallelSlicingBoundary(model, _CaptureInputs.forward),)
+        ),
+        object(),
+        2,
+        1,
     )
 
     with pytest.raises(ValueError, match="not divisible by SP size 2"):

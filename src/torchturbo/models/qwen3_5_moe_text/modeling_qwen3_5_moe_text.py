@@ -5,6 +5,7 @@ from transformers.cache_utils import Cache
 from transformers.utils import TransformersKwargs, can_return_tuple
 from typing import Unpack
 
+from ..modules.mtp import prepare_mtp_inputs
 from ..qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeCausalLMOutputWithPast,
     Qwen3_5MoeForCausalLM,
@@ -83,14 +84,19 @@ class Qwen3_5MoeTextForCausalLM(Qwen3_5MoeForCausalLM):
         mtp_logits = None
         mtp_hidden_states = None
         if self.mtp is not None and self.training and input_ids is not None:
+            shifted_input_ids, _ = prepare_mtp_inputs(
+                input_ids,
+                self.mtp.num_mtp_layers,
+                self.config.pad_token_id,
+                cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+            )
             mtp_hidden_states = self.mtp(
-                input_ids=input_ids,
+                input_ids=shifted_input_ids,
                 hidden_states=hidden_states,
                 embed_tokens=self.model.embed_tokens,
-                position_embeddings=self.model.rotary_emb(hidden_states, position_ids[1:]),
+                rotary_emb=self.model.rotary_emb,
+                position_ids=position_ids,
                 attention_mask=attention_mask,
-                position_ids=position_ids[0],
-                pad_token_id=int(getattr(self.config, "pad_token_id", 0) or 0),
                 **kwargs,
             )
             mtp_logits = [

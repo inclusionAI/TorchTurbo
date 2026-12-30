@@ -13,6 +13,8 @@ from torch.utils.checkpoint import checkpoint
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.deepseek_v4 import mtp
+from torchturbo.models.modules.attention.ulysses import slice_input_tensor
+from torchturbo.models.modules.mtp import prepare_mtp_inputs
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer
 from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
@@ -91,8 +93,15 @@ def test_checkpoint_preserves_mtp_padding_for_each_forward(
     outputs, expected = [], []
     for boundaries in ([0, 3, 6], [0, 2, 6]):
         cu = torch.tensor(boundaries, dtype=torch.int32)
-        outputs += forwarder._mtp_logits(candidate, torch.zeros(1, 6, 4), ids, None, None, cu)
-        expected += forwarder._mtp_logits(reference, torch.zeros(1, 6, 4), ids, None, None, cu)
+        shifted_ids, padding_masks = prepare_mtp_inputs(
+            ids, len(reference.mtp), reference.padding_idx, cu_seq_lens_q=cu
+        )
+        outputs += forwarder._mtp_logits(
+            candidate, torch.zeros(1, 6, 4), shifted_ids, padding_masks, None, None, cu
+        )
+        expected += forwarder._mtp_logits(
+            reference, torch.zeros(1, 6, 4), shifted_ids, padding_masks, None, None, cu
+        )
     latest_inputs = candidate.mtp[0].ffn._runtime_inputs
     for actual, ref in zip(outputs, expected):
         torch.testing.assert_close(actual, ref)
@@ -139,12 +148,12 @@ def test_mtp_stage_masks_and_router_gradients(
     start = sp_rank * local_length
     local_ids = global_ids[:, start:start + local_length]
 
-    def gather_ids(tensor, *, dim, sp_group, sp_size):
-        torch.testing.assert_close(tensor, local_ids)
-        return global_ids
-
-    # Only substitute communication; use the production stage slicing and MoE.
-    monkeypatch.setattr(mtp, "all_gather_sp_with_grad_reduce", gather_ids)
+    sp_group = object()
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda group=None: sp_size if group is sp_group else 1,
+    )
     config = MoEConfig(
         hidden_size=4, moe_ffn_hidden_size=3, num_moe_experts=3,
         moe_router_topk=2, moe_router_score_function="sigmoid",
@@ -166,11 +175,20 @@ def test_mtp_stage_masks_and_router_gradients(
         embeddings.append((args[0].detach().clone(), output))
 
     handle = model.embed.register_forward_hook(capture_embedding)
-    forwarder = mtp.DeepseekV4MTPForwarder(sp_size=sp_size, sp_rank=sp_rank)
+    global_shifted, global_masks = prepare_mtp_inputs(
+        global_ids, len(model.mtp), model.padding_idx, cu_seq_lens_q=cu
+    )
+    shifted_inputs = slice_input_tensor(
+        global_shifted, dim=-1, group=sp_group, rank=sp_rank
+    )
+    padding_masks = slice_input_tensor(
+        global_masks, dim=-1, group=sp_group, rank=sp_rank
+    )
+    forwarder = mtp.DeepseekV4MTPForwarder()
     try:
         outputs = forwarder._mtp_logits(
-            model, torch.zeros(*local_ids.shape, 4), local_ids,
-            None, None, cu,
+            model, torch.zeros(*local_ids.shape, 4), shifted_inputs,
+            padding_masks, None, None, cu,
         )
     finally:
         handle.remove()
@@ -179,14 +197,14 @@ def test_mtp_stage_masks_and_router_gradients(
     for stage_index, (stage, (shifted_ids, embedded)) in enumerate(
         zip(model.mtp, embeddings, strict=True), start=1,
     ):
+        valid = torch.tensor(valid_positions[stage_index - 1])[start:start + local_length]
+        valid = valid.unsqueeze(0).expand_as(local_ids)
         expected_ids = torch.tensor([
             [row[pos] if pos < len(row) else 0
              for pos in range(start + stage_index, start + stage_index + local_length)]
             for row in global_ids.tolist()
-        ])
+        ]).masked_fill(~valid, 0)
         torch.testing.assert_close(shifted_ids, expected_ids)
-        valid = torch.tensor(valid_positions[stage_index - 1])[start:start + local_length]
-        valid = valid.unsqueeze(0).expand_as(local_ids)
         actual_mask = stage.ffn._runtime_inputs.padding_mask
         torch.testing.assert_close(actual_mask.expand_as(valid), ~valid)
 

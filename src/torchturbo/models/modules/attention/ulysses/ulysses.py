@@ -505,30 +505,41 @@ class SequencePadding(Enum):
 
 
 @dataclass(frozen=True)
-class SequenceParallelInputSlicingSpec:
-    """SP input contract declared by a model.
-
-    ``ulysses_pad_inputs`` right-pads ``padded_inputs`` in the global batch
-    before the model call. The patched boundary then slices ``sliced_inputs``
-    to the local shard. Packed metadata and media tensors stay global.
+class SequenceParallelSlicingBoundary:
+    """SP slicing rule at a single submodule entry boundary.
 
     Attributes:
-        module: Module whose method receives the global inputs.
+        module: Module or forwarder whose method receives the global inputs.
         original_forward: Original unbound method to wrap.
         forward_name: Name of the method receiving the sliced inputs.
-        sliced_inputs: Boundary argument names and sequence dimensions. Each
-            tensor of a tuple argument is sliced.
-        padded_inputs: Batch field names and their tail values. The sequence
-            is the last dimension of every batch field.
+        sliced_inputs: Boundary argument names and sequence dimensions.
     """
 
-    module: torch.nn.Module
+    module: Any
     original_forward: Callable[..., Any]
     forward_name: str = "forward"
     sliced_inputs: tuple[tuple[str, int], ...] = (
         ("inputs_embeds", 1),
         ("position_ids", -1),
     )
+
+
+@dataclass(frozen=True)
+class SequenceParallelInputSlicingSpec:
+    """SP input contract declared by a model.
+
+    ``ulysses_pad_inputs`` right-pads ``padded_inputs`` in the global batch
+    before the model call. Each patched boundary then slices its
+    ``sliced_inputs`` to the local shard. Packed metadata and media tensors
+    stay global.
+
+    Attributes:
+        boundaries: Submodule entry boundaries whose inputs are sliced.
+        padded_inputs: Batch field names and their tail values. The sequence
+            is the last dimension of every batch field.
+    """
+
+    boundaries: tuple[SequenceParallelSlicingBoundary, ...]
     padded_inputs: tuple[tuple[str, SequencePadding], ...] = (
         ("input_ids", SequencePadding.ZERO),
         ("mm_token_type_ids", SequencePadding.ZERO),
@@ -585,16 +596,16 @@ def patch_forward_for_sp_input_slicing(
     sp_size: int,
     sp_rank: int,
 ) -> None:
-    """Patch a module method to slice its sequence-aligned inputs.
+    """Patch declared boundary methods to slice sequence-aligned inputs.
 
     Inputs to slice must be passed as keyword arguments and already aligned
     by ``ulysses_pad_inputs``. Every non-None declared input is sliced; masks
-    and packed metadata stay global. Install this wrapper before other
+    and packed metadata stay global. Install these wrappers before other
     instance-level forward wrappers.
 
     Args:
-        spec: Model-owned boundary and input dimensions. Repeated installation
-            must use the original unbound method in the spec.
+        spec: Model-owned boundaries and input dimensions. Repeated installation
+            must use the original unbound methods in the spec.
         sp_group: Sequence parallel process group.
         sp_size: Number of sequence parallel ranks.
         sp_rank: Rank within the sequence parallel group.
@@ -603,29 +614,26 @@ def patch_forward_for_sp_input_slicing(
     if sp_size <= 1:
         return
 
-    @wraps(spec.original_forward)
-    def ulysses_wrapped_decoder_forward(self, *args, **kwargs):
-        call_kwargs = kwargs.copy()
-        for input_name, dim in spec.sliced_inputs:
-            value = call_kwargs.get(input_name)
-            if value is None:
-                continue
-            if isinstance(value, tuple):
-                call_kwargs[input_name] = tuple(
-                    slice_input_tensor(tensor, dim=dim, group=sp_group, rank=sp_rank)
-                    for tensor in value
-                )
-            else:
+    for boundary in spec.boundaries:
+        @wraps(boundary.original_forward)
+        def ulysses_wrapped_decoder_forward(
+            self, *args, _boundary=boundary, **kwargs
+        ):
+            call_kwargs = kwargs.copy()
+            for input_name, dim in _boundary.sliced_inputs:
+                value = call_kwargs.get(input_name)
+                if value is None:
+                    continue
                 call_kwargs[input_name] = slice_input_tensor(
                     value, dim=dim, group=sp_group, rank=sp_rank
                 )
-        return spec.original_forward(self, *args, **call_kwargs)
+            return _boundary.original_forward(self, *args, **call_kwargs)
 
-    setattr(
-        spec.module,
-        spec.forward_name,
-        MethodType(ulysses_wrapped_decoder_forward, spec.module),
-    )
+        setattr(
+            boundary.module,
+            boundary.forward_name,
+            MethodType(ulysses_wrapped_decoder_forward, boundary.module),
+        )
 
 
 def all_gather_sp_with_grad_reduce(

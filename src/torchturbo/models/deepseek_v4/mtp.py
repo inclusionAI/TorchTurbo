@@ -512,7 +512,8 @@ class DeepseekV4MTPForwarder:
 
     Holds the sequence-parallel context: ``input_ids`` and ``position_ids``
     arrive as this rank's shard, while labels and packed boundaries cover the
-    global sequence.
+    global sequence. Standard MTP inputs are shifted globally before SP slicing
+    and arrive as this rank's shards.
     """
 
     def __init__(
@@ -539,6 +540,8 @@ class DeepseekV4MTPForwarder:
         output_hidden_states=None,
         return_dict=None,
         cu_seq_lens_q: Optional[torch.Tensor] = None,
+        mtp_shifted_input_ids: Optional[torch.LongTensor] = None,
+        mtp_padding_masks: Optional[torch.BoolTensor] = None,
         **kwargs,
     ):
         mtp = model._modules.get("mtp")
@@ -628,7 +631,8 @@ class DeepseekV4MTPForwarder:
             mtp_logits = self._mtp_logits(
                 model,
                 hidden_states,
-                input_ids,
+                mtp_shifted_input_ids,
+                mtp_padding_masks,
                 attention_mask,
                 position_ids,
                 cu_seq_lens_q,
@@ -647,44 +651,17 @@ class DeepseekV4MTPForwarder:
         self,
         model,
         hidden_states,
-        input_ids,
+        input_ids: torch.LongTensor,
+        padding_masks: torch.BoolTensor,
         attention_mask,
         position_ids,
         cu_seq_lens,
     ):
         """Run the standard MTP stages; stage ``k`` predicts token ``t + k + 1``."""
-        local_length = input_ids.size(-1)
-        global_input_ids = all_gather_sp_with_grad_reduce(
-            input_ids, dim=1, sp_group=self.sp_group, sp_size=self.sp_size
-        )
-        if cu_seq_lens is None:
-            segment_ids = torch.ones_like(global_input_ids)
-        else:
-            segment_ids = cu_seqlens_to_segment_ids(
-                cu_seq_lens, global_input_ids.size(-1)
-            ).to(input_ids.device)
-        mtp_start = self.sp_rank * local_length
-        local_segment_ids = segment_ids[..., mtp_start:mtp_start + local_length]
         mtp_logits = []
-        for layer_idx, mtp_layer in enumerate(model.mtp, start=1):
-            start = mtp_start + layer_idx
-            mtp_input_ids = global_input_ids[..., start:start + local_length]
-            mtp_input_ids = F.pad(
-                mtp_input_ids,
-                (0, local_length - mtp_input_ids.size(-1)),
-                value=model.padding_idx,
-            )
-            shifted_segment_ids = segment_ids[..., start:start + local_length]
-            shifted_segment_ids = F.pad(
-                shifted_segment_ids,
-                (0, local_length - shifted_segment_ids.size(-1)),
-                value=0,
-            )
-            # MTP inputs must stay within their original sample. Zero segment
-            # IDs exclude both existing padding and the newly padded tail.
-            padding_mask = (shifted_segment_ids == 0) | (
-                shifted_segment_ids != local_segment_ids
-            )
+        for mtp_layer, mtp_input_ids, padding_mask in zip(
+            model.mtp, input_ids, padding_masks, strict=True
+        ):
             runtime_inputs = MoERuntimeInputs(padding_mask=padding_mask)
             for module in mtp_layer.modules():
                 if isinstance(module, BaseMoELayer):

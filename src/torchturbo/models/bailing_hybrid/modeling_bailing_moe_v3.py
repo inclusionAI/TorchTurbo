@@ -52,6 +52,7 @@ except ImportError:
     def is_torch_fx_available() -> bool:
         return hasattr(torch, "fx")
 from .configuration_bailing_moe_v3 import BailingMoeV3Config
+from ..modules.mtp import prepare_mtp_inputs
 from transformers.generation.utils import GenerationMixin
 from transformers import modeling_flash_attention_utils as flash_utils
 from dataclasses import dataclass
@@ -1358,6 +1359,7 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         output_hidden_states: Optional[bool] = None,
         output_router_logits: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        mtp_shifted_input_ids: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> Union[Tuple, MoeV3ModelOutputWithPast]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -1511,11 +1513,21 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         mtp_hidden_states = None
 
         if mtp_layers:
+            if mtp_shifted_input_ids is None:
+                if input_ids is None:
+                    raise ValueError(
+                        "MTP requires input_ids or mtp_shifted_input_ids."
+                    )
+                mtp_shifted_input_ids, _ = prepare_mtp_inputs(
+                    input_ids,
+                    len(mtp_layers),
+                    self.config.pad_token_id,
+                    cu_seq_lens_q=cu_seq_lens_q,
+                )
             if self._mtp_detach_heads:
                 hidden_states = hidden_states.detach()
-            for decoder_layer in mtp_layers:
-                input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
-                inputs_embeds = self.word_embeddings(input_ids)
+            for index, decoder_layer in enumerate(mtp_layers):
+                inputs_embeds = self.word_embeddings(mtp_shifted_input_ids[index])
                 inputs_embeds = inputs_embeds.detach() if self._mtp_detach_heads else inputs_embeds
 
                 if self.gradient_checkpointing and self.training:
@@ -1664,6 +1676,14 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
             output_router_logits if output_router_logits is not None else self.config.output_router_logits
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        mtp_shifted_input_ids = None
+        if self.num_nextn_predict_layers > 0 and input_ids is not None:
+            mtp_shifted_input_ids, _ = prepare_mtp_inputs(
+                input_ids,
+                self.num_nextn_predict_layers,
+                self.config.pad_token_id,
+                cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+            )
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1676,6 +1696,7 @@ class BailingMoeV3ForCausalLM(BailingMoeV3PreTrainedModel, GenerationMixin):
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
             return_dict=return_dict,
+            mtp_shifted_input_ids=mtp_shifted_input_ids,
             **kwargs,
         )
 

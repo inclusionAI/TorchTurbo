@@ -175,12 +175,19 @@ class TurboModel:
         installs slicing before checkpointing and sharding. The default slices
         token IDs and positions at the model entry.
         """
-        from .modules.attention.ulysses import SequenceParallelInputSlicingSpec
+        from .modules.attention.ulysses import (
+            SequenceParallelInputSlicingSpec,
+            SequenceParallelSlicingBoundary,
+        )
 
         return SequenceParallelInputSlicingSpec(
-            self,
-            type(self).forward,
-            sliced_inputs=(("input_ids", 1), ("position_ids", -1)),
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self,
+                    type(self).forward,
+                    sliced_inputs=(("input_ids", 1), ("position_ids", -1)),
+                ),
+            )
         )
 
     def on_prepare_inputs(

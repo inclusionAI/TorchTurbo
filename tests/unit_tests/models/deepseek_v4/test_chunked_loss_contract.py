@@ -8,6 +8,7 @@ from torch import nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.models.deepseek_v4.model import TurboDeepseekV4ForCausalLM
+from torchturbo.models.deepseek_v4.mtp import DeepseekV4MTPForwarder
 from torchturbo.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4ForCausalLM,
     DeepseekV4Head,
@@ -33,6 +34,7 @@ def _make_model() -> TurboDeepseekV4ForCausalLM:
 
     model = object.__new__(TurboDeepseekV4ForCausalLM)
     nn.Module.__init__(model)
+    model._forward_mtp = DeepseekV4MTPForwarder()
     model.config = SimpleNamespace(
         use_return_dict=True,
         use_cache=False,

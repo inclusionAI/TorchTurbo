@@ -5,11 +5,15 @@ from transformers import AutoModelForCausalLM
 from torchturbo.engine.optimizers import OptimizerRecipe
 from torchturbo.runtime import get_device_runtime
 
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
+)
 from ..registry import register_model
 from ..base import TurboModel
 from ..weight_converter import BaseWeightConverter
 from .configuration_bailing_moe_v3 import BailingMoeV3Config
-from .modeling_bailing_moe_v3 import BailingMoeV3ForCausalLM
+from .modeling_bailing_moe_v3 import BailingMoeV3ForCausalLM, BailingMoeV3Model
 
 class BailingV3WeightConverter(BaseWeightConverter):
     @override
@@ -56,6 +60,25 @@ class TurboBailingMoeV3ForCausalLM(TurboModel, BailingMoeV3ForCausalLM):
         from .parallel_plan import get_parallel_plan
 
         return get_parallel_plan(**kwargs)
+
+    @override
+    def get_sequence_parallel_input_slicing_spec(
+        self,
+    ) -> SequenceParallelInputSlicingSpec:
+        return SequenceParallelInputSlicingSpec(
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self.model,
+                    BailingMoeV3Model.forward,
+                    sliced_inputs=(
+                        ("input_ids", 1),
+                        ("inputs_embeds", 1),
+                        ("position_ids", -1),
+                        ("mtp_shifted_input_ids", -1),
+                    ),
+                ),
+            )
+        )
 
     def on_parallelized(self, parallel_context):
         sp_info = parallel_context["sp"]

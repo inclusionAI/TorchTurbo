@@ -156,15 +156,22 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         word_embeddings=torch.nn.Embedding(16, 2),
         layers=[Layer(), Layer(mtp=True)],
     )
+    from torchturbo.models.modules.mtp import prepare_mtp_inputs
+
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 0]])
+    mtp_shifted_input_ids, _ = prepare_mtp_inputs(
+        input_ids, num_layers=1, pad_token_id=0, cu_seq_lens_q=cu
+    )
     output = modeling.BailingMoeV3Model.forward(
         model,
-        input_ids=torch.tensor([[1, 2, 3, 4, 5, 0]]),
+        input_ids=input_ids,
         position_ids=torch.tensor([[0, 1, 0, 1, 2, 0]]),
         cu_seq_lens_q=cu,
         cu_seq_lens_k=cu,
         max_length_q=3,
         max_length_k=3,
+        mtp_shifted_input_ids=mtp_shifted_input_ids,
     )
     (output.last_hidden_state.sum() + output.mtp_hidden_states[0].sum()).backward()
 
@@ -174,3 +181,149 @@ def test_backbone_and_mtp_attention_keep_prefix_metadata(use_checkpoint):
         torch.testing.assert_close(kwargs["cu_seq_lens_k"], cu)
         assert kwargs["max_length_q"] == kwargs["max_length_k"] == 3
     assert cu.tolist() == [0, 2, 5]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_sp_shifts_global_ids_before_model_slicing(monkeypatch, rank):
+    import importlib
+
+    from torchturbo.models.bailing_hybrid.configuration_bailing_moe_v3 import (
+        BailingMoeV3Config,
+    )
+    from torchturbo.models.bailing_hybrid.model import TurboBailingMoeV3ForCausalLM
+    from torchturbo.models.modules.attention.ulysses import (
+        patch_forward_for_sp_input_slicing,
+    )
+    from torchturbo.ops import get_or_create_ops
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
+    get_or_create_ops(device_runtime=CpuRuntime())
+    monkeypatch.setattr(
+        modeling.BailingMoeV3RMSNorm, "forward", modeling.BailingMoeV3RMSNorm.forward
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    config = BailingMoeV3Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_nextn_predict_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        v_head_dim=4,
+        kv_lora_rank=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_group=2,
+        topk_group=1,
+        moe_intermediate_size=8,
+        first_k_dense_replace=1,
+        layer_group_size=1,
+        pad_token_id=9,
+        max_position_embeddings=32,
+        use_cache=False,
+    )
+    config._attn_implementation = "eager"
+    model = TurboBailingMoeV3ForCausalLM(config).train()
+    model.config._attn_implementation = "flash_attention_2"
+    monkeypatch.setattr(model, "register_sp_attention_interface", lambda *args: None)
+    monkeypatch.setattr(model, "patch_kda_forward", lambda *args: None)
+
+    seen_positions = []
+    seen_cu = []
+
+    class FakeAttention(torch.nn.Module):
+        def forward(self, hidden_states, **kwargs):
+            seen_positions.append(kwargs["position_ids"].clone())
+            seen_cu.append(kwargs["cu_seq_lens_q"])
+            return hidden_states, None, None
+
+    for layer in model.model.layers:
+        layer.attention = FakeAttention()
+
+    sp = {"sp_group": object(), "sp_size": 2, "sp_rank": rank}
+    patch_forward_for_sp_input_slicing(
+        model.get_sequence_parallel_input_slicing_spec(), **sp
+    )
+    model.on_parallelized({"sp": sp})
+    assert model.model.forward.__wrapped__ is modeling.BailingMoeV3Model.forward
+
+    seen_ids = []
+    model.model.word_embeddings.register_forward_pre_hook(
+        lambda module, args: seen_ids.append(args[0].clone())
+    )
+
+    # First sample (length 5) crosses the SP=2 boundary between token 3 and 4;
+    # second sample has length 1, followed by 2 SP tail padding tokens.
+    cu = torch.tensor([0, 5, 6], dtype=torch.int32)
+    global_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]])
+    positions = torch.tensor([[0, 1, 2, 3, 4, 0, 0, 1]])
+    shard = slice(rank * 4, (rank + 1) * 4)
+
+    outputs = model(
+        input_ids=global_ids,
+        position_ids=positions,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=5,
+        max_length_k=5,
+    )
+
+    assert outputs.logits.shape == (1, 4, 16)
+    assert len(outputs.mtp_logits) == 2
+    expected_ids = (
+        [[[1, 2, 3, 4]], [[2, 3, 4, 5]], [[3, 4, 5, 9]]]
+        if rank == 0
+        else [[[5, 6, 0, 0]], [[9, 9, 9, 9]], [[9, 9, 9, 9]]]
+    )
+    assert [ids.tolist() for ids in seen_ids] == expected_ids
+    assert len(seen_positions) == 3
+    for pos, layer_cu in zip(seen_positions, seen_cu, strict=True):
+        torch.testing.assert_close(pos, positions[:, shard])
+        assert layer_cu is cu
+
+
+def test_bailing_model_direct_call_prepares_mtp_inputs_fallback(monkeypatch):
+    from torchturbo.models.bailing_hybrid.configuration_bailing_moe_v3 import (
+        BailingMoeV3Config,
+    )
+
+    config = BailingMoeV3Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_nextn_predict_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        v_head_dim=4,
+        kv_lora_rank=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_group=2,
+        topk_group=1,
+        moe_intermediate_size=8,
+        first_k_dense_replace=1,
+        layer_group_size=1,
+        pad_token_id=9,
+        max_position_embeddings=32,
+        use_cache=False,
+    )
+    config._attn_implementation = "eager"
+    backbone = modeling.BailingMoeV3Model(config).train()
+    seen_ids = []
+    backbone.word_embeddings.register_forward_pre_hook(
+        lambda module, args: seen_ids.append(args[0].clone())
+    )
+
+    outputs = backbone(input_ids=torch.tensor([[1, 2, 3, 4]]))
+    assert len(outputs.mtp_hidden_states) == 1
+    assert [ids.tolist() for ids in seen_ids] == [[[1, 2, 3, 4]], [[2, 3, 4, 9]]]
+

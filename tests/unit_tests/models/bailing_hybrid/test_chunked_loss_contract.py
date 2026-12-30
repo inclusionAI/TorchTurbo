@@ -40,6 +40,7 @@ def test_bailing_standard_forward_returns_main_and_mtp_hidden_states():
         output_router_logits=False,
         use_return_dict=True,
         vocab_size=7,
+        pad_token_id=0,
     )
     model.model = _Backbone()
     model.lm_head = nn.Linear(3, 7, bias=False, dtype=torch.bfloat16)
@@ -51,7 +52,10 @@ def test_bailing_standard_forward_returns_main_and_mtp_hidden_states():
     backend = FSDP2Backend.__new__(FSDP2Backend)
     outputs, hidden_states = backend._forward_for_lm_loss(
         model,
-        {"input_ids": torch.ones(1, 4, dtype=torch.long)},
+        {
+            "input_ids": torch.ones(1, 4, dtype=torch.long),
+            "cu_seq_lens_q": torch.tensor([0, 4], dtype=torch.int32),
+        },
         use_chunked_loss=True,
     )
 

@@ -210,7 +210,7 @@ def test_packed_text_forward_uses_modeling_implementation() -> None:
             owner
         )
     )
-    assert spec.original_forward is Qwen4ExpTextModel.forward
+    assert spec.boundaries[0].original_forward is Qwen4ExpTextModel.forward
 
 
 @pytest.mark.parametrize("input_mode", ["keyword", "positional"])
@@ -593,7 +593,7 @@ def test_qwen4_sp_input_contract_contains_only_real_qwen4_fields() -> None:
     model = TurboQwen4ExpForConditionalGeneration(_small_config())
     spec = model.get_sequence_parallel_input_slicing_spec()
 
-    assert spec.sliced_inputs == (("inputs_embeds", 1), ("position_ids", -1))
+    assert spec.boundaries[0].sliced_inputs == (("inputs_embeds", 1), ("position_ids", -1))
     assert spec.padded_inputs == (
         ("input_ids", SequencePadding.ZERO),
         ("mm_token_type_ids", SequencePadding.ZERO),

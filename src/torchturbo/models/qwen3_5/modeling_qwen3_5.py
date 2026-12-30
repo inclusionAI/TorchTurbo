@@ -43,7 +43,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple, logging
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 from .configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig, Qwen3_5VisionConfig
-from ..qwen3_5_moe.modeling_qwen3_5_moe import _roll_left_one
+from ..modules.mtp import prepare_mtp_inputs
 
 if is_causal_conv1d_available():
     from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
@@ -974,18 +974,23 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         input_ids: torch.LongTensor,
         hidden_states: torch.Tensor,
         embed_tokens: nn.Module,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rotary_emb: nn.Module,
+        position_ids: torch.LongTensor,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        pad_token_id: int = 0,
         **kwargs,
     ) -> list[torch.Tensor]:
+        text_position_ids = position_ids[0] if position_ids.ndim == 3 else position_ids
+        rope_position_ids = (
+            position_ids[1:]
+            if position_ids.ndim == 3 and position_ids.shape[0] == 4
+            else position_ids
+        )
+        position_embeddings = rotary_emb(hidden_states, rope_position_ids)
+
         mtp_outputs: list[torch.Tensor] = []
-        cur_input_ids = input_ids
         cur_hidden = hidden_states.detach() if self._mtp_detach_heads else hidden_states
-        for layer in self.layers:
-            cur_input_ids = _roll_left_one(cur_input_ids, fill=pad_token_id)
-            nxt_embeds = embed_tokens(cur_input_ids)
+        for layer, next_input_ids in zip(self.layers, input_ids, strict=True):
+            nxt_embeds = embed_tokens(next_input_ids)
             nxt_embeds = nxt_embeds.detach() if self._mtp_detach_heads else nxt_embeds
 
             normed_embeds = self.pre_fc_norm_embedding(nxt_embeds)
@@ -996,7 +1001,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
                 h,
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
-                position_ids=position_ids,
+                position_ids=text_position_ids,
                 **kwargs,
             )
 
@@ -2055,26 +2060,19 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         mtp_logits = None
         mtp_hidden_states = None
         if self.mtp is not None and self.training and input_ids is not None:
-            rope_position_ids = position_ids
-            text_position_ids = position_ids
-            if position_ids is not None and position_ids.ndim == 3:
-                if position_ids.shape[0] == 4:
-                    text_position_ids = position_ids[0]
-                    rope_position_ids = position_ids[1:]
-                elif position_ids.shape[0] == 3:
-                    text_position_ids = position_ids[0]
-            position_embeddings = (
-                self.model.language_model.rotary_emb(hidden_states, rope_position_ids)
-                if rope_position_ids is not None else None
+            shifted_input_ids, _ = prepare_mtp_inputs(
+                input_ids,
+                self.mtp.num_mtp_layers,
+                self.config.text_config.pad_token_id,
+                cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
             )
             mtp_hidden_states = self.mtp(
-                input_ids=input_ids,
+                input_ids=shifted_input_ids,
                 hidden_states=hidden_states,
                 embed_tokens=self.model.language_model.embed_tokens,
-                position_embeddings=position_embeddings,
+                rotary_emb=self.model.language_model.rotary_emb,
+                position_ids=position_ids,
                 attention_mask=attention_mask,
-                position_ids=text_position_ids,
-                pad_token_id=self.config.text_config.pad_token_id or 0,
                 **kwargs,
             )
             mtp_logits = [

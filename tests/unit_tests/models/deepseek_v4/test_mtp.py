@@ -526,3 +526,97 @@ def test_sp_dspark_loss_and_gradients_match_single_rank(tmp_path, block_size, wi
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("block_size", [0, 2], ids=["mtp", "dspark"])
+def test_sp_end_to_end_slicing_preserves_wrapper_and_position_offset(
+    monkeypatch, rank, block_size
+):
+    from torchturbo.models.modules.attention.ulysses import (
+        patch_forward_for_sp_input_slicing,
+    )
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    model = _make_mtp_model(block_size=block_size, num_stages=2)
+    monkeypatch.setattr(
+        model, "patch_deepseek_v4_attention_for_sp", lambda *args: None
+    )
+
+    sp = {"sp_group": object(), "sp_size": 2, "sp_rank": rank}
+    patch_forward_for_sp_input_slicing(
+        model.get_sequence_parallel_input_slicing_spec(), **sp
+    )
+    model.on_parallelized({"sp": sp})
+
+    assert (
+        model._forward_mtp.forward.__wrapped__
+        is dspark_mtp.DeepseekV4MTPForwarder.forward
+    )
+    assert model._forward_mtp.sp_size == 2
+    assert model._forward_mtp.sp_rank == rank
+
+    # First sample (length 5) crosses the SP=2 boundary between token 3 and 4.
+    cu = torch.tensor([0, 5, 6], dtype=torch.int32)
+    global_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]])
+    shard = slice(rank * 4, (rank + 1) * 4)
+    expected_positions = torch.arange(rank * 4, (rank + 1) * 4).unsqueeze(0)
+
+    captured_backbone = {}
+    orig_causal_forward = dsv4.DeepseekV4ForCausalLM.forward
+
+    def spy_causal_forward(self_model, *args, **kwargs):
+        captured_backbone["input_ids"] = kwargs["input_ids"].clone()
+        captured_backbone["position_ids"] = kwargs["position_ids"].clone()
+        captured_backbone["cu_seq_lens_q"] = kwargs["cu_seq_lens_q"]
+        return orig_causal_forward(self_model, *args, **kwargs)
+
+    monkeypatch.setattr(dsv4.DeepseekV4ForCausalLM, "forward", spy_causal_forward)
+
+    seen_embed_ids = []
+    model.embed.register_forward_pre_hook(
+        lambda module, args: seen_embed_ids.append(args[0].clone())
+    )
+
+    outputs = model(input_ids=global_ids, cu_seq_lens_q=cu)
+
+    torch.testing.assert_close(captured_backbone["input_ids"], global_ids[:, shard])
+    torch.testing.assert_close(captured_backbone["position_ids"], expected_positions)
+    assert captured_backbone["cu_seq_lens_q"] is cu
+    assert outputs.logits.shape == (1, 4, model.config.vocab_size)
+
+    if block_size == 0:
+        assert len(outputs.mtp_logits) == 2
+        expected_ids = (
+            [[[1, 2, 3, 4]], [[2, 3, 4, 5]], [[3, 4, 5, 0]]]
+            if rank == 0
+            else [[[5, 6, 0, 0]], [[0, 0, 0, 0]], [[0, 0, 0, 0]]]
+        )
+        assert [ids.tolist() for ids in seen_embed_ids] == expected_ids
+    else:
+        assert outputs.dspark_loss_fn is not None
+        captured_dspark = {}
+
+        def spy_dspark_loss(
+            _self,
+            _model,
+            input_ids,
+            position_ids,
+            cu_seq_lens,
+            labels,
+            main_hidden_states,
+            backbone_hidden_states,
+        ):
+            captured_dspark["input_ids"] = input_ids.clone()
+            captured_dspark["position_ids"] = position_ids.clone()
+            captured_dspark["cu_seq_lens"] = cu_seq_lens
+            return torch.tensor(0.0)
+
+        monkeypatch.setattr(
+            dspark_mtp.DeepseekV4MTPForwarder, "_dspark_loss", spy_dspark_loss
+        )
+        outputs.dspark_loss_fn(global_ids)
+        torch.testing.assert_close(captured_dspark["input_ids"], global_ids[:, shard])
+        torch.testing.assert_close(captured_dspark["position_ids"], expected_positions)
+        assert captured_dspark["cu_seq_lens"] is cu
+

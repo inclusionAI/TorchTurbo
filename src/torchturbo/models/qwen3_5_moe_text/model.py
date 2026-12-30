@@ -5,14 +5,15 @@ from typing import Any
 from transformers import AutoModelForCausalLM
 
 from torchturbo.engine.metrics.flops import BaseModelFlops
-from torchturbo.models.qwen3_5_moe.model import (
-    Qwen3_5MoeWeightConverter,
-    TurboQwen3_5MoeForConditionalGeneration as _qwen3_5_moe_vlm,
-)
+from torchturbo.models.qwen3_5_moe.model import Qwen3_5MoeWeightConverter
 from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboModel
 from ..modules.attention.gdn import build_gdn_sp_forward
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
+)
 from ..registry import register_model
 from .configuration_qwen3_5_moe_text import Qwen3_5MoeTextConfig
 from .modeling_qwen3_5_moe_text import Qwen3_5MoeTextForCausalLM
@@ -25,13 +26,40 @@ class TurboQwen3_5MoeTextForCausalLM(TurboModel, Qwen3_5MoeTextForCausalLM):
     config_class = Qwen3_5MoeTextConfig
     base_model_prefix = "model"
 
-    patch_mtp_for_sp = _qwen3_5_moe_vlm.patch_mtp_for_sp
-
     @classmethod
     def get_default_parallel_plan(cls, **kwargs):
         from .parallel_plan import get_parallel_plan
 
         return get_parallel_plan(**kwargs)
+
+    def get_sequence_parallel_input_slicing_spec(
+        self,
+    ) -> SequenceParallelInputSlicingSpec:
+        from ..qwen3_5_moe.modeling_qwen3_5_moe import (
+            Qwen3_5MoeMultiTokenPredictor,
+            Qwen3_5MoeTextModel,
+        )
+
+        boundaries = [
+            SequenceParallelSlicingBoundary(
+                self.model,
+                Qwen3_5MoeTextModel.forward,
+                sliced_inputs=(
+                    ("input_ids", 1),
+                    ("inputs_embeds", 1),
+                    ("position_ids", -1),
+                ),
+            ),
+        ]
+        if self.mtp is not None:
+            boundaries.append(
+                SequenceParallelSlicingBoundary(
+                    self.mtp,
+                    Qwen3_5MoeMultiTokenPredictor.forward,
+                    sliced_inputs=(("input_ids", -1), ("position_ids", -1)),
+                )
+            )
+        return SequenceParallelInputSlicingSpec(boundaries=tuple(boundaries))
 
     def get_weight_converter(self, parallel_context, model_path):
         return Qwen3_5MoeWeightConverter(self, parallel_context, model_path)
@@ -44,7 +72,6 @@ class TurboQwen3_5MoeTextForCausalLM(TurboModel, Qwen3_5MoeTextForCausalLM):
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
         from torchturbo.models.qwen3_5_moe.modeling_qwen3_5_moe import (
             Qwen3_5MoeGatedDeltaNet,
-            Qwen3_5MoeMultiTokenPredictor,
         )
 
         sp_info = parallel_context["sp"]
@@ -57,11 +84,6 @@ class TurboQwen3_5MoeTextForCausalLM(TurboModel, Qwen3_5MoeTextForCausalLM):
 
         if sp_size > 1:
             self.register_sp_attention_interface(sp_info)
-
-            if self.mtp is not None:
-                self.patch_mtp_for_sp(
-                    Qwen3_5MoeMultiTokenPredictor, sp_group, sp_size, sp_rank
-                )
 
     def on_materialized(self):
         device = get_device_runtime().device
