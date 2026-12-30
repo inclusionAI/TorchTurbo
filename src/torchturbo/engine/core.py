@@ -1336,9 +1336,16 @@ class TorchTurboEngine:
         auxiliary_loss_fn: Optional[
             Callable[[Any, dict[str, Any], float], torch.Tensor]
         ] = None,
+        entropy_requires_grad: bool = True,
     ) -> None:
         """Run packed-token forward and optional backward over micro-batches.
 
+        Args:
+            entropy_requires_grad: Whether to track gradients for entropy.
+                Defaults to True. Set to False only when entropy is a metric
+                and is excluded from the loss. This leaves sampled-token
+                log-probabilities differentiable. A custom process_fn bypasses
+                the built-in entropy computation, so this flag has no effect.
         ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
         each packed micro-batch (matching its ``Callable[..., torch.Tensor]``
         contract).
@@ -1366,6 +1373,7 @@ class TorchTurboEngine:
                         ctx,
                         temperature=temperature,
                         grad_scaler=True,
+                        entropy_requires_grad=entropy_requires_grad,
                     )
                 )
                 loss = loss_fn(
@@ -1437,6 +1445,7 @@ class TorchTurboEngine:
         ctx: Any,
         temperature: float,
         grad_scaler: bool,
+        entropy_requires_grad: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         sp_info = self.get_sp_info()
         sp_size = int(sp_info.get("sp_size", 1))
@@ -1450,7 +1459,9 @@ class TorchTurboEngine:
             )
 
             labels = mb_input["_input_ids_rolled"]
-            logprobs, entropy = gather_logprobs_entropy(logits, labels, temperature)
+            logprobs, entropy = gather_logprobs_entropy(
+                logits, labels, temperature, entropy_requires_grad=entropy_requires_grad
+            )
             logprobs = gather_logprobs_and_shift(
                 logprobs,
                 ctx["sp_pad_size"],
@@ -1478,6 +1489,7 @@ class TorchTurboEngine:
             shifted_logits,
             shifted_labels,
             temperature,
+            entropy_requires_grad=entropy_requires_grad,
         )
         return logprobs, entropy
 
