@@ -170,7 +170,7 @@ def test_backend_installs_slicing_with_checkpoint_recomputation(
         suspend_expert_forward_prefetch=nullcontext,
     )
     backend.get_ep_info = lambda: {"ep_size": 1}
-    backend._init_mesh = lambda plan: None
+    backend._init_mesh = lambda sp_size, ep_size: None
     backend._replace_modules = lambda model, plan: model
     backend._shard_model = lambda model, plan: model
     target = "" if model_cls is _PreEmbeddingModel else "language_model"
@@ -178,7 +178,7 @@ def test_backend_installs_slicing_with_checkpoint_recomputation(
         plan={target: FSDPPlanSpec(activation_checkpoint=checkpointed)},
         sp_size=sp_size,
     )
-    model = backend.setup_model_topology(model, plan)
+    model = backend.setup_model(model, plan)
     backend.apply_parallel_plan(model, plan, None)
 
     ids = torch.tensor([[1, 2, 3, 4, 5]])

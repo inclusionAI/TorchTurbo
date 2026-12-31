@@ -293,7 +293,7 @@ def test_prepare_model_rejects_mtp_detach_heads(monkeypatch, block_size):
     with pytest.raises(
         ValueError, match=r"TurboDeepseekV4ForCausalLM does not support mtp\.detach_heads"
     ):
-        model = backend.setup_model_topology(model)
+        model = backend.setup_model(model)
         backend.apply_parallel_plan(model)
 
 

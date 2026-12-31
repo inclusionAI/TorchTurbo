@@ -136,43 +136,46 @@ class BaseBackend(ABC):
         return self._model_fqn_map
 
     @abstractmethod
-    def setup_model_topology(
+    def setup_model(
         self,
         model: nn.Module,
-        parallel_plan: Any = None,
+        default_plan: Any = None,
         peft_config: Any = None,
         *,
         sp_size: int | None = None,
         ep_size: int | None = None,
     ) -> nn.Module:
-        """Initialize topology, replace modules, apply LoRA, and install SP slicing.
+        """Fix the model structure and the runtime topology (phase 1).
+
+        Initializes the topology, replaces modules, applies LoRA, and installs
+        SP slicing.
 
         Parameters
         ----------
         model:
             The raw model to prepare.
-        parallel_plan:
-            Optional ``ParallelPlan`` with layer-name to placement mapping.
+        default_plan:
+            Model-default ``ParallelPlan``. It is never mutated.
         peft_config:
             Optional PEFT/LoRA configuration (``LoraConfig`` or ``dict``).
         sp_size, ep_size:
-            Optional runtime overrides for the model plan's SP/EP sizes.
+            Runtime SP/EP sizes. Default to the plan's sizes.
         """
 
     @abstractmethod
     def apply_parallel_plan(
         self,
         model: nn.Module,
-        parallel_plan: Any = None,
+        default_plan: Any = None,
         user_plan: Any = None,
     ) -> nn.Module:
-        """Compile the plan, apply checkpointing/sharding, and install hooks.
+        """Compile the plan and apply checkpointing/sharding/hooks (phase 2).
 
         Parameters
         ----------
         model:
-            The model returned by :meth:`setup_model_topology`.
-        parallel_plan:
+            The model returned by :meth:`setup_model`.
+        default_plan:
             Model-default ``ParallelPlan``.
         user_plan:
             Optional user ``ParallelPlan`` overrides from ``EngineConfig``.

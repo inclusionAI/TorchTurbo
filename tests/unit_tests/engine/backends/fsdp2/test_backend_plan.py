@@ -14,6 +14,7 @@ if "grouped_gemm" not in sys.modules:  # pragma: no cover - env shim
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
@@ -75,7 +76,7 @@ def make_preparing_backend(order, sp_info):
     )
     backend.get_ep_info = lambda: {"ep_size": 1}
     backend.get_sp_info = lambda: sp_info
-    backend._init_mesh = lambda plan: order.append("init_mesh")
+    backend._init_mesh = lambda sp_size, ep_size: order.append("init_mesh")
     backend._replace_modules = lambda model, plan: order.append("replace") or model
     backend._apply_activation_checkpointing = (
         lambda model, plan: order.append("activation_checkpointing") or model
@@ -102,8 +103,8 @@ def resolve_plan(model, plan=None, user_plan=None):
 
 
 def prepare_model(backend, model, plan, user_plan=None):
-    model = backend.setup_model_topology(model, plan)
-    return backend.apply_parallel_plan(model, plan, user_plan)
+    model = backend.setup_model(model, default_plan=plan)
+    return backend.apply_parallel_plan(model, default_plan=plan, user_plan=user_plan)
 
 
 def test_model_fqn_map_is_unavailable_before_prepare_model():
@@ -145,8 +146,7 @@ def test_compile_parallel_plan_warns_for_unmatched_user_patterns(monkeypatch):
         backend_module,
         "logger",
         types.SimpleNamespace(
-            warning_rank0=lambda message, *args: warnings.append(message % args),
-            info_rank0=lambda *args, **kwargs: None,
+            warning_rank0=lambda message, *args: warnings.append(message % args)
         ),
     )
     model = nn.Linear(2, 2)
@@ -163,7 +163,8 @@ def test_compile_parallel_plan_warns_for_unmatched_user_patterns(monkeypatch):
     assert dict(resolved.modules) == {}
     assert dict(resolved.parameters)["weight"].no_shard is True
     assert warnings == [
-        "User parallel plan patterns matched no model FQNs: ['missing.*']"
+        "User parallel plan patterns matched no model FQNs (or were shadowed): "
+        "['missing.*']"
     ]
 
 
@@ -177,7 +178,10 @@ def test_compile_parallel_plan_rejects_user_replace_module():
         resolve_plan(model, FSDPParallelPlan(), user_plan)
 
 
-def test_activation_checkpointing_rejects_nested_targets():
+@pytest.mark.parametrize(
+    "fqns", [["layers.0", "layers.0.attention"], ["", "layers.0.attention"]]
+)
+def test_activation_checkpointing_rejects_nested_targets(fqns):
     backend = make_backend()
     backend.config = types.SimpleNamespace(
         activation_checkpointing=types.SimpleNamespace(enabled=True)
@@ -194,36 +198,75 @@ def test_activation_checkpointing_rejects_nested_targets():
             self.layers = nn.ModuleList([Layer()])
 
     resolved = types.SimpleNamespace(
-        modules={
-            "layers.0": FSDPPlanSpec(activation_checkpoint=True),
-            "layers.0.attention": FSDPPlanSpec(activation_checkpoint=True),
-        }
+        modules={fqn: FSDPPlanSpec(activation_checkpoint=True) for fqn in fqns}
     )
 
     with pytest.raises(ValueError, match="Nested activation checkpoint"):
         FSDP2Backend._apply_activation_checkpointing(backend, Model(), resolved)
 
 
-def test_compress_fqn_runs_groups_specs_across_dfs_order():
-    from torchturbo.parallel.fsdp import _ResolvedFSDPPlan
+def test_resolved_plan_log_groups_and_compresses_fqns_per_spec(monkeypatch):
+    from torchturbo.engine.backends.fsdp2 import backend as backend_module
+    from torchturbo.engine.backends.fsdp2.backend import _ResolvedFSDPPlan
 
-    summary_ac = {"activation_checkpoint": True}
-    summary_mlp = {"activation_checkpoint": False}
-    entries = [
-        ("model.layers.0", summary_ac),
-        ("model.layers.0.mlp", summary_mlp),
-        ("model.layers.1", summary_ac),
-        ("model.layers.1.mlp", summary_mlp),
-        ("model.layers.10", summary_ac),
-        ("model.layers.10.mlp", summary_mlp),
+    records = []
+    monkeypatch.setattr(
+        backend_module,
+        "logger",
+        types.SimpleNamespace(
+            info_rank0=lambda message, *args: records.append(message % args)
+        ),
+    )
+    checkpointed = FSDPPlanSpec(activation_checkpoint=True)
+    plain = FSDPPlanSpec()
+    modules = {"": plain}
+    for index in (0, 1, 10):
+        modules[f"model.layers.{index}"] = checkpointed
+        modules[f"model.layers.{index}.mlp"] = plain
+    parameters = {"model.layers.0.mlp.weight": FSDPPlanSpec(no_shard=True)}
+
+    _ResolvedFSDPPlan(modules=modules, parameters=parameters).log()
+    _ResolvedFSDPPlan(modules=modules, parameters={}).log()
+
+    # Groups keep first-seen order: the root module makes "default" come first.
+    assert records == [
+        "Parallel plan (modules):\n"
+        "  <root>, model.layers.[0~1].mlp, model.layers.10.mlp -> default\n"
+        "  model.layers.[0~1], model.layers.10 -> activation_checkpoint=True",
+        "Parallel plan (parameters):\n"
+        "  model.layers.0.mlp.weight -> no_shard=True",
+        "Parallel plan (modules):\n"
+        "  <root>, model.layers.[0~1].mlp, model.layers.10.mlp -> default\n"
+        "  model.layers.[0~1], model.layers.10 -> activation_checkpoint=True",
     ]
 
-    lines = _ResolvedFSDPPlan._compress_fqn_runs(entries)
 
-    assert lines == [
-        f"model.layers.[0~1], model.layers.10 -> {summary_ac}",
-        f"model.layers.[0~1].mlp, model.layers.10.mlp -> {summary_mlp}",
-    ]
+def test_setup_model_passes_runtime_sizes_without_mutating_default_plan():
+    order = []
+    backend = make_preparing_backend(
+        order, {"sp_size": 1, "sp_group": None, "sp_rank": 0}
+    )
+    sizes = []
+    backend._init_mesh = lambda sp_size, ep_size: sizes.append((sp_size, ep_size))
+    model = TaggedModule("root")
+    model.config = types.SimpleNamespace()
+    plan = FSDPParallelPlan(sp_size=2, ep_size=4)
+
+    backend.setup_model(model, plan, sp_size=8, ep_size=16)
+    backend.setup_model(model, plan)
+
+    assert sizes == [(8, 16), (2, 4)]
+    assert order == ["replace", "replace"]
+    assert (plan.sp_size, plan.ep_size) == (2, 4)
+
+
+def test_apply_parallel_plan_requires_setup_model_first(monkeypatch):
+    backend = make_preparing_backend([], {"sp_size": 1, "sp_group": None, "sp_rank": 0})
+    backend._mesh = backend._world_mesh = None
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+
+    with pytest.raises(RuntimeError, match="Call setup_model"):
+        backend.apply_parallel_plan(TaggedModule("root"))
 
 
 def test_setup_and_apply_run_on_parallelized_before_activation_checkpointing():
@@ -234,7 +277,7 @@ def test_setup_and_apply_run_on_parallelized_before_activation_checkpointing():
     model = TaggedModule("root")
     model.config = types.SimpleNamespace()
 
-    model = backend.setup_model_topology(model, FSDPParallelPlan())
+    model = backend.setup_model(model, FSDPParallelPlan())
     order.append("on_parallelized")
     backend.apply_parallel_plan(model, FSDPParallelPlan(), None)
 
@@ -1441,6 +1484,67 @@ def test_reentrant_checkpointing_detaches_tensor_valued_kwargs():
         def forward(self, x):
             # Keyword-only call: args is empty and hidden_states is a kwarg.
             return x + self.inner(hidden_states=x)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([Block() for _ in range(4)])
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    model = Model()
+    reference = Model()
+    reference.load_state_dict(model.state_dict())
+    backend = make_backend()
+    backend.config = types.SimpleNamespace(
+        activation_checkpointing=ActivationCheckpointingConfig(
+            enabled=True, use_reentrant=True
+        )
+    )
+    backend.prefetch_manager = types.SimpleNamespace(
+        suspend_expert_forward_prefetch=lambda model: nullcontext()
+    )
+    plan = FSDPParallelPlan(
+        plan={"blocks.*.inner": FSDPPlanSpec(activation_checkpoint=True)}
+    )
+    backend._apply_activation_checkpointing(model, resolve_plan(model, plan))
+    x = torch.randn(2, 4, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    actual = model(x)
+    expected = reference(ref_x)
+    actual.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x.grad, ref_x.grad)
+    for parameter, ref in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(parameter.grad, ref.grad)
+
+
+def test_reentrant_checkpointing_detaches_tensors_nested_in_containers():
+    """Tensors inside tuple/list/dict inputs are passed through checkpoint() too."""
+    from torchturbo.engine.config import ActivationCheckpointingConfig
+
+    torch.manual_seed(46)
+
+    class Inner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(4, 4, bias=False)
+
+        def forward(self, states, *, aux):
+            return torch.tanh(self.lin(states[0])) + aux["hidden"] * aux["scale"]
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = Inner()
+
+        def forward(self, x):
+            # The tensors are nested in a tuple positional arg and a dict kwarg.
+            return x + self.inner((x,), aux={"hidden": x, "scale": 1})
 
     class Model(nn.Module):
         def __init__(self):

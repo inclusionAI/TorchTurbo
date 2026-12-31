@@ -91,10 +91,19 @@ class _FakeBailingVL(TurboModel):
 def _resolve_engine_plan(
     cfg: EngineConfig, model_cls: type[TurboModel] = _FakeQwen35Moe
 ):
-    """Run the engine's model-default plan resolution."""
+    """Return the untouched model-default plan the engine hands to phase 1."""
+    return model_cls.get_default_parallel_plan()
+
+
+def _resolve_engine_topology(
+    cfg: EngineConfig, model_cls: type[TurboModel] = _FakeQwen35Moe
+):
+    """Run the engine's SP/EP topology resolution."""
     engine = TorchTurboEngine.__new__(TorchTurboEngine)
     engine.config = cfg
-    return engine._resolve_parallel_plan(model_cls())
+    return engine._resolve_parallel_topology(
+        model_cls.get_default_parallel_plan(), cfg.parallel_plan
+    )
 
 
 def _user_plan(cfg: EngineConfig) -> FSDPParallelPlan:
@@ -102,9 +111,11 @@ def _user_plan(cfg: EngineConfig) -> FSDPParallelPlan:
 
 
 def _resolve_spec(default_plan, user_plan, fqn):
-    base = default_plan.resolve(fqn)
-    override = user_plan.resolve(fqn)
-    return base if override is None else FSDPParallelPlan.merge(base, override)
+    base = default_plan.match(fqn)
+    override = user_plan.match(fqn)
+    if base is None:
+        return override[1] if override is not None else None
+    return base[1] if override is None else base[1].merge(override[1])
 
 
 # ---------------------------------------------------------------------------
@@ -1099,10 +1110,25 @@ def test_config_sp_ep_override_model_default_plan(tmp_path):
         _engine_config("parallel_plan:\n  sp_size: 2\n  ep_size: 8\n"),
     )
 
-    plan = _resolve_engine_plan(_build_from_argv(["--tt_config", path]))
+    cfg = _build_from_argv(["--tt_config", path])
 
-    assert plan.sp_size == 2
-    assert plan.ep_size == 8
+    assert _resolve_engine_topology(cfg) == (2, 8)
+
+
+def test_topology_resolution_keeps_model_default_plan_intact():
+    default_plan = FSDPParallelPlan(sp_size=4, ep_size=2)
+
+    class ModelWithSizes(TurboModel):
+        @classmethod
+        def get_default_parallel_plan(cls, **kwargs):
+            return default_plan
+
+    cfg = EngineConfig(parallel_plan=FSDPParallelPlan(sp_size=2, ep_size=8))
+
+    assert _resolve_engine_topology(cfg, ModelWithSizes) == (2, 8)
+    assert (default_plan.sp_size, default_plan.ep_size) == (4, 2)
+    # Without a user plan the model defaults apply.
+    assert _resolve_engine_topology(EngineConfig(), ModelWithSizes) == (4, 2)
 
 
 def test_config_disables_model_default_activation_checkpoint(tmp_path):
@@ -1324,11 +1350,11 @@ parallel_plan:
         ),
     )
 
-    plan = _resolve_engine_plan(_build_from_argv(["--tt_config", path]))
+    cfg = _build_from_argv(["--tt_config", path])
+    plan = _resolve_engine_plan(cfg)
 
-    assert plan.sp_size == 2
-    assert plan.ep_size == 8
-    # Model defaults that the file does not touch must survive the merge.
+    assert _resolve_engine_topology(cfg) == (2, 8)
+    # Model defaults that the file does not touch must stay in place.
     assert plan.plan["model.language_model.layers.*.mlp"].replace_module is not None
     assert plan.plan["model.language_model.layers.*.mlp.experts"].placement is not None
     assert plan.plan["mtp.layers.*.mlp"].replace_module is not None

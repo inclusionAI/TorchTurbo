@@ -51,7 +51,6 @@ def cpu_engine(monkeypatch, node_group):
     materializer._device_runtime = CpuRuntime()
     materializer.fsdp_config = FSDPConfig()
     engine.backend.materialize = materializer.materialize
-    engine.parallel_plan = None
     engine._checkpoint = None
     return engine
 

@@ -87,7 +87,7 @@ def _backend(chunked, scale, detach_heads=False):
         loss_chunk=LossChunkConfig(enabled=chunked),
         mtp=MTPConfig(enabled=True, detach_heads=detach_heads, loss_scaling_factor=scale),
     )
-    backend._init_mesh = lambda plan: None
+    backend._init_mesh = lambda sp_size, ep_size: None
     backend._shard_model = lambda model, plan: model
     backend.prefetch_manager = SimpleNamespace(setup=lambda model: None)
     backend.get_ep_info = lambda: {"ep_size": 1}
@@ -163,7 +163,7 @@ def test_recurrence_shifts_ids_and_preserves_embedding_first_order():
 def test_direct_draft_logits_only_update_mtp_predictor():
     model = _model()
     backend = _backend(chunked=False, scale=0.2, detach_heads=True)
-    model = backend.setup_model_topology(model)
+    model = backend.setup_model(model)
     backend.apply_parallel_plan(model)
     batch = _batch()
     batch.pop("labels")
@@ -188,9 +188,9 @@ def test_chunked_and_regular_loss_and_gradients_match(cpu_ops, scale, detach_hea
     chunked = copy.deepcopy(regular)
     regular_backend = _backend(False, scale, detach_heads)
     chunked_backend = _backend(True, scale, detach_heads)
-    regular = regular_backend.setup_model_topology(regular)
+    regular = regular_backend.setup_model(regular)
     regular_backend.apply_parallel_plan(regular)
-    chunked = chunked_backend.setup_model_topology(chunked)
+    chunked = chunked_backend.setup_model(chunked)
     chunked_backend.apply_parallel_plan(chunked)
     loss, outputs = regular_backend.compute_loss(regular, _batch(), return_outputs=True)
     chunk_loss, chunk_outputs = chunked_backend.compute_loss(chunked, _batch(), return_outputs=True)

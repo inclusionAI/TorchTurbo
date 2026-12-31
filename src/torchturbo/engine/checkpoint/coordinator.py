@@ -85,7 +85,12 @@ class CheckpointCoordinator:
             formats = (CheckpointFormat.NATIVE,)
 
         metadata = collective_check(
-            lambda: build_metadata(model, self._config, source_path)
+            lambda: build_metadata(
+                model,
+                self._config,
+                source_path,
+                ep_size=self._parallel_context["ep"]["ep_size"],
+            )
         )
 
         # A model save starts a new checkpoint generation. Reset once before

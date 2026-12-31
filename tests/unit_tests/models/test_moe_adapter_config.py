@@ -151,7 +151,7 @@ def _check_adapter_losses(rank: int, init_file: str) -> None:
                     )},
                     sp_size=2, ep_size=1,
                 )
-                backend._init_mesh(plan)
+                backend._init_mesh(plan.sp_size, plan.ep_size)
                 if name == "llada2" and (aux_coeff or z_coeff):
                     with pytest.raises(AssertionError, match="LLaDA2.*aux/z"):
                         backend._replace_modules(model, plan)

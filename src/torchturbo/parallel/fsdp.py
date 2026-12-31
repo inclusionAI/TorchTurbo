@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import copy
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from dataclasses import replace as dataclass_replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from ..engine.utils import match_fqn
-from ..logging import get_logger
 from .parallel import ParallelPlan
-
-_logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from ..models.modules.vision.io import BaseVisionBalanceIO
@@ -45,6 +40,13 @@ class VisionBalanceSpec:
         if self.mode is not None and not isinstance(self.mode, VisionBalanceMode):
             raise TypeError("VisionBalanceSpec.mode must be a VisionBalanceMode.")
 
+    def merge(self, override: VisionBalanceSpec) -> VisionBalanceSpec:
+        """Return this spec with every non-``None`` field of *override* applied."""
+        return VisionBalanceSpec(
+            mode=self.mode if override.mode is None else override.mode,
+            io=self.io if override.io is None else override.io,
+        )
+
 
 @dataclass
 class FSDPPlacementSpec:
@@ -70,17 +72,22 @@ class FSDPPlanSpec:
     Attributes
     ----------
     placement:
-        The parameter/tensor placement definition.
+        The parameter/tensor placement definition, or None to inherit the
+        model default in an override.
     no_shard:
-        Whether to skip FSDP sharding for this module completely.
+        Whether to skip FSDP sharding for this module completely. None
+        inherits the model default in an override.
     standalone_world_shard:
-        Whether to shard this module as a standalone FSDP unit on the world mesh.
+        Whether to shard this module as a standalone FSDP unit on the world
+        mesh. None inherits the model default in an override.
     activation_checkpoint:
         Whether to apply whole-module activation checkpointing to this module.
+        None inherits the model default in an override.
     replace_module:
         A callable to replace the matched module. Signature: `(original_module, **kwargs) -> nn.Module`
     module_kwargs:
-        Keyword arguments to pass to the `replace_module` callable.
+        Keyword arguments to pass to the `replace_module` callable, or None
+        to inherit the model default in an override.
     vision_balance:
         Media balancing mode and the model's input/output adapter. Hooks are
         installed only when the resolved spec has a mode. Non-None fields in
@@ -88,11 +95,11 @@ class FSDPPlanSpec:
     """
 
     placement: FSDPPlacementSpec | None = None
-    no_shard: bool = False
-    standalone_world_shard: bool = False
-    activation_checkpoint: bool = False
+    no_shard: bool | None = None
+    standalone_world_shard: bool | None = None
+    activation_checkpoint: bool | None = None
     replace_module: Any | None = None
-    module_kwargs: dict[str, Any] = field(default_factory=dict)
+    module_kwargs: dict[str, Any] | None = None
     vision_balance: VisionBalanceSpec | None = None
 
     def __post_init__(self) -> None:
@@ -113,23 +120,64 @@ class FSDPPlanSpec:
                 "use placement for custom mesh sharding."
             )
 
-    def _summary(self) -> dict[str, Any]:
-        """Return a JSON/log-friendly summary of the configured fields."""
-        placement = self.placement
-        replace_module = self.replace_module
-        vision = self.vision_balance
-        return {
-            "activation_checkpoint": self.activation_checkpoint,
-            "no_shard": self.no_shard,
-            "standalone_world_shard": self.standalone_world_shard,
-            "mesh": None if placement is None else (placement.mesh_dim or "world"),
-            "replace_module": (
-                None
-                if replace_module is None
-                else getattr(replace_module, "__name__", repr(replace_module))
+    def merge(self, override: FSDPPlanSpec) -> FSDPPlanSpec:
+        """Return this spec with every non-``None`` field of *override* applied.
+
+        A ``None`` field in *override* means "not configured", so the model
+        default is kept. ``vision_balance`` is merged field by field the same
+        way.
+        """
+        if override.vision_balance is None:
+            vision_balance = self.vision_balance
+        elif self.vision_balance is None:
+            vision_balance = override.vision_balance
+        else:
+            vision_balance = self.vision_balance.merge(override.vision_balance)
+
+        return FSDPPlanSpec(
+            placement=(
+                self.placement if override.placement is None else override.placement
             ),
-            "vision_balance": None if vision is None else vision.mode,
-        }
+            no_shard=self.no_shard if override.no_shard is None else override.no_shard,
+            standalone_world_shard=(
+                self.standalone_world_shard
+                if override.standalone_world_shard is None
+                else override.standalone_world_shard
+            ),
+            activation_checkpoint=(
+                self.activation_checkpoint
+                if override.activation_checkpoint is None
+                else override.activation_checkpoint
+            ),
+            replace_module=(
+                self.replace_module
+                if override.replace_module is None
+                else override.replace_module
+            ),
+            module_kwargs=(
+                self.module_kwargs
+                if override.module_kwargs is None
+                else override.module_kwargs
+            ),
+            vision_balance=vision_balance,
+        )
+
+    def __str__(self) -> str:
+        parts: list[str] = []
+        if self.activation_checkpoint:
+            parts.append("activation_checkpoint=True")
+        if self.no_shard:
+            parts.append("no_shard=True")
+        if self.standalone_world_shard:
+            parts.append("standalone_world_shard=True")
+        if self.placement is not None:
+            parts.append(f"mesh={self.placement.mesh_dim or 'world'}")
+        if self.replace_module is not None:
+            name = getattr(self.replace_module, "__name__", repr(self.replace_module))
+            parts.append(f"replace_module={name}")
+        if self.vision_balance is not None and self.vision_balance.mode is not None:
+            parts.append(f"vision_balance={self.vision_balance.mode.value}")
+        return ", ".join(parts) or "default"
 
 
 @dataclass
@@ -184,15 +232,15 @@ class FSDPParallelPlan(ParallelPlan):
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FSDPParallelPlan:
         """Rebuild a full plan or partial overrides from a dictionary."""
-        spec_fields = [f.name for f in fields(FSDPPlanSpec)]
         plan_entries = {}
         for fqn, spec_d in (data.get("plan") or {}).items():
-            # Missing fields must remain None so partial plans inherit model defaults.
-            spec_kwargs = {**dict.fromkeys(spec_fields), **spec_d}
-            placement_d = spec_kwargs["placement"]
+            # Fields absent from the mapping stay None, so a partial plan
+            # inherits the model defaults just like a Python-built spec does.
+            spec_kwargs = dict(spec_d)
+            placement_d = spec_kwargs.get("placement")
             if isinstance(placement_d, Mapping):
                 spec_kwargs["placement"] = FSDPPlacementSpec(**placement_d)
-            vision_d = spec_kwargs["vision_balance"]
+            vision_d = spec_kwargs.get("vision_balance")
             if vision_d is not None:
                 mode = vision_d.get("mode")
                 spec_kwargs["vision_balance"] = VisionBalanceSpec(**{
@@ -202,129 +250,9 @@ class FSDPParallelPlan(ParallelPlan):
             plan_entries[fqn] = FSDPPlanSpec(**spec_kwargs)
         return cls(**{**data, "plan": plan_entries})
 
-    def resolve(self, fqn: str) -> FSDPPlanSpec | None:
-        """Return the first-match spec within this plan only."""
+    def match(self, fqn: str) -> tuple[str, FSDPPlanSpec] | None:
+        """Return the first matching ``(pattern, spec)`` within this plan."""
         for pattern, spec in self.plan.items():
             if match_fqn(pattern, fqn):
-                return spec if isinstance(spec, FSDPPlanSpec) else None
+                return (pattern, spec) if isinstance(spec, FSDPPlanSpec) else None
         return None
-
-    @staticmethod
-    def merge(
-        base: FSDPPlanSpec | None, override: FSDPPlanSpec
-    ) -> FSDPPlanSpec:
-        """Apply non-``None`` fields of *override* on top of *base*."""
-        if base is None:
-            return override
-        if not isinstance(base, FSDPPlanSpec):
-            raise TypeError(f"Cannot override non-FSDPPlanSpec base: {base!r}")
-
-        values: dict[str, Any] = {}
-        for spec_field in fields(override):
-            value = getattr(override, spec_field.name)
-            if value is None:
-                continue
-            if spec_field.name == "vision_balance":
-                base_vision = base.vision_balance
-                if base_vision is not None:
-                    value = VisionBalanceSpec(
-                        mode=value.mode if value.mode is not None else base_vision.mode,
-                        io=value.io if value.io is not None else base_vision.io,
-                    )
-            values[spec_field.name] = value
-        return dataclass_replace(base, **values)
-
-
-@dataclass(frozen=True, slots=True)
-class _ResolvedFSDPPlan:
-    """Effective per-FQN plan produced after model preparation."""
-
-    modules: Mapping[str, FSDPPlanSpec]
-    parameters: Mapping[str, FSDPPlanSpec]
-
-    def log_effective_plan(self, logger: Any | None = None) -> None:
-        """Format and log the effective per-module plan on rank zero."""
-        log = logger or _logger
-        entries = [(fqn, spec._summary()) for fqn, spec in self.modules.items()]
-        compressed = self._compress_fqn_runs(entries)
-        if not compressed:
-            return
-        for start in range(0, len(compressed), 20):
-            log.info_rank0(
-                "Effective parallel plan: %s",
-                "; ".join(compressed[start : start + 20]),
-            )
-
-    @staticmethod
-    def _fqn_trie(fqns: list[str]) -> dict[str, Any]:
-        """Build a segment trie, normalizing numeric segments for ordering."""
-        root: dict[str, Any] = {"children": {}}
-        for fqn in fqns:
-            children = root["children"]
-            for segment in fqn.split(".") if fqn else ():
-                children = children.setdefault(segment, {"children": {}})["children"]
-        return root
-
-    @classmethod
-    def _serialize_fqn_trie(cls, node: dict[str, Any]) -> list[str]:
-        """Serialize a trie, collapsing consecutive numeric runs at any depth."""
-        cached = node.get("serialized")
-        if cached is not None:
-            return cached
-        children = node["children"]
-        if not children:
-            node["serialized"] = [""]
-            return [""]
-        non_numeric = sorted(k for k in children if not k.isdigit())
-        numeric = sorted((k for k in children if k.isdigit()), key=int)
-
-        output: list[str] = []
-        for key in non_numeric:
-            for suffix in cls._serialize_fqn_trie(children[key]):
-                output.append(key if suffix == "" else f"{key}.{suffix}")
-
-        idx = 0
-        while idx < len(numeric):
-            suffixes = tuple(cls._serialize_fqn_trie(children[numeric[idx]]))
-            end = idx
-            while (
-                end + 1 < len(numeric)
-                and int(numeric[end + 1]) == int(numeric[end]) + 1
-                and tuple(cls._serialize_fqn_trie(children[numeric[end + 1]])) == suffixes
-            ):
-                end += 1
-            if end == idx:
-                label = numeric[idx]
-            else:
-                label = f"[{numeric[idx]}~{numeric[end]}]"
-            for suffix in suffixes:
-                output.append(label if suffix == "" else f"{label}.{suffix}")
-            idx = end + 1
-        node["serialized"] = output
-        return output
-
-    @staticmethod
-    def _compressed_fqn_sort_key(fqn: str) -> tuple[tuple[int, Any], ...]:
-        """Numeric-aware ordering for compressed labels (``[0~9]`` sorts by start)."""
-        first_index = re.sub(r"\[(\d+)~\d+\]", r"\1", fqn)
-        return tuple(
-            (1, int(segment)) if segment.isdigit() else (0, segment)
-            for segment in re.findall(r"\d+|\D+", first_index)
-        )
-
-    @classmethod
-    def _compress_fqn_runs(
-        cls, entries: list[tuple[str, dict[str, Any]]]
-    ) -> list[str]:
-        """Group effective specs, then merge numeric FQN runs inside each group."""
-        groups: dict[tuple[tuple[str, Any], ...], list[str]] = {}
-        for fqn, summary in entries:
-            groups.setdefault(tuple(summary.items()), []).append(fqn)
-
-        lines: list[str] = []
-        for summary_items, fqns in groups.items():
-            compressed = cls._serialize_fqn_trie(cls._fqn_trie(fqns))
-            compressed = ["<root>" if fqn == "" else fqn for fqn in compressed]
-            compressed.sort(key=cls._compressed_fqn_sort_key)
-            lines.append(f"{', '.join(compressed)} -> {dict(summary_items)}")
-        return lines

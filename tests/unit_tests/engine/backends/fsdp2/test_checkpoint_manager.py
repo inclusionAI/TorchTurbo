@@ -452,7 +452,8 @@ def test_resume_matches_uninterrupted_training(
 def test_optimizer_restore_rejects_ep_changes_before_mutation(
     manager, tmp_path, saved_ep_size, current_ep_size
 ):
-    manager._config.parallel_plan.ep_size = saved_ep_size
+    # Metadata records the live EP size of the run that wrote the checkpoint.
+    manager._parallel_context["ep"]["ep_size"] = saved_ep_size
     model = ConvertibleModel()
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.02)
     model.layer(torch.ones(1, 2)).sum().backward()

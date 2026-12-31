@@ -27,7 +27,7 @@ def test_standalone_world_shard_spec_is_valid():
     spec = FSDPPlanSpec(standalone_world_shard=True)
 
     assert spec.standalone_world_shard is True
-    assert spec.no_shard is False
+    assert spec.no_shard is None
     assert spec.placement is None
 
 
@@ -110,9 +110,11 @@ def _plan_with_user_patterns(defaults, user):
 
 
 def _resolve(default_plan, user_plan, fqn):
-    base = default_plan.resolve(fqn)
-    override = user_plan.resolve(fqn)
-    return base if override is None else FSDPParallelPlan.merge(base, override)
+    base = default_plan.match(fqn)
+    override = user_plan.match(fqn)
+    if base is None:
+        return override[1] if override is not None else None
+    return base[1] if override is None else base[1].merge(override[1])
 
 
 def test_user_pattern_overrides_default_first_match_per_fqn():
@@ -127,8 +129,9 @@ def test_user_pattern_overrides_default_first_match_per_fqn():
     assert spec.activation_checkpoint is False
     assert spec.replace_module is None
 
-    spec = default_plan.resolve("model.layers.1")
-    assert spec.activation_checkpoint is True
+    spec = default_plan.match("model.layers.1")
+    assert spec[0] == "model.layers.*"
+    assert spec[1].activation_checkpoint is True
 
 
 def test_user_pattern_keeps_unspecified_default_fields():
@@ -189,7 +192,91 @@ def test_parallel_plan_matches_modeling_fqn_only():
         plan={"model.layers.*.projection.weight": spec}
     )
 
-    assert plan.resolve("model.layers.0.projection.weight") is spec
-    assert plan.resolve(
+    assert plan.match("model.layers.0.projection.weight") == (
+        "model.layers.*.projection.weight",
+        spec,
+    )
+    assert plan.match(
         "base_model.model.model.layers.0.projection.base_layer.weight"
     ) is None
+
+
+def test_match_returns_the_first_winning_pattern():
+    plan = FSDPParallelPlan(
+        plan={
+            "model.layers.*": FSDPPlanSpec(activation_checkpoint=True),
+            "model.layers.1": FSDPPlanSpec(activation_checkpoint=False),
+        }
+    )
+
+    pattern, spec = plan.match("model.layers.1")
+
+    assert pattern == "model.layers.*"
+    assert spec.activation_checkpoint is True
+
+
+def test_python_built_override_keeps_unspecified_model_defaults():
+    """A Python-built spec must not reset model defaults like a YAML one.
+
+    ``FSDPPlanSpec(activation_checkpoint=False)`` leaves every other field
+    ``None``, so merging it keeps the model's ``standalone_world_shard`` and
+    ``module_kwargs`` instead of silently resetting them.
+    """
+    base = FSDPPlanSpec(
+        standalone_world_shard=True,
+        activation_checkpoint=True,
+        module_kwargs={"num_experts": 8},
+    )
+    override = FSDPPlanSpec(activation_checkpoint=False)
+
+    spec = base.merge(override)
+
+    assert spec.activation_checkpoint is False
+    assert spec.standalone_world_shard is True
+    assert spec.module_kwargs == {"num_experts": 8}
+    assert override.module_kwargs is None
+
+
+def test_vision_balance_override_merges_mode_and_io():
+    class IO:
+        pass
+
+    base_io, override_io = IO(), IO()
+    base = FSDPPlanSpec(
+        vision_balance=VisionBalanceSpec(mode=VisionBalanceMode.PATCH, io=base_io)
+    )
+    mode_only = FSDPPlanSpec(
+        vision_balance=VisionBalanceSpec(mode=VisionBalanceMode.PATCH_SQ)
+    )
+    io_only = FSDPPlanSpec(vision_balance=VisionBalanceSpec(io=override_io))
+
+    spec = base.merge(mode_only)
+    assert (spec.vision_balance.mode, spec.vision_balance.io) == (
+        VisionBalanceMode.PATCH_SQ,
+        base_io,
+    )
+    spec = base.merge(io_only)
+    assert (spec.vision_balance.mode, spec.vision_balance.io) == (
+        VisionBalanceMode.PATCH,
+        override_io,
+    )
+    spec = base.merge(FSDPPlanSpec())
+    assert spec.vision_balance is base.vision_balance
+    spec = FSDPPlanSpec().merge(io_only)
+    assert spec.vision_balance is io_only.vision_balance
+
+
+def test_str_lists_only_configured_fields():
+    assert str(FSDPPlanSpec()) == "default"
+    assert str(FSDPPlanSpec(activation_checkpoint=True, no_shard=False)) == (
+        "activation_checkpoint=True"
+    )
+    spec = FSDPPlanSpec(
+        standalone_world_shard=True,
+        replace_module=max,
+        vision_balance=VisionBalanceSpec(mode=VisionBalanceMode.PATCH),
+    )
+    assert str(spec) == (
+        "standalone_world_shard=True, replace_module=max, "
+        "vision_balance=patch"
+    )

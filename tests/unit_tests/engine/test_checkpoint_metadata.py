@@ -32,7 +32,9 @@ def _model(**overrides):
 
 
 def _build(model):
-    return build_metadata(model, EngineConfig.from_dict({}), "/models/base")
+    return build_metadata(
+        model, EngineConfig.from_dict({}), "/models/base", ep_size=1
+    )
 
 
 def test_metadata_round_trip_keeps_the_full_peft_config(tmp_path):

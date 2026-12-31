@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
 if TYPE_CHECKING:
+    from ..parallel import FSDPParallelPlan
     from .dp_rebalance import DPRebalancePlanner
 
 from ..logging import get_logger
@@ -264,7 +265,6 @@ class TorchTurboEngine:
         self.model_name_or_path: str | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.lr_scheduler: Any = None
-        self.parallel_plan: Any = None
 
         logger.info_rank0(
             "TorchTurboEngine initialized: backend=%s, device=%s",
@@ -367,29 +367,32 @@ class TorchTurboEngine:
                 )
                 model = turbo_model_cls._from_config(config)
 
-                # Resolve the model-default plan. User overrides stay in
-                # EngineConfig.parallel_plan and are merged when the backend
-                # compiles the plan after module replacement.
-                default_plan = self._resolve_parallel_plan(model)
-                self.parallel_plan = default_plan
-                user_plan = self.config.parallel_plan
-
-                # Prepare model via backend (module replacement → LoRA → sharding).
-                logger.info_rank0("Sharding model via %s backend", self.config.backend.value)
-                model = self.backend.setup_model_topology(
+                # Phase 1 fixes the model structure (module replacement, LoRA)
+                # on top of the model-default plan. User overrides stay in
+                # EngineConfig.parallel_plan and are merged per FQN in phase 2.
+                default_plan = type(model).get_default_parallel_plan()
+                sp_size, ep_size = self._resolve_parallel_topology(
+                    default_plan, self.config.parallel_plan
+                )
+                model = self.backend.setup_model(
                     model,
-                    parallel_plan=default_plan,
+                    default_plan=default_plan,
                     peft_config=peft_config,
+                    sp_size=sp_size,
+                    ep_size=ep_size,
                 )
 
                 self._patch_transformers()
                 parallel_context = self._get_parallel_context()
                 model.on_parallelized(parallel_context)
 
+                # Phase 2 compiles the model-default and user plans against the
+                # prepared FQNs and applies checkpointing and sharding.
+                logger.info_rank0("Sharding model via %s backend", self.config.backend.value)
                 model = self.backend.apply_parallel_plan(
                     model,
-                    parallel_plan=default_plan,
-                    user_plan=user_plan,
+                    default_plan=default_plan,
+                    user_plan=self.config.parallel_plan,
                 )
 
         if self._checkpoint is None:
@@ -807,23 +810,14 @@ class TorchTurboEngine:
         logger.info_rank0("Created LR scheduler: %s", type(self.lr_scheduler).__name__)
         return self.lr_scheduler
 
-    def _resolve_parallel_plan(self, model: nn.Module):
-        """Return the model-default parallel plan with runtime SP/EP sizes."""
-        from ..models.base import TurboModel
-
-        if not isinstance(model, TurboModel):
-            raise TypeError(
-                "TorchTurboEngine requires prepared models to inherit TurboModel. "
-                f"Got {type(model).__name__}."
-            )
-
-        plan = type(model).get_default_parallel_plan()
-        engine_plan = self.config.parallel_plan
-        if engine_plan is not None:
-            for attr in ["sp_size", "ep_size"]:
-                if hasattr(engine_plan, attr):
-                    setattr(plan, attr, getattr(engine_plan, attr))
-        return plan
+    def _resolve_parallel_topology(
+        self,
+        default_plan: FSDPParallelPlan,
+        user_plan: FSDPParallelPlan | None,
+    ) -> tuple[int, int]:
+        """Return the runtime ``(sp_size, ep_size)`` without mutating the plans."""
+        plan = user_plan if user_plan is not None else default_plan
+        return plan.sp_size, plan.ep_size
 
     # ------------------------------------------------------------------
     # Profiling

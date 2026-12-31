@@ -49,6 +49,57 @@ def match_fqn(pattern: str, fqn: str) -> bool:
     return bool(re.match(f"^{regex}$", fqn))
 
 
+def compress_fqns(fqns: list[str]) -> list[str]:
+    """Collapse consecutive numeric FQN segments into ``[start~end]`` labels.
+
+    The FQNs are inserted into a segment trie. Non-numeric siblings are
+    visited alphabetically and numeric siblings by value, and only equal
+    subtrees under consecutive indices are merged. The root module (``""``)
+    is reported as ``<root>``.
+    """
+    # node = [is_terminal, children]
+    root: list[Any] = [False, {}]
+    for fqn in fqns:
+        node = root
+        for segment in fqn.split(".") if fqn else ():
+            node = node[1].setdefault(segment, [False, {}])
+        node[0] = True
+
+    def serialize(node: list[Any]) -> tuple[str, ...]:
+        out: list[str] = [""] if node[0] else []
+        children: dict[str, list[Any]] = node[1]
+
+        for key in sorted(k for k in children if not _is_index(k)):
+            for suffix in serialize(children[key]):
+                out.append(f"{key}.{suffix}" if suffix else key)
+
+        numeric = sorted(
+            ((int(k), k, serialize(children[k])) for k in children if _is_index(k)),
+            key=lambda item: item[0],
+        )
+        i = 0
+        while i < len(numeric):
+            _, start_key, suffixes = numeric[i]
+            j = i
+            while (
+                j + 1 < len(numeric)
+                and numeric[j + 1][0] == numeric[j][0] + 1
+                and numeric[j + 1][2] == suffixes
+            ):
+                j += 1
+            label = start_key if j == i else f"[{start_key}~{numeric[j][1]}]"
+            for suffix in suffixes:
+                out.append(f"{label}.{suffix}" if suffix else label)
+            i = j + 1
+        return tuple(out)
+
+    return ["<root>" if fqn == "" else fqn for fqn in serialize(root)]
+
+
+def _is_index(segment: str) -> bool:
+    return segment.isascii() and segment.isdigit()
+
+
 def validate_signature(
     function: Callable[..., Any], /, **expected_defaults: Any
 ) -> None:

@@ -717,7 +717,7 @@ def test_bailing_mtp_isolates_tail_gradients(
     backend._shard_model = lambda model, plan: model
     backend.prefetch_manager.setup = lambda model: None
     plan = model.get_default_parallel_plan()
-    model = backend.setup_model_topology(model, plan)
+    model = backend.setup_model(model, plan)
     backend.apply_parallel_plan(model, plan)
     if loss_path == "direct":
         loss = model(input_ids=ids, labels=ids).loss

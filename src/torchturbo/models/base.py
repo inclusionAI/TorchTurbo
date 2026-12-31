@@ -136,7 +136,11 @@ class TurboModel:
         )
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
-        """Hook called after backend module replacement/sharding."""
+        """Hook called after topology setup, module replacement, and LoRA.
+
+        It runs before activation checkpointing and FSDP sharding, so forward
+        patches installed here end up below the checkpointed wrappers.
+        """
 
     def on_materialized(self) -> None:
         """Hook called after parameters and buffers are on a real device."""

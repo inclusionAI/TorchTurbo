@@ -110,7 +110,9 @@ def test_targets_without_all_linear_wrap_grouped_mlp(tmp_path, source):
     if source == "saved_metadata":
         # Metadata keeps the expanded module names, not the "all-linear" marker.
         save_metadata(
-            build_metadata(trained, EngineConfig.from_dict({}), "/models/base"),
+            build_metadata(
+                trained, EngineConfig.from_dict({}), "/models/base", ep_size=1
+            ),
             str(tmp_path),
         )
         metadata = load_metadata(str(tmp_path))

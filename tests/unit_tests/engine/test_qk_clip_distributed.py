@@ -812,7 +812,7 @@ def _run_replicated_qk_clip(rank: int, world_size: int, init_file: str) -> None:
             CpuRuntime(),
         )
         parallel_plan = FSDPParallelPlan({"layers": FSDPPlanSpec(no_shard=True)})
-        backend._init_mesh(parallel_plan)
+        backend._init_mesh(parallel_plan.sp_size, parallel_plan.ep_size)
         model_fqn_map = build_model_fqn_map(model)
         resolved_plan = backend._compile_parallel_plan(parallel_plan, None, model_fqn_map)
         ignored_params, _ = backend._collect_no_shard(model, resolved_plan)

@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from torchturbo.engine.utils import (
+    compress_fqns,
     has_meta_tensor,
     is_dora_magnitude_param,
     is_peft_adapter_param,
@@ -85,3 +86,57 @@ def test_has_meta_tensor_ignores_none_buffers():
     model.register_buffer("runtime", None, persistent=False)
 
     assert has_meta_tensor(model) == []
+
+
+def test_compress_fqns_merges_consecutive_numeric_runs_per_subtree():
+    fqns = [
+        "model.layers.0",
+        "model.layers.0.mlp",
+        "model.layers.1",
+        "model.layers.1.mlp",
+        "model.layers.10",
+        "model.layers.10.mlp",
+    ]
+
+    assert compress_fqns(fqns) == [
+        "model.layers.[0~1]",
+        "model.layers.[0~1].mlp",
+        "model.layers.10",
+        "model.layers.10.mlp",
+    ]
+
+
+def test_compress_fqns_keeps_parent_and_root_modules_next_to_children():
+    # A parent listed together with its child must not be swallowed by the trie.
+    fqns = ["model.visual", "model.visual.merger", "", "model.visual.merger.weight"]
+
+    assert compress_fqns(fqns) == [
+        "<root>",
+        "model.visual",
+        "model.visual.merger",
+        "model.visual.merger.weight",
+    ]
+
+
+def test_compress_fqns_only_merges_equal_subtrees_under_consecutive_indices():
+    fqns = ["layers.0", "layers.1.attn", "layers.2", "layers.4", "layers.5"]
+
+    assert compress_fqns(fqns) == [
+        "layers.0",
+        "layers.1.attn",
+        "layers.2",
+        "layers.[4~5]",
+    ]
+
+
+def test_compress_fqns_orders_segments_and_accepts_empty_input():
+    fqns = ["layers.10", "layers.2.mlp", "layers.2", "blocks.b", "blocks.a"]
+
+    assert compress_fqns(fqns) == [
+        "blocks.a",
+        "blocks.b",
+        "layers.2",
+        "layers.2.mlp",
+        "layers.10",
+    ]
+    assert compress_fqns([]) == []

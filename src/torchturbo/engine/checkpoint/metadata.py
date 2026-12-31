@@ -56,13 +56,17 @@ def _model_peft_configs(model: nn.Module) -> dict[str, Any]:
 
 
 def build_metadata(
-    model: nn.Module, config: EngineConfig, source_path: str
+    model: nn.Module, config: EngineConfig, source_path: str, *, ep_size: int
 ) -> dict[str, Any]:
     """Capture the source, model configuration, and reconstruction settings.
 
     ``peft_configs`` maps each adapter name to the full PEFT config installed
     on ``model``, including its expanded ``target_modules``.
     ``peft.PeftConfig.from_peft_type`` rebuilds each config from the saved form.
+
+    ``ep_size`` is the live expert-parallel size of this run; it is taken from
+    the backend's parallel context rather than ``EngineConfig.parallel_plan``,
+    which may be ``None``.
     """
     if os.path.isdir(source_path):
         source_path = os.path.realpath(source_path)
@@ -73,7 +77,7 @@ def build_metadata(
         "engine_config": {
             "backend": config.backend.value,
             "mixed_precision": config.mixed_precision.value,
-            "parallel_plan": {"ep_size": config.parallel_plan.ep_size},
+            "parallel_plan": {"ep_size": ep_size},
             "mtp": dataclasses.asdict(config.mtp),
             "freeze_policy": dataclasses.asdict(config.freeze_policy),
         },
