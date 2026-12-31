@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from torchturbo.logging import get_logger
 from torchturbo.ops import OpDispatcher, OpPolicy, registry
 from torchturbo.ops.providers.npu import csa as npu_csa
 from torchturbo.runtime.cpu import CpuRuntime
@@ -68,7 +69,6 @@ def test_npu_indexer_adapter(monkeypatch, heads):
     }
     kernels = SimpleNamespace(lightning_indexer_metadata=metadata, lightning_indexer=indexer)
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=kernels))
-    monkeypatch.setattr(npu_csa, "_dependencies_importable", lambda: True)
     dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=registry, default_policy=OpPolicy.CUSTOM)
     # The first local query is the third token of the first sample.
     with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected scalar read")):
@@ -92,7 +92,6 @@ def test_npu_csa_indexer_masks_unused_slots_and_keeps_kl_order(monkeypatch):
 
     kernels = SimpleNamespace(lightning_indexer_metadata=lambda *args, **kwargs: None,
                               lightning_indexer=indexer)
-    monkeypatch.setattr(npu_csa, "_dependencies_importable", lambda: True)
     monkeypatch.setattr(npu_csa, "_load_ops", lambda: kernels)
     dispatcher = OpDispatcher(
         device_runtime=NpuRuntime(), registry=registry, overrides={"csa_indexer": "npu_csa_indexer"},
@@ -153,7 +152,6 @@ def test_native_selection_and_npu_kl_share_token_order(dispatcher, monkeypatch):
         sparse_lightning_indexer_kl_loss_grad_metadata=metadata,
         sparse_lightning_indexer_kl_loss_grad=packed_kl,
     )
-    monkeypatch.setattr(npu_csa, "_dependencies_importable", lambda: True)
     monkeypatch.setattr(npu_csa, "_load_ops", lambda: kernels)
     mixed = OpDispatcher(
         device_runtime=NpuRuntime(), registry=registry,
@@ -321,8 +319,55 @@ def test_teacher_reduces_heads_before_pooling(dispatcher, heads):
         assert not actual[i, ~valid].count_nonzero()
 
 
+def test_npu_indexers_require_metadata(monkeypatch):
+    kernels = SimpleNamespace(
+        lightning_indexer=pytest.fail, sparse_lightning_indexer_kl_loss_grad=pytest.fail,
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=kernels))
+    auto = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+    strict = OpDispatcher(device_runtime=NpuRuntime(), registry=registry, default_policy=OpPolicy.CUSTOM)
+    for op in ("csa_indexer", "csa_indexer_kl_loss"):
+        assert auto.get_impl(op).op_spec().impl_name == f"torch_{op}"
+        with pytest.raises(RuntimeError, match="unavailable"):
+            strict.get_impl(op)
+
+
+def test_npu_teacher_requires_gather_even_with_fusion(monkeypatch):
+    package = f"{npu_csa.__package__}._kernels"
+    monkeypatch.setitem(sys.modules, f"{package}._csa_kl_target", SimpleNamespace(fused_kl_target=pytest.fail))
+    monkeypatch.setitem(sys.modules, f"{package}._csa_kl_gather", None)
+    auto = OpDispatcher(device_runtime=NpuRuntime(), registry=registry)
+    assert auto.get_impl("csa_kl_target").op_spec().impl_name == "torch_csa_kl_target"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        auto.get_impl("csa_kl_target", impl="npu_csa_kl_target")
+
+
+@pytest.mark.parametrize("selection", ["auto", "custom", "impl", "override"])
+def test_npu_teacher_rejects_unsupported_layout(monkeypatch, selection):
+    package = f"{npu_csa.__package__}._kernels"
+    monkeypatch.setitem(sys.modules, f"{package}._csa_kl_gather", SimpleNamespace(gather_pair=pytest.fail))
+    name = "npu_csa_kl_target"
+    ops = OpDispatcher(
+        device_runtime=NpuRuntime(), registry=registry,
+        default_policy=OpPolicy.CUSTOM if selection == "custom" else OpPolicy.AUTO,
+        overrides={"csa_kl_target": name} if selection == "override" else {},
+    )
+    impl = name if selection == "impl" else None
+    q, k = torch.zeros(1, 64, 576), torch.zeros(4, 1, 576)
+    cu = torch.tensor([0, 4])
+    kwargs = {"query_offset": 3, "block_size": 4, "value_dim": 512, "softmax_scale": 1 / 24, "impl": impl}
+    with pytest.raises(ValueError, match="topk=512"):
+        ops.csa_kl_target(q, k, torch.zeros(1, 1, dtype=torch.int32), cu, **kwargs)
+    oversized = k[:1].expand(2**22, -1, -1)
+    with pytest.raises(ValueError, match="32-bit"):
+        ops.csa_kl_target(q, oversized, torch.zeros(1, 512, dtype=torch.int32), cu, **kwargs)
+
+
 @pytest.mark.parametrize("heads", [32, 64])
-def test_npu_teacher_maps_local_blocks_and_tail_to_absolute_tokens(dispatcher, monkeypatch, heads):
+@pytest.mark.parametrize("has_fused", [True, False])
+def test_npu_teacher_maps_local_blocks_and_tail_to_absolute_tokens(
+    dispatcher, monkeypatch, caplog, heads, has_fused,
+):
     torch.manual_seed(155)
     cu = torch.tensor([0, 3, 12, 14, 21])
     q = torch.randn(16, heads, 576)
@@ -362,12 +407,20 @@ def test_npu_teacher_maps_local_blocks_and_tail_to_absolute_tokens(dispatcher, m
         ids = torch.cat((full, tokens), dim=1)
         return ka[ids], kr[ids]
 
-    package = npu_csa.__package__
-    monkeypatch.setitem(sys.modules, f"{package}._csa_kl_target", SimpleNamespace(fused_kl_target=fused))
+    package = f"{npu_csa.__package__}._kernels"
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(npu_csa, "logger", get_logger(__name__))
+    fusion = SimpleNamespace(fused_kl_target=fused) if has_fused else None
+    monkeypatch.setitem(sys.modules, f"{package}._csa_kl_target", fusion)
     monkeypatch.setitem(sys.modules, f"{package}._csa_kl_gather", SimpleNamespace(gather_pair=gather))
     npu = OpDispatcher(device_runtime=NpuRuntime(), registry=registry, default_policy=OpPolicy.CUSTOM)
     result = npu.csa_kl_target(q, k, slots, cu, **kwargs)
     torch.testing.assert_close(result, expected)
     padded = npu.csa_kl_target(q, k, slots, cu, **{**kwargs, "query_offset": 21})
     assert not padded.count_nonzero()
-    assert calls == (["fused"] if heads == 32 else ["gather"])
+    assert calls == (["fused"] if heads == 32 and has_fused else ["gather"])
+    if heads == 32 and not has_fused:
+        npu.csa_kl_target(q, k, slots, cu, **kwargs)
+        assert caplog.text.count("falling back to gather_pair") == 1
+    else:
+        assert "falling back to gather_pair" not in caplog.text

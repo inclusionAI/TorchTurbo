@@ -98,6 +98,111 @@ def test_tiny_model_cpu_forward_backward(monkeypatch, variant, hybrid):
             assert torch.isfinite(parameter.grad).all(), name
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("gap, second_label", [(2, 1), (0, 2)])
+def test_attention_mask_matches_independent_samples(hybrid, gap, second_label):
+    torch.manual_seed(53)
+    model = TurboLing33FlashForConditionalGeneration(make_variant_vlm_config(hybrid=hybrid))
+    mask = torch.tensor([[0] + [1] * 5 + [0] * gap + [second_label] * (9 - gap) + [0]])
+    weight = model.get_input_embeddings().weight
+    outputs = model(input_ids=INPUT_IDS, attention_mask=mask, output_hidden_states=True)
+    first = model(input_ids=INPUT_IDS[:, 1:6], output_hidden_states=True)
+    second = model(input_ids=INPUT_IDS[:, 6 + gap : -1], output_hidden_states=True)
+    valid = mask[0].bool()
+    for packed_state, left, right in zip(
+        outputs.hidden_states, first.hidden_states, second.hidden_states, strict=True
+    ):
+        torch.testing.assert_close(packed_state[:, valid], torch.cat([left, right], dim=1))
+    actual = outputs.logits[:, valid]
+    expected = torch.cat([first.logits, second.logits], dim=1)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+    actual_grad, = torch.autograd.grad(actual.square().sum(), weight)
+    expected_grad, = torch.autograd.grad(expected.square().sum(), weight)
+    torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=2e-5)
+
+
+def test_packed_lengths_take_precedence_over_attention_mask():
+    model = TurboLing33FlashForConditionalGeneration(make_variant_vlm_config(hybrid=True)).eval()
+    with torch.no_grad():
+        expected = model(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS).logits
+        actual = model(
+            input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS, attention_mask=torch.ones_like(INPUT_IDS)
+        ).logits
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.fixture
+def native_ops(monkeypatch):
+    from torchturbo.ops import OpDispatcher, OpPolicy, registry
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    native_ops = OpDispatcher(
+        device_runtime=CpuRuntime(), registry=registry, default_policy=OpPolicy.NATIVE
+    )
+    monkeypatch.setattr(csa, "ops", native_ops)
+    monkeypatch.setattr(ling_model, "get_device_runtime", CpuRuntime)
+
+
+def _model_with_freeze_policy(trainable, rules):
+    from torchturbo.engine.config import FreezePolicy
+    from torchturbo.engine.core import TorchTurboEngine
+
+    config = make_variant_vlm_config(
+        indexer_trainable=trainable, dsa_indexer_loss_coeff=0.1 if trainable else 0.0
+    )
+    model = TurboLing33FlashForConditionalGeneration(config).train()
+    engine = object.__new__(TorchTurboEngine)
+    engine._apply_freeze_policy(model, FreezePolicy.from_list(rules))
+    return model
+
+
+@pytest.mark.parametrize(
+    "rule, layer",
+    [("language_model", 0), ("model.layers.1.attention.indexer.**", 1)],
+)
+def test_frozen_trainable_indexer_fails_only_on_training_forward(native_ops, rule, layer):
+    model = _model_with_freeze_policy(True, [rule])
+    with torch.no_grad():
+        model(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS)
+    with pytest.raises(ValueError, match=rf"layers\.{layer}\.attention\.indexer.*freeze_policy"):
+        model(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS)
+    model.eval()(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS)
+
+
+@pytest.mark.parametrize("trainable", [True, False])
+def test_partial_freeze_or_disabled_indexer(native_ops, trainable):
+    model = _model_with_freeze_policy(
+        trainable, ["vision_tower", "model.layers.*.attention.indexer.wk.weight"]
+    )
+    logits = model(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS).logits
+    logits.square().mean().backward()
+    indexer = model.model.layers[0].attention.indexer
+    assert indexer.wk.weight.grad is None
+    assert (indexer.wq_b.weight.grad is not None) is trainable
+
+
+@pytest.mark.parametrize("indexer_dtype", [torch.float32, torch.bfloat16])
+def test_materialized_bf16_indexer_without_autocast(native_ops, indexer_dtype):
+    torch.manual_seed(51)
+    config = make_variant_vlm_config(
+        index_weighted_pooling=True, indexer_trainable=True, dsa_indexer_loss_coeff=0.1,
+    )
+    model = TurboLing33FlashForConditionalGeneration(config).bfloat16().train()
+    indexer = model.model.layers[0].attention.indexer
+    indexer.k_norm.to(indexer_dtype)
+    model.on_materialized()
+    with torch.autocast("cpu", enabled=False):
+        logits = model(input_ids=INPUT_IDS, cu_seq_lens_q=CU_SEQ_LENS).logits
+        logits.float().square().mean().backward()
+    assert logits.dtype == torch.bfloat16
+    assert torch.isfinite(logits).all()
+    assert indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == indexer_dtype
+    assert indexer.wk_gate_ape.dtype == torch.bfloat16
+    for parameter in (indexer.k_norm.weight, indexer.k_norm.bias, indexer.wk_gate_ape):
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        assert parameter.grad.count_nonzero()
+
+
 def test_packed_images_match_independent_samples():
     model = TurboLing33FlashForConditionalGeneration(make_variant_vlm_config(hybrid=True)).eval()
     first = torch.tensor([[2, 62, 60, 63, 3]])
@@ -135,6 +240,22 @@ def test_hf_checkpoint_round_trip(tmp_path):
     )
     assert isinstance(restored, TurboLing33FlashForConditionalGeneration)
     torch.testing.assert_close(restored.state_dict(), model.state_dict())
+
+
+@pytest.mark.parametrize("norm", ["layernorm", "rmsnorm"])
+def test_hf_bf16_keeps_router_and_kda_in_fp32(tmp_path, norm):
+    from transformers import AutoModelForCausalLM
+
+    config = make_variant_vlm_config(hybrid=True, index_weighted_pooling=True, index_k_norm_type=norm)
+    model = TurboLing33FlashForConditionalGeneration(config)
+    model.save_pretrained(tmp_path)
+    restored = AutoModelForCausalLM.from_pretrained(
+        tmp_path, attn_implementation="eager", dtype=torch.bfloat16
+    )
+    kda, mla = restored.model.layers
+    assert kda.attention.A_log.dtype == kda.attention.dt_bias.dtype == torch.float32
+    assert mla.mlp.gate.weight.dtype == mla.mlp.gate.expert_bias.dtype == torch.float32
+    assert {p.dtype for p in mla.attention.indexer.parameters()} == {torch.bfloat16}
 
 
 def test_muon_recipe_keeps_query_layout_and_skips_native_kv():

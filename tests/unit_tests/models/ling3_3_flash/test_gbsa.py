@@ -40,6 +40,25 @@ def test_missing_or_incomplete_extension(monkeypatch, forward_only):
         _dispatcher(OpPolicy.CUSTOM).get_impl(OP)
 
 
+@pytest.mark.parametrize("key_shape", [(4, 2, 576), (4, 1, 512)])
+def test_gbsa_rejects_invalid_shared_key_before_metadata(monkeypatch, key_shape):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid shared K reached CANN")
+
+    kernels = SimpleNamespace(
+        generic_block_sparse_attention_metadata=unexpected,
+        generic_block_sparse_attention=unexpected,
+        generic_block_sparse_attention_grad=unexpected,
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=kernels))
+    with pytest.raises(ValueError, match="one KV head"):
+        _dispatcher(OpPolicy.AUTO).generic_block_sparse_attention(
+            torch.zeros(4, 32, 576, dtype=torch.bfloat16), torch.zeros(key_shape, dtype=torch.bfloat16),
+            torch.zeros(4, 512, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), 1 / 24,
+            lengths_q=(4,), lengths_kv=(4,), value_dim=512, block_size=4,
+        )
+
+
 def test_csa_attention_honors_gbsa_override_and_explicit_impl():
     def plugin(q, k, indices, counts, scale, **kwargs):
         assert len(q) == len(indices) == len(counts) == 5

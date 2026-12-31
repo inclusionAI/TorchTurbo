@@ -1,5 +1,6 @@
 """Opt-in A3 provider comparisons with CPU FP32 references."""
 import os
+import sys
 
 import pytest
 import torch
@@ -138,9 +139,11 @@ def test_indexer_kl(provider, empty, heads):
         _check(got, want)
 
 
-@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("heads,disable_fusion", [(32, False), (32, True), (64, False)])
 @pytest.mark.parametrize("keys,rows", [(8191, 5), (8192, 257), (8193, 7), (12293, 5)])
-def test_kl_teacher(provider, heads, keys, rows):
+def test_kl_teacher(provider, monkeypatch, heads, disable_fusion, keys, rows):
+    if disable_fusion:
+        monkeypatch.setitem(sys.modules, "torchturbo.ops.providers.npu._kernels._csa_kl_target", None)
     shapes = [(rows, heads, 512), (rows, heads, 64), (keys, 1, 512), (keys, 1, 64)]
     inputs = [torch.randn(shape, dtype=torch.bfloat16).float() for shape in shapes]
     starts = torch.arange(1, keys - 3, 4)

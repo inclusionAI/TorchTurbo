@@ -37,9 +37,12 @@ def _run_csa_sp(
     )
     try:
         torch.manual_seed(211 + sp_size + int(weighted) + len(variant))
-        config = make_variant_text_config(variant, index_weighted_pooling=weighted)
-        if train_indexer:
-            config.apply_csa_overrides({"indexer_trainable": True, "dsa_indexer_loss_coeff": 0.1})
+        config = make_variant_text_config(
+            variant,
+            index_weighted_pooling=weighted,
+            indexer_trainable=train_indexer,
+            dsa_indexer_loss_coeff=0.1 if train_indexer else 0.0,
+        )
         attention = Ling33FlashMultiLatentAttention(config, layer_idx=0).float()
         parallel = copy.deepcopy(attention)
 

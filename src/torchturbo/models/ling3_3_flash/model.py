@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from functools import partial
+from functools import partial, wraps
 from types import MethodType
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 from torch import nn
@@ -22,7 +22,7 @@ from ..base import TurboVLMModel
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..registry import register_model
 from .configuration_ling3_3_flash import Ling33FlashConfig
-from .csa import Ling33FlashMultiLatentAttention, csa_forward
+from .csa import Ling33FlashMultiLatentAttention, csa_forward, pack_attention_mask
 from .modeling_bailing_moe_v3_3 import (
     BailingMoeV3DecoderLayer,
     BailingMoeV3KimiDeltaAttention,
@@ -54,10 +54,56 @@ class Ling33FlashVLModel(BailingMoeV3VLModel):
     get_image_features = packed.BailingMoeV3VLModel.get_image_features
     get_video_features = packed.BailingMoeV3VLModel.get_video_features
     get_placeholder_mask = packed.BailingMoeV3VLModel.get_placeholder_mask
-    forward = packed.BailingMoeV3VLModel.forward
 
-    def _forward_text(self, **kwargs: Any):
-        return packed.BailingMoeV3Model.forward(self, **kwargs)
+    @wraps(packed.BailingMoeV3VLModel.forward)
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> packed.BailingMoeV3VLModelOutputWithPast:
+        # The shared VL forward consumes attention_mask when computing positions.
+        if attention_mask is not None and kwargs.get("cu_seq_lens_q") is None:
+            kwargs["text_attention_mask"] = attention_mask
+        return packed.BailingMoeV3VLModel.forward(self, input_ids, attention_mask, *args, **kwargs)
+
+    def _forward_text(self, **kwargs: Any) -> packed.MoeV3ModelOutputWithPast:
+        attention_mask = kwargs.pop("text_attention_mask", None)
+        if attention_mask is None:
+            return packed.BailingMoeV3Model.forward(self, **kwargs)
+
+        # Pack once after media fusion so KDA and CSA use identical sample boundaries.
+        inputs_embeds = kwargs["inputs_embeds"]
+        if attention_mask.shape != (1, inputs_embeds.size(1)):
+            raise ValueError(
+                "Ling expects attention_mask [1, sequence_length] or global cu_seq_lens_q for SP."
+            )
+        cu_seq_lens, order = pack_attention_mask(attention_mask[0].to(inputs_embeds.device))
+        kwargs["cu_seq_lens_q"] = cu_seq_lens
+        kwargs["inputs_embeds"] = inputs_embeds.index_select(1, order)
+        for name in ("position_ids", "text_position_ids"):
+            kwargs[name] = kwargs[name].index_select(-1, order)
+        outputs = packed.BailingMoeV3Model.forward(self, **kwargs)
+
+        restore = order.argsort()
+        outputs.last_hidden_state = outputs.last_hidden_state.index_select(1, restore)
+        if outputs.hidden_states is not None:
+            outputs.hidden_states = tuple(
+                state.index_select(1, restore) for state in outputs.hidden_states
+            )
+        if outputs.attentions is not None:
+            outputs.attentions = tuple(
+                weights.index_select(-2, restore).index_select(-1, restore)
+                if weights is not None else None
+                for weights in outputs.attentions
+            )
+        if outputs.router_logits is not None:
+            outputs.router_logits = tuple(
+                tuple(value.index_select(1, restore) for value in layer)
+                for layer in outputs.router_logits
+            )
+        return outputs
 
 
 @register_model("ling3_3_flash", config_cls=Ling33FlashConfig)
@@ -75,18 +121,6 @@ class TurboLing33FlashForConditionalGeneration(
     _supports_flash_attn = True
     _supports_flash_attn_2 = True
     _supports_sdpa = True
-
-    # Keep CSA norm gamma / bias and the direct APE parameter in float32 even
-    # when the checkpoint and the rest of the model are loaded in BF16.
-    _keep_in_fp32_modules_strict: ClassVar[list[str]] = [
-        "mlp.gate.weight",
-        "expert_bias",
-        "A_log",
-        "dt_bias",
-        "indexer.k_norm.weight",
-        "indexer.k_norm.bias",
-        "indexer.wk_gate_ape",
-    ]
 
     def __init__(self, config: Ling33FlashConfig) -> None:
         if config.text_config.num_nextn_predict_layers:
@@ -107,8 +141,6 @@ class TurboLing33FlashForConditionalGeneration(
         text_config = config.text_config
         if not engine_config.mtp.enabled:
             text_config.num_nextn_predict_layers = 0
-        if overrides := engine_config.extra.get("model_overrides"):
-            text_config.apply_csa_overrides(overrides)
         if text_config.indexer_trainable and engine_config.checkpoint.lora_export_mode == "adapter":
             raise ValueError("Trainable Indexer requires lora_export_mode=merged")
         with super().init_context(config, engine_config):
@@ -198,8 +230,3 @@ class TurboLing33FlashForConditionalGeneration(
         with torch.device(device):
             initialized = packed.Qwen3VLMoeVisionRotaryEmbedding(head_dim // 2)
         visual_rotary.register_buffer("inv_freq", initialized.inv_freq, persistent=False)
-        for name, parameter in self.named_parameters():
-            if name.endswith(
-                (".indexer.k_norm.weight", ".indexer.k_norm.bias", ".indexer.wk_gate_ape")
-            ):
-                parameter.data = parameter.data.float()

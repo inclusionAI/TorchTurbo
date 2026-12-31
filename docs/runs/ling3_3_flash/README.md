@@ -1,38 +1,14 @@
 # Ling 3.3 Flash SFT
 
-Both launchers require a BF16 checkpoint with `model_type=ling3_3_flash`. Swift registers it as `turbo_ling3_3_flash`. The shared `bailing_moe_v3_vl` template controls chat formatting and multimodal inputs.
-
-Use a compatible trainer environment with OpenCV, PyAV and the official processor files.
+Both launchers use the shared `bailing_moe_v3_vl` chat template. Install OpenCV and PyAV in the trainer environment.
 
 ## Prepare the checkpoint
 
-After converting FP8 weights to BF16, set `BF16_DIR` to the conversion output directory. Run this once in the TorchTurbo environment. It validates the checkpoint configuration, updates the model registration in `config.json` and preserves the processor and tokenizer mappings.
+Convert the official weights to BF16 and set `BF16_DIR` to the output directory. Keep the original `model_type`, `architectures`, `auto_map` and the official Python, processor and tokenizer files.
 
-```bash
-python - "${BF16_DIR:?Set BF16_DIR to the BF16 output directory}/config.json" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
+Swift (`turbo_ling3_3_flash`) and LlamaFactory select `ling3_3_flash` in memory. Direct engine callers should pass `resolve_ling_config(config)` from `torchturbo.models.ling3_3_flash.configuration_ling3_3_flash` as `init_kwargs["config"]`.
 
-from torchturbo.models.ling3_3_flash.configuration_ling3_3_flash import Ling33FlashConfig
-
-path = Path(sys.argv[1])
-config = json.loads(path.read_text())
-if not (config.get("text_config") or config.get("llm_config")):
-    raise ValueError("Missing text configuration")
-Ling33FlashConfig(**config)
-config["model_type"] = "ling3_3_flash"
-config["architectures"] = ["TurboLing33FlashForConditionalGeneration"]
-for key in ("text_config", "llm_config"):
-    if config.get(key):
-        config[key]["model_type"] = "ling3_3_flash_text"
-for key in ("AutoConfig", "AutoModelForCausalLM"):
-    (config.get("auto_map") or {}).pop(key, None)
-tmp = path.with_suffix(".json.new")
-tmp.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
-tmp.replace(path)
-PYTHON
-```
+HF export copies the BF16 checkpoint's configuration and Python files. To load the official model, use `trust_remote_code=True` in a separate Transformers process without TorchTurbo's model registrations.
 
 ## Launch training
 
@@ -62,6 +38,10 @@ Changing the sequence length leaves the parallel plan, optimizer placement and n
 
 ## Training behavior
 
-The MLA layers train and save the original `w_kc` and `w_vc` parameters. With Muon they use the AdamW parameter group. LoRA `all-linear` leaves both frozen. Adapters targeting the former `kv_b_proj` are incompatible with this layout.
+The MLA layers train and save the original `w_kc` and `w_vc` parameters. With Muon they use the AdamW parameter group. LoRA `all-linear` leaves both frozen.
 
-The Indexer is frozen by default. Its discrete selection receives no LM gradient. Training the full Indexer requires selected-block KL and merged HF export with DCP for resume. A standalone adapter omits those weights. Report measured tokens per second separately from the dense-equivalent MFU estimate.
+The CSA Indexer is frozen by default. To train it with selected-block KL, set `indexer_trainable` to `true` and `dsa_indexer_loss_coeff` to a positive value (e.g. `0.1`) under `text_config` or `llm_config` in the checkpoint's `config.json`. Keep `dsa_global_kl_loss_coeff` at `0.0`.
+
+During Indexer training, `freeze_policy` must leave at least one trainable parameter per Indexer. With LoRA, use merged HF export and DCP for resume.
+
+Report measured tokens per second separately from the dense-equivalent MFU estimate.

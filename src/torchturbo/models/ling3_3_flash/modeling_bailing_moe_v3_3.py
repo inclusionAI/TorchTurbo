@@ -1064,7 +1064,7 @@ class BailingCSAIndexer(nn.Module):
         self.wk_gate = None
         if config.index_weighted_pooling:
             self.wk_gate = nn.Linear(config.hidden_size, self.dim, bias=False)
-            self.wk_gate_ape = nn.Parameter(torch.zeros(self.ratio, self.dim, dtype=torch.float32))
+            self.wk_gate_ape = nn.Parameter(torch.zeros(self.ratio, self.dim))
 
     def _rotate(self, x, cos, sin):
         # Indexer uses leading rotary channels, unlike the main MLA projection.

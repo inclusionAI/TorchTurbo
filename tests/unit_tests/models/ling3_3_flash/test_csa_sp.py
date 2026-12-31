@@ -132,7 +132,8 @@ def test_csa_reads_boundaries_once_until_mutated(native_ops, monkeypatch, train_
     torch.testing.assert_close(updated, fresh)
 
 
-def test_inference_then_training_with_same_boundaries(native_ops):
+@pytest.mark.parametrize("forward", [csa.csa_forward, Ling33FlashMultiLatentAttention.forward])
+def test_indexer_kl_across_mode_changes(native_ops, forward):
     config = make_variant_text_config(indexer_trainable=True, dsa_indexer_loss_coeff=0.1)
     layer = Ling33FlashMultiLatentAttention(config, layer_idx=0).float()
     hidden = torch.randn(1, 16, config.hidden_size, requires_grad=True)
@@ -140,13 +141,21 @@ def test_inference_then_training_with_same_boundaries(native_ops):
     rope = phases.cos(), phases.sin()
     cu = torch.tensor([0, 1, 14], dtype=torch.int32)
     with torch.inference_mode():
-        expected = csa.csa_forward(layer, hidden, rope, None, cu_seq_lens_q=cu)[0]
+        expected = forward(layer, hidden, rope, None, cu_seq_lens_q=cu)[0]
         assert layer._last_indexer_kl_loss is None
-    actual = csa.csa_forward(layer, hidden, rope, None, cu_seq_lens_q=cu)[0]
+    actual = forward(layer, hidden, rope, None, cu_seq_lens_q=cu)[0]
     torch.testing.assert_close(actual, expected)
     actual.sum().backward()
     assert layer._last_indexer_kl_loss is not None
     assert layer.indexer.wk.weight.grad is not None
+    with torch.no_grad():
+        forward(layer, hidden, rope, None, cu_seq_lens_q=cu)
+    assert layer._last_indexer_kl_loss is None
+
+    forward(layer, hidden, rope, None, cu_seq_lens_q=cu)
+    assert layer._last_indexer_kl_loss is not None
+    forward(layer.eval(), hidden, rope, None, cu_seq_lens_q=cu)
+    assert layer._last_indexer_kl_loss is None
 
 
 def _q_indexer_input(config, hidden_states: torch.Tensor, seed: int) -> torch.Tensor:

@@ -24,11 +24,11 @@ from .modeling_bailing_moe_v3_3 import (
 
 
 class _IndexerRMSNorm(nn.Module):
-    """Reference RMSNorm whose gamma stays float32 and is not patched."""
+    """Normalize pooled keys in FP32 without the model-wide RMSNorm patch."""
 
     def __init__(self, dim: int, eps: float) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
+        self.weight = nn.Parameter(torch.ones(dim))
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -36,7 +36,7 @@ class _IndexerRMSNorm(nn.Module):
         hidden_states = hidden_states.float()
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return (self.weight * hidden_states).to(input_dtype)
+        return (self.weight.float() * hidden_states).to(input_dtype)
 
 
 class Ling33FlashCompressedSparseIndexer(BailingCSAIndexer):
@@ -119,7 +119,14 @@ class Ling33FlashMultiLatentAttention(BailingMoeV3MultiLatentAttention):
 
     @property
     def _train_indexer(self) -> bool:
-        return self.training and torch.is_grad_enabled() and self.config.indexer_trainable
+        if not (self.training and torch.is_grad_enabled() and self.config.indexer_trainable):
+            return False
+        if not any(p.requires_grad for p in self.indexer.parameters()):
+            raise ValueError(
+                f"All parameters of model.layers.{self.layer_idx}.attention.indexer are frozen "
+                "while indexer_trainable=True. Check freeze_policy or disable Indexer training."
+            )
+        return True
 
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(
@@ -135,6 +142,7 @@ class Ling33FlashMultiLatentAttention(BailingMoeV3MultiLatentAttention):
             return csa_forward(
                 self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs,
             )
+        self._last_indexer_kl_loss = None
         _check_inputs(hidden_states, past_key_values)
         cu = kwargs.get("cu_seq_lens_q")
         if cu is not None:
@@ -183,7 +191,7 @@ def csa_indexer_kl_loss(
     return loss * (layer.config.dsa_indexer_loss_coeff * sp_size / num_tokens)
 
 
-def _pack_mask(labels):
+def pack_attention_mask(labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Move padding to the tail without merging runs on opposite sides of a gap."""
     values, lengths = torch.unique_consecutive(labels, return_counts=True)
     cu = F.pad(lengths[values != 0].cumsum(0, dtype=torch.int32), (1, 0))
@@ -221,7 +229,7 @@ def csa_forward(
         if attention_mask is None:
             cu = torch.tensor([0, length], dtype=torch.int32)
         else:
-            cu, order = _pack_mask(attention_mask.reshape(length).to(hidden_states.device))
+            cu, order = pack_attention_mask(attention_mask.reshape(length).to(hidden_states.device))
             hidden_states = hidden_states.index_select(1, order)
             position_embeddings = tuple(t.index_select(1, order) for t in position_embeddings)
 
@@ -252,4 +260,6 @@ def csa_forward(
     if loss is not None:
         self._last_indexer_kl_loss = loss.detach()
         output = MoEAuxLossAutoScaler.apply(output, loss)
+    else:
+        self._last_indexer_kl_loss = None
     return output, None, None

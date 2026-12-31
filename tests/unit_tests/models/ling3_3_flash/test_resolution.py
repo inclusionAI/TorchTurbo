@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from transformers import AutoConfig
 
@@ -5,6 +7,7 @@ from torchturbo.engine.config import EngineConfig
 from torchturbo.models.ling3_3_flash.configuration_ling3_3_flash import (
     Ling33FlashConfig,
     Ling33FlashTextConfig,
+    resolve_ling_config,
 )
 from torchturbo.models.ling3_3_flash.mfu import Ling33FlashFlops
 from torchturbo.models.ling3_3_flash.model import (
@@ -48,6 +51,32 @@ def test_explicit_settings_override_release_defaults():
     assert text.expert_swiglu_limit_list is None
 
 
+@pytest.mark.parametrize("key", ["text_config", "llm_config"])
+@pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
+def test_indexer_norm_alias_round_trip(tmp_path, key, norm):
+    fields = Ling33FlashTextConfig().to_dict()
+    del fields["index_k_norm_type"]
+    fields["indexer_k_norm_type"] = norm.lower()
+    config = Ling33FlashConfig(**{key: fields})
+    config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())["text_config"]
+    assert saved["index_k_norm_type"] == norm
+    assert "indexer_k_norm_type" not in saved
+    assert AutoConfig.from_pretrained(tmp_path).text_config.index_k_norm_type == norm.lower()
+
+
+def test_indexer_norm_requires_one_consistent_value():
+    fields = Ling33FlashTextConfig().to_dict()
+    fields["indexer_k_norm_type"] = "layernorm"
+    assert Ling33FlashConfig(text_config=fields).text_config.index_k_norm_type == "layernorm"
+    fields["indexer_k_norm_type"] = "rmsnorm"
+    with pytest.raises(ValueError, match="disagree"):
+        Ling33FlashConfig(text_config=fields)
+    del fields["index_k_norm_type"], fields["indexer_k_norm_type"]
+    with pytest.raises(ValueError, match="Missing CSA fields.*index_k_norm_type"):
+        Ling33FlashConfig(text_config=fields)
+
+
 @pytest.mark.parametrize("ratio", [None, False, 0, -1, 1.5, 2, 8])
 def test_reject_invalid_ratio(ratio):
     with pytest.raises(ValueError, match="index_compress_ratio"):
@@ -59,6 +88,7 @@ def test_loader_resolution(tmp_path):
     cfg.to_json_file(tmp_path / "config.json", use_diff=False)
     loaded = AutoConfig.from_pretrained(tmp_path, trust_remote_code=True)
     assert isinstance(loaded, Ling33FlashConfig)
+    assert resolve_ling_config(loaded) is loaded
     assert loaded.model_type == "ling3_3_flash"
     assert isinstance(loaded.text_config, Ling33FlashTextConfig)
     assert loaded.text_config.model_type == "ling3_3_flash_text"
@@ -67,17 +97,106 @@ def test_loader_resolution(tmp_path):
     assert get_model("bailing_moe_v3_vl") is not TurboLing33FlashForConditionalGeneration
 
 
-def test_init_context_applies_indexer_overrides_and_strips_disabled_mtp():
-    config = make_variant_vlm_config(num_nextn_predict_layers=1)
-    overrides = {"indexer_trainable": True, "dsa_indexer_loss_coeff": 0.25}
-    engine = EngineConfig(extra={"model_overrides": overrides})
-    with TurboLing33FlashForConditionalGeneration.init_context(config, engine):
-        assert config.text_config.num_nextn_predict_layers == 0
-        assert config.text_config.indexer_trainable
-        assert config.text_config.dsa_indexer_loss_coeff == 0.25
+@pytest.fixture
+def official_checkpoint(tmp_path):
+    fields = make_variant_vlm_config(
+        hybrid=True, indexer_trainable=True, dsa_indexer_loss_coeff=0.25,
+    ).to_dict()
+    fields.pop("llm_config")
+    fields["model_type"] = "bailing_moe_v3_vl"
+    fields["text_config"]["model_type"] = "bailing_hybrid"
+    fields["architectures"] = ["BailingMoeV3VLForConditionalGeneration"]
+    fields["auto_map"] = {
+        "AutoConfig": "configuration_bailing_moe_v3_3.BailingMoeV3VLConfig",
+        "AutoModelForCausalLM": "modeling_bailing_moe_v3_3.BailingMoeV3VLForConditionalGeneration",
+        "AutoProcessor": "processing_bailing.BailingProcessor",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(fields))
+    return tmp_path
 
-    with pytest.raises(ValueError, match="indexer_trainable"):
-        config.text_config.apply_csa_overrides({"indexer_trainable": False})
+
+def test_official_checkpoint_registration_is_only_changed_in_memory(official_checkpoint):
+    path = official_checkpoint / "config.json"
+    saved = path.read_bytes()
+    source = AutoConfig.from_pretrained(official_checkpoint, trust_remote_code=False, attn_implementation="eager")
+    original = source.to_dict()
+    config = resolve_ling_config(source)
+    assert isinstance(config, Ling33FlashConfig)
+    assert get_model(config.model_type) is TurboLing33FlashForConditionalGeneration
+    assert config.architectures == ["TurboLing33FlashForConditionalGeneration"]
+    assert config.auto_map == {"AutoProcessor": source.auto_map["AutoProcessor"]}
+    assert config._attn_implementation == "eager"
+    assert config.text_config.model_type == "ling3_3_flash_text"
+    assert config.text_config is config.llm_config
+    assert config.text_config.indexer_trainable and config.text_config.dsa_indexer_loss_coeff == 0.25
+    assert source.to_dict() == original
+    assert path.read_bytes() == saved
+
+    # Standalone DCP export passes the saved model config over the source checkpoint.
+    restored = AutoConfig.from_pretrained(official_checkpoint, trust_remote_code=False, **config.to_dict())
+    assert isinstance(restored, Ling33FlashConfig)
+    assert isinstance(restored.text_config, Ling33FlashTextConfig)
+    assert restored.text_config.indexer_trainable
+
+
+def test_swift_resolves_official_checkpoint(official_checkpoint):
+    pytest.importorskip("swift")
+    from swift.model.model_meta import ModelInfo
+
+    from torchturbo.models.ling3_3_flash.swift_template import Ling33FlashLoader
+
+    info = ModelInfo("turbo_ling3_3_flash", str(official_checkpoint), None, 2048, None, None)
+    loader = Ling33FlashLoader(info, None, model_kwargs={})
+    loader.default_trust_remote_code = False
+    assert isinstance(loader.get_config(info.model_dir), Ling33FlashConfig)
+
+
+def test_lf_resolves_training_and_reference_configs(official_checkpoint):
+    pytest.importorskip("llamafactory")
+    from llamafactory import model
+    from llamafactory.hparams import ModelArguments
+
+    from torchturbo.models.ling3_3_flash.lf_template import get_patches
+
+    args = ModelArguments(model_name_or_path=str(official_checkpoint), trust_remote_code=False)
+    original = model.load_config
+    patch, = get_patches()
+    patch.patch(None)
+    try:
+        assert isinstance(model.loader.load_config(args), Ling33FlashConfig)
+        assert isinstance(model.load_config(args), Ling33FlashConfig)
+    finally:
+        patch.revert()
+    assert model.loader.load_config is model.load_config is original
+
+
+@pytest.mark.parametrize("text_config", [{}, {"index_compress_ratio": None}, {"index_compress_ratio": 1}])
+def test_plain_bailing_keeps_its_registration(text_config):
+    config = AutoConfig.for_model("bailing_moe_v3_vl", text_config=text_config)
+    assert resolve_ling_config(config) is config
+
+
+@pytest.mark.parametrize("trainable, coeff", [(False, 0.0), (True, 0.25)])
+def test_init_context_uses_checkpoint_indexer_settings(tmp_path, trainable, coeff):
+    config = make_variant_vlm_config(
+        num_nextn_predict_layers=1,
+        indexer_trainable=trainable,
+        dsa_indexer_loss_coeff=coeff,
+    )
+    config.to_json_file(tmp_path / "config.json", use_diff=False)
+    loaded = AutoConfig.from_pretrained(tmp_path)
+    with TurboLing33FlashForConditionalGeneration.init_context(loaded, EngineConfig()):
+        assert loaded.text_config.num_nextn_predict_layers == 0
+        model = TurboLing33FlashForConditionalGeneration(loaded)
+
+    for layer in model.model.layers:
+        assert layer.attention.config.dsa_indexer_loss_coeff == coeff
+        assert all(p.requires_grad is trainable for p in layer.attention.indexer.parameters())
+
+
+def test_reject_string_indexer_flag():
+    with pytest.raises(TypeError, match="indexer_trainable must be a bool"):
+        make_variant_vlm_config(indexer_trainable="false", dsa_indexer_loss_coeff=0.1)
 
 
 def test_hybrid_flops():

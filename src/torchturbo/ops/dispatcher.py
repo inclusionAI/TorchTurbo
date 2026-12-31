@@ -4,6 +4,7 @@ import importlib
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from types import ModuleType
 from typing import Any
 
@@ -13,7 +14,7 @@ import torch.distributed as dist
 from torchturbo.logging import get_logger
 from torchturbo.runtime import DeviceRuntime, TurboDevice
 
-from ._csa import csa_offsets, query_ranges
+from ._csa import packed_csa_attention
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
 from .moe import HybridEPHandle, MoEPermutation, VirtualExpertPlannerWorkspace, get_expert_indices
 from .packed_params import get_packed_params
@@ -640,20 +641,12 @@ class OpDispatcher:
         impl: str | None = None,
     ) -> torch.Tensor:
         """Adapt packed CSA queries to GBSA. The optional impl selects the GBSA provider."""
-        ranges = query_ranges(csa_offsets(cu_seq_lens), query_offset, len(query))
-        if not ranges:
-            # Padding-only ranks still participate in the KV gather backward.
-            return query.new_zeros((*query.shape[:2], value_dim)) + query[:0].sum() + key[:0].sum()
-
-        end = ranges[-1][2]
-        valid = end - query_offset
-        output = self.generic_block_sparse_attention(
-            query[:valid], key[ranges[0][0]:end], block_ids[:valid], counts[:valid], softmax_scale,
-            lengths_q=tuple(end - left for _, left, end in ranges),
-            lengths_kv=tuple(end - start for start, _, end in ranges),
-            value_dim=value_dim, block_size=block_size, impl=impl,
+        return packed_csa_attention(
+            partial(self.generic_block_sparse_attention, impl=impl),
+            query, key, block_ids, counts, cu_seq_lens,
+            query_offset=query_offset, block_size=block_size,
+            value_dim=value_dim, softmax_scale=softmax_scale,
         )
-        return output if valid == len(query) else torch.nn.functional.pad(output, (0, 0, 0, 0, 0, len(query) - valid))
 
     def generic_block_sparse_attention(
         self,

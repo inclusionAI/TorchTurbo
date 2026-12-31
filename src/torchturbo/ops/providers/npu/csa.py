@@ -5,52 +5,22 @@ from itertools import accumulate, pairwise
 
 import torch
 
+from torchturbo.logging import get_logger
 from torchturbo.runtime import TurboDevice
 from torchturbo.utils.functools import cache
 
-from ..._csa import csa_offsets, query_ranges
+from ..._csa import csa_offsets, query_ranges, teacher_probabilities
 from ...base import OpImpl, OpImplKind
 from ...registry import register_op
-from ..native.csa import TorchCsaKlTarget, _teacher_probabilities
 
-_AVAILABILITY_ERRORS = (ImportError, AttributeError, OSError, RuntimeError)
+logger = get_logger(__name__)
 
 
 def _load_ops():
-    """Load the compressed-indexer extension only on Ascend."""
-    from cann_ops_transformer import ops as cann_ops
+    """Load CANN ops lazily."""
+    from cann_ops_transformer import ops
 
-    return cann_ops
-
-
-def _dependencies_importable() -> bool:
-    try:
-        import torch_npu  # noqa: F401
-    except _AVAILABILITY_ERRORS:
-        return False
-    npu_module = getattr(torch, "npu", None)
-    if npu_module is None:
-        return False
-    try:
-        return bool(npu_module.is_available())
-    except _AVAILABILITY_ERRORS:
-        return False
-
-
-def _ops_available(*op_names: str) -> bool:
-    """Return whether the named CANN ops are callable on this host.
-
-    Availability probes must never execute an operator and must convert missing
-    dependencies into ``False`` instead of raising.
-    """
-
-    if not _dependencies_importable():
-        return False
-    try:
-        cann_ops = _load_ops()
-        return all(callable(getattr(cann_ops, name, None)) for name in op_names)
-    except _AVAILABILITY_ERRORS:
-        return False
+    return ops
 
 
 def _kernel_inputs(q, k, w, rows, key_slice):
@@ -137,7 +107,11 @@ def _restore_slots(slots, rows, length, topk):
 )
 class NpuCsaIndexer(OpImpl):
     def available(self) -> bool:
-        return _ops_available("lightning_indexer", "lightning_indexer_metadata")
+        try:
+            ops = _load_ops()
+            return callable(ops.lightning_indexer) and callable(ops.lightning_indexer_metadata)
+        except (ImportError, AttributeError, OSError, RuntimeError):
+            return False
 
     @torch.no_grad()
     def __call__(
@@ -199,9 +173,14 @@ class NpuCsaIndexer(OpImpl):
 )
 class NpuCsaIndexerKlLoss(OpImpl):
     def available(self) -> bool:
-        return _ops_available(
-            "sparse_lightning_indexer_kl_loss_grad", "sparse_lightning_indexer_kl_loss_grad_metadata",
-        )
+        try:
+            ops = _load_ops()
+            return (
+                callable(ops.sparse_lightning_indexer_kl_loss_grad)
+                and callable(ops.sparse_lightning_indexer_kl_loss_grad_metadata)
+            )
+        except (ImportError, AttributeError, OSError, RuntimeError):
+            return False
 
     def __call__(
         self, query: torch.Tensor, keys: torch.Tensor, weights: torch.Tensor,
@@ -229,27 +208,44 @@ class NpuCsaIndexerKlLoss(OpImpl):
     priority=100,
     devices=(TurboDevice.NPU,),
 )
-class NpuCsaKlTarget(TorchCsaKlTarget):
+class NpuCsaKlTarget(OpImpl):
     def available(self) -> bool:
         try:
-            from ._csa_kl_gather import gather_pair
-            from ._csa_kl_target import fused_kl_target
-        except _AVAILABILITY_ERRORS:
+            from ._kernels._csa_kl_gather import gather_pair
+
+            return callable(gather_pair)
+        except (ImportError, AttributeError, OSError, RuntimeError):
             return False
-        return callable(gather_pair) and callable(fused_kl_target)
+
+    def _load_fused_kl_target(self):
+        # Only the 32-head optimization needs Triton's CANN insert_slice.
+        try:
+            from ._kernels._csa_kl_target import fused_kl_target
+        except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+            logger.warning_rank0_once(
+                "32-head fused CSA KL target unavailable, falling back to gather_pair. %s",
+                str(exc),
+            )
+            return None
+        return fused_kl_target
 
     @torch.no_grad()
     def __call__(
         self, query: torch.Tensor, key: torch.Tensor, indices: torch.Tensor, cu_seq_lens: torch.Tensor,
         *, query_offset: int, block_size: int, value_dim: int, softmax_scale: float,
     ) -> torch.Tensor:
-        # The Ascend gather reads 512 four-token blocks with signed 32-bit offsets.
-        if (block_size != 4 or indices.size(1) != 512 or value_dim != 512
-                or key.size(-1) != 576 or len(key) * value_dim >= 2**31):
-            return super().__call__(
-                query, key, indices, cu_seq_lens, query_offset=query_offset,
-                block_size=block_size, value_dim=value_dim, softmax_scale=softmax_scale,
+        if (
+            block_size != 4
+            or indices.size(1) != 512
+            or value_dim != 512
+            or query.size(-1) != 576
+            or key.shape[1:] != (1, 576)
+        ):
+            raise ValueError(
+                "NPU CSA KL target requires block_size=4, topk=512, one KV head, D=576 and Dv=512"
             )
+        if len(key) * value_dim >= 2**31:
+            raise ValueError("NPU CSA KL target requires signed 32-bit gather offsets")
 
         rows, starts, *_ = _compressed_queries(
             csa_offsets(cu_seq_lens), query_offset, len(query), block_size, query.device,
@@ -269,14 +265,13 @@ class NpuCsaKlTarget(TorchCsaKlTarget):
         q = query if full else query.index_select(0, rows)
         q, qr = q.float().tensor_split((value_dim,), dim=-1)
         k, kr = key[:, 0].float().tensor_split((value_dim,), dim=-1)
-        if q.size(1) == 32:
-            from ._csa_kl_target import fused_kl_target
-
-            target = fused_kl_target(q, qr, k, kr, first, tail, softmax_scale)
+        fused = self._load_fused_kl_target() if q.size(1) == 32 else None
+        if callable(fused):
+            target = fused(q, qr, k, kr, first, tail, softmax_scale)
         else:
-            from ._csa_kl_gather import gather_pair
+            from ._kernels._csa_kl_gather import gather_pair
 
-            target = _teacher_probabilities(
+            target = teacher_probabilities(
                 q, qr, k.contiguous(), kr.contiguous(), first, tail, softmax_scale,
                 gather=gather_pair, chunk_size=32,
             )

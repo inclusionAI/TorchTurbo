@@ -163,13 +163,14 @@ class NpuGenericBlockSparseAttention(OpImpl):
     ) -> torch.Tensor:
         if (
             q.shape[1:] not in ((32, 576), (64, 576))
+            or k.shape[1:] != (1, 576)
             or value_dim != 512
             or block_size != 4
             or q.dtype not in (torch.float16, torch.bfloat16)
             or q.dtype != k.dtype
         ):
             raise ValueError(
-                "A3 GBSA MLA requires FP16/BF16, 32 or 64 Q heads, D=576, Dv=512 and block size 4"
+                "A3 GBSA MLA requires FP16/BF16, 32 or 64 Q heads, one KV head, D=576, Dv=512 and block size 4"
             )
         if (
             torch.are_deterministic_algorithms_enabled()

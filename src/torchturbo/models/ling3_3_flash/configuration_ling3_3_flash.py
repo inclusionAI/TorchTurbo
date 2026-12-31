@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from transformers import PretrainedConfig
+
 from torchturbo.models.bailing_moe_v3_vl.configuration_bailing_moe_v3_vl import (
     BailingMoeV3Config,
     BailingMoeV3VLConfig,
@@ -161,7 +163,6 @@ class Ling33FlashTextConfig(BailingMoeV3Config):
                 f"{index_k_norm_type!r} != {indexer_k_norm_type!r}."
             )
         self.index_k_norm_type = index_k_norm_type or indexer_k_norm_type or "layernorm"
-        self.indexer_k_norm_type = self.index_k_norm_type
         self.index_k_norm_eps = index_k_norm_eps
         self.indexer_rope_interleave = indexer_rope_interleave
         self.indexer_softmax_scale = indexer_softmax_scale
@@ -186,23 +187,9 @@ class Ling33FlashTextConfig(BailingMoeV3Config):
             return self.indexer_rope_interleave
         return bool(getattr(self, "rope_interleave", False))
 
-    def apply_csa_overrides(self, overrides: dict[str, Any]) -> None:
-        """Apply the Indexer training settings before model construction."""
-        unknown = overrides.keys() - {
-            "indexer_trainable", "dsa_indexer_loss_coeff", "dsa_global_kl_loss_coeff"
-        }
-        if unknown:
-            raise ValueError(f"Unknown ling3_3_flash model_overrides key(s): {', '.join(sorted(unknown))}")
-        if "indexer_trainable" in overrides and not isinstance(overrides["indexer_trainable"], bool):
-            raise ValueError("indexer_trainable override must be bool.")
-        for name, value in overrides.items():
-            setattr(self, name, value)
-        self._validate_csa_phase1()
-
     def to_dict(self):
         data = super().to_dict()
-        if self.index_k_norm_type == "layernorm":
-            data["index_k_norm_type"] = "LayerNorm"
+        data["index_k_norm_type"] = "LayerNorm" if self.index_k_norm_type == "layernorm" else "RMSNorm"
         return data
 
     def _validate_csa_phase1(self) -> None:
@@ -282,6 +269,8 @@ class Ling33FlashTextConfig(BailingMoeV3Config):
                 "index_topk_freq / index_topk_pattern are not supported in "
                 "the phase-1 ling3_3_flash reference."
             )
+        if not isinstance(self.indexer_trainable, bool):
+            raise TypeError("indexer_trainable must be a bool.")
         for name in ("dsa_indexer_loss_coeff", "dsa_global_kl_loss_coeff"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -341,9 +330,10 @@ class Ling33FlashConfig(BailingMoeV3VLConfig):
             fields = {**text_config, **top_level_csa}
             required = {
                 "index_n_heads", "index_head_dim", "index_topk", "index_compress_ratio",
-                "index_weighted_pooling", "index_k_norm_type", "index_k_norm_eps",
-                "indexer_rope_interleave",
+                "index_weighted_pooling", "index_k_norm_eps", "indexer_rope_interleave",
             }
+            if "indexer_k_norm_type" not in fields:
+                required.add("index_k_norm_type")
             if missing := required.difference(fields):
                 raise ValueError(f"Missing CSA fields {sorted(missing)}")
             text_config = Ling33FlashTextConfig(**fields)
@@ -376,3 +366,21 @@ class Ling33FlashConfig(BailingMoeV3VLConfig):
             type(flag) is not int or flag not in (0, 1) for flag in layout
         ):
             raise ValueError("Expected layer_group_size with one KDA/CSA flag per layer")
+
+
+def resolve_ling_config(config: PretrainedConfig) -> PretrainedConfig:
+    """Select Ling for official Bailing VL checkpoints with compressed attention."""
+    if config.model_type != BailingMoeV3VLConfig.model_type:
+        return config
+    fields = config.to_dict()
+    if fields["text_config"].get("index_compress_ratio") in (None, 1):
+        return config
+
+    # Keep the checkpoint's original HF registration for export.
+    fields["model_type"] = Ling33FlashConfig.model_type
+    fields["text_config"]["model_type"] = Ling33FlashTextConfig.model_type
+    fields.pop("architectures", None)
+    if auto_map := fields.get("auto_map"):
+        auto_map.pop("AutoConfig", None)
+        auto_map.pop("AutoModelForCausalLM", None)
+    return Ling33FlashConfig.from_dict(fields, attn_implementation=config._attn_implementation)
