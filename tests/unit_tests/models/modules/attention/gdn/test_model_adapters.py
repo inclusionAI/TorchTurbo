@@ -42,9 +42,8 @@ def test_gdn_class_forward_covers_backbone_and_mtp(
     original_forward = gdn_cls.forward
     monkeypatch.setattr(gdn_cls, "forward", original_forward)
     # Keep GDN installation real without configuring unrelated attention
-    # interfaces or MTP input slicing on this minimal model.
+    # interfaces on this minimal model.
     owner.register_sp_attention_interface = lambda sp_info: None
-    owner.patch_mtp_for_sp = lambda mtp_cls, sp_group, sp_size, sp_rank: None
 
     adapter_cls.on_parallelized(
         owner, {"sp": {"sp_group": None, "sp_size": sp_size, "sp_rank": 0}}

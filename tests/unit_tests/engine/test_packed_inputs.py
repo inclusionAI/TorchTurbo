@@ -189,6 +189,7 @@ def test_sp_input_slicing_skips_absent_position_ids(monkeypatch):
 
     from torchturbo.models.modules.attention.ulysses import (
         SequenceParallelInputSlicingSpec,
+        SequenceParallelSlicingBoundary,
         patch_forward_for_sp_input_slicing,
     )
 
@@ -201,7 +202,11 @@ def test_sp_input_slicing_skips_absent_position_ids(monkeypatch):
     model = FakeLanguageModel()
     unpatched_model = FakeLanguageModel()
     patch_forward_for_sp_input_slicing(
-        SequenceParallelInputSlicingSpec(model, FakeLanguageModel.forward),
+        SequenceParallelInputSlicingSpec(
+            boundaries=(
+                SequenceParallelSlicingBoundary(model, FakeLanguageModel.forward),
+            )
+        ),
         sp_group=object(),
         sp_size=2,
         sp_rank=0,
@@ -223,11 +228,12 @@ def test_sp_input_slicing_skips_absent_position_ids(monkeypatch):
 
 @pytest.mark.parametrize("num_patches", [1, 2])
 def test_sp_input_slicing_uses_model_input_contract(monkeypatch, num_patches):
-    """Models can declare additional tensor and tensor-tuple inputs."""
+    """Models can declare additional sequence-aligned tensor inputs."""
     import torch.distributed as dist
 
     from torchturbo.models.modules.attention.ulysses import (
         SequenceParallelInputSlicingSpec,
+        SequenceParallelSlicingBoundary,
         patch_forward_for_sp_input_slicing,
     )
 
@@ -240,14 +246,18 @@ def test_sp_input_slicing_uses_model_input_contract(monkeypatch, num_patches):
     model = FakeLanguageModel()
     sp_group = object()
     spec = SequenceParallelInputSlicingSpec(
-        model,
-        FakeLanguageModel.forward,
-        sliced_inputs=(
-            ("inputs_embeds", 1),
-            ("position_ids", -1),
-            ("text_position_ids", -1),
-            ("mtp_shifted_input_ids", 1),
-        ),
+        boundaries=(
+            SequenceParallelSlicingBoundary(
+                model,
+                FakeLanguageModel.forward,
+                sliced_inputs=(
+                    ("inputs_embeds", 1),
+                    ("position_ids", -1),
+                    ("text_position_ids", -1),
+                    ("mtp_shifted_input_ids", -1),
+                ),
+            ),
+        )
     )
     for _ in range(num_patches):
         patch_forward_for_sp_input_slicing(
@@ -260,14 +270,12 @@ def test_sp_input_slicing_uses_model_input_contract(monkeypatch, num_patches):
         inputs_embeds=torch.arange(8).reshape(1, 4, 2),
         position_ids=torch.arange(12).reshape(3, 1, 4),
         text_position_ids=torch.arange(4).reshape(1, 4),
-        mtp_shifted_input_ids=(
-            torch.tensor([[1, 2, 3, 4]]),
-            torch.tensor([[2, 3, 4, 0]]),
-        ),
+        mtp_shifted_input_ids=torch.tensor([[[1, 2, 3, 4]], [[2, 3, 4, 0]]]),
     )
 
     assert result["inputs_embeds"].shape == (1, 2, 2)
     assert result["position_ids"].shape == (3, 1, 2)
     assert result["text_position_ids"].tolist() == [[2, 3]]
+    assert result["mtp_shifted_input_ids"].shape == (2, 1, 2)
     assert result["mtp_shifted_input_ids"][0].tolist() == [[3, 4]]
     assert result["mtp_shifted_input_ids"][1].tolist() == [[4, 0]]

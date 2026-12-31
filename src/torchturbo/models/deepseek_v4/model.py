@@ -11,7 +11,12 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM
 
-from torchturbo.models.modules.attention.ulysses import all_gather_sp_with_grad_reduce
+from torchturbo.models.modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
+    all_gather_sp_with_grad_reduce,
+)
+from torchturbo.models.modules.mtp import prepare_mtp_inputs
 from torchturbo.utils.flash_attn_utils import cu_seqlens_to_segment_ids
 
 from . import packing_utils as pu
@@ -24,7 +29,10 @@ from ..base import TurboModel
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from .configuration_deepseek_v4 import DeepseekV4Config
-from .mtp import DeepseekV4MTPForwarder, DeepseekV4MultiTokenPredictor
+from .mtp import (
+    DeepseekV4MTPForwarder,
+    DeepseekV4MultiTokenPredictor,
+)
 from .modeling_deepseek_v4 import DeepseekV4ForCausalLM
 
 
@@ -69,13 +77,13 @@ class DeepseekV4WeightConverter(BaseWeightConverter):
 class TurboDeepseekV4ForCausalLM(TurboModel, DeepseekV4ForCausalLM):
     config_class = DeepseekV4Config
     base_model_prefix = ""
-    _forward_mtp = DeepseekV4MTPForwarder()
 
     def __init__(self, config: DeepseekV4Config):
         self._pre_init_patches(config)
         if config.dspark_block_size > 0:
             config.dspark_num_layers = self._resolve_dspark_num_layers(config)
         super().__init__(config)
+        self._forward_mtp = DeepseekV4MTPForwarder()
         self.mtp = (
             DeepseekV4MultiTokenPredictor(config)
             if config.num_nextn_predict_layers > 0 or config.dspark_block_size > 0
@@ -129,6 +137,25 @@ class TurboDeepseekV4ForCausalLM(TurboModel, DeepseekV4ForCausalLM):
     def get_lm_head(self):
         return self.head
 
+    def get_sequence_parallel_input_slicing_spec(
+        self,
+    ) -> SequenceParallelInputSlicingSpec:
+        return SequenceParallelInputSlicingSpec(
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self._forward_mtp,
+                    DeepseekV4MTPForwarder.forward,
+                    sliced_inputs=(
+                        ("input_ids", 1),
+                        ("inputs_embeds", 1),
+                        ("position_ids", -1),
+                        ("mtp_shifted_input_ids", -1),
+                        ("mtp_padding_masks", -1),
+                    ),
+                ),
+            )
+        )
+
     @wraps(DeepseekV4ForCausalLM.forward)
     def forward(self, *args, **kwargs):
         logits_to_keep = kwargs.pop("logits_to_keep", 0)
@@ -136,6 +163,22 @@ class TurboDeepseekV4ForCausalLM(TurboModel, DeepseekV4ForCausalLM):
             "DeepSeek V4 logits_to_keep is disabled: NPU RMSNorm backward "
             "does not support empty selections. Set use_logits_to_keep=False."
         )
+        input_ids = kwargs.get("input_ids")
+        mtp = self._modules.get("mtp")
+        if (
+            self.training
+            and mtp is not None
+            and input_ids is not None
+            and self.config.dspark_block_size == 0
+        ):
+            kwargs["mtp_shifted_input_ids"], kwargs["mtp_padding_masks"] = (
+                prepare_mtp_inputs(
+                    input_ids,
+                    len(mtp),
+                    self.padding_idx,
+                    cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+                )
+            )
         lm_head = self._modules["head"]
         noop_lm_head = self.head
         if noop_lm_head is lm_head:
@@ -247,11 +290,9 @@ class TurboDeepseekV4ForCausalLM(TurboModel, DeepseekV4ForCausalLM):
                 loss_fn = layer.cal_index_loss.li_loss.compute_dsa_indexer_loss
                 loss_fn.forward = MethodType(indexer_loss_forward, loss_fn)
         self.patch_deepseek_v4_attention_for_sp(sp_group, sp_size, sp_rank)
-        self._forward_mtp = DeepseekV4MTPForwarder(
-            sp_group=sp_group,
-            sp_size=sp_size,
-            sp_rank=sp_rank,
-        )
+        self._forward_mtp.sp_group = sp_group
+        self._forward_mtp.sp_size = sp_size
+        self._forward_mtp.sp_rank = sp_rank
 
     @classmethod
     def patch_deepseek_v4_attention_for_sp(cls, sp_group, sp_size, sp_rank):

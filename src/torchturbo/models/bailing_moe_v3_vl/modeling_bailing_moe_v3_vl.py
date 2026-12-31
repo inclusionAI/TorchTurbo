@@ -64,6 +64,7 @@ from ..bailing_hybrid.naive_kda import (
 from ..bailing_hybrid.naive_kda import (
     naive_recurrent_kda_wrapper as fused_recurrent_kda,
 )
+from ..modules.mtp import prepare_mtp_inputs
 from .configuration_bailing_moe_v3_vl import (
     BailingMoeV3Config,
     BailingMoeV3VLConfig,
@@ -222,27 +223,6 @@ def _eager_causal_mask(
         allowed.shape[0], 1, query_length, key_length, dtype=dtype, device=device
     )
     return mask.masked_fill(~allowed, torch.finfo(dtype).min)
-
-
-def _prepare_mtp_input_ids(
-    input_ids: torch.Tensor,
-    segment_ids: torch.Tensor,
-    num_layers: int,
-    pad_token_id: int,
-) -> tuple[torch.Tensor, ...]:
-    """Shift complete sequences before SP and stop at packed/padding boundaries."""
-    shifted_ids = []
-    seq_length = input_ids.shape[-1]
-    for offset in range(1, num_layers + 1):
-        shifted = torch.full_like(input_ids, pad_token_id)
-        if offset < seq_length:
-            same_segment = segment_ids[:, :-offset].eq(segment_ids[:, offset:])
-            same_segment &= segment_ids[:, :-offset].ne(0)
-            shifted[:, :-offset] = torch.where(
-                same_segment, input_ids[:, offset:], pad_token_id
-            )
-        shifted_ids.append(shifted)
-    return tuple(shifted_ids)
 
 
 class BailingMoeV3RMSNorm(nn.Module):
@@ -2129,7 +2109,7 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         return_dict: bool | None = None,
         mtp_input_ids: torch.Tensor | None = None,
         text_position_ids: torch.Tensor | None = None,
-        mtp_shifted_input_ids: tuple[torch.Tensor, ...] | None = None,
+        mtp_shifted_input_ids: torch.LongTensor | None = None,
         **kwargs: Any,
     ) -> MoeV3ModelOutputWithPast | tuple:
         """Run the language layers on local embeddings and global segment metadata."""
@@ -2207,11 +2187,11 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
             ids = input_ids if mtp_input_ids is None else mtp_input_ids
             if ids is None:
                 raise ValueError("MTP requires token IDs before embedding fusion.")
-            mtp_shifted_input_ids = _prepare_mtp_input_ids(
+            mtp_shifted_input_ids, _ = prepare_mtp_inputs(
                 ids,
-                segment_ids,
                 self.num_nextn_predict_layers,
                 self.config.pad_token_id,
+                segment_ids=segment_ids,
             )
 
         hidden_states = inputs_embeds
@@ -2699,11 +2679,11 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
                 raise ValueError(
                     "MTP requires input_ids or mtp_input_ids before SP slicing."
                 )
-            shifted_ids = _prepare_mtp_input_ids(
+            shifted_ids, _ = prepare_mtp_inputs(
                 source_input_ids,
-                segment_ids,
                 self.num_nextn_predict_layers,
                 self.config.pad_token_id,
+                segment_ids=segment_ids,
             )
         kwargs.pop("return_dict", None)
         outputs = self._forward_text(

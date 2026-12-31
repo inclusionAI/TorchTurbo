@@ -22,6 +22,7 @@ from torch.utils.checkpoint import checkpoint
 
 from torchturbo.models.modules.attention.ulysses import (
     SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
     patch_forward_for_sp_input_slicing,
 )
 from torchturbo.models.modules.cpu_resident import CPUResidentParameter
@@ -113,7 +114,11 @@ def _check_sp(
         actual = layer(local_hidden, batch, None)
     else:
         text = _CheckpointText(layer, reentrant)
-        spec = SequenceParallelInputSlicingSpec(text, _CheckpointText.forward)
+        spec = SequenceParallelInputSlicingSpec(
+            boundaries=(
+                SequenceParallelSlicingBoundary(text, _CheckpointText.forward),
+            )
+        )
         patch_forward_for_sp_input_slicing(spec, group, sp_size, sp_rank)
         impl.install_ple_prefetch(text, sp_size=sp_size, sp_rank=sp_rank)
         local_hidden = hidden.detach().clone().requires_grad_()

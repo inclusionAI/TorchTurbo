@@ -1,6 +1,7 @@
 from .ulysses import (
     SequencePadding,
     SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
     ulysses_flash_attention_forward,
     patch_forward_for_sp_input_slicing,
     all_gather_sp_with_grad_reduce,
@@ -14,6 +15,7 @@ from .utils import slice_input_tensor
 __all__ = [
     "SequencePadding",
     "SequenceParallelInputSlicingSpec",
+    "SequenceParallelSlicingBoundary",
     "ulysses_flash_attention_forward",
     "slice_input_tensor",
     "ulysses_pad_inputs",

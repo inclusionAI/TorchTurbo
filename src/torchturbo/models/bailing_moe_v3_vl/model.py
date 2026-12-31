@@ -19,7 +19,10 @@ from ..bailing_hybrid.attention import (
 )
 from ..bailing_hybrid.model import BailingV3WeightConverter
 from ..base import TurboVLMModel
-from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
+)
 from ..registry import register_model
 from .configuration_bailing_moe_v3_vl import BailingMoeV3VLConfig
 from .modeling_bailing_moe_v3_vl import (
@@ -120,15 +123,19 @@ class TurboBailingMoeV3VLForConditionalGeneration(
 
     def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
         return SequenceParallelInputSlicingSpec(
-            self.model,
-            BailingMoeV3VLModel._forward_text,
-            forward_name="_forward_text",
-            sliced_inputs=(
-                ("inputs_embeds", 1),
-                ("position_ids", -1),
-                ("text_position_ids", -1),
-                ("mtp_shifted_input_ids", 1),
-            ),
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self.model,
+                    BailingMoeV3VLModel._forward_text,
+                    forward_name="_forward_text",
+                    sliced_inputs=(
+                        ("inputs_embeds", 1),
+                        ("position_ids", -1),
+                        ("text_position_ids", -1),
+                        ("mtp_shifted_input_ids", -1),
+                    ),
+                ),
+            )
         )
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:

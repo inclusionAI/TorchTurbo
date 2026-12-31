@@ -19,7 +19,7 @@ from ..base import TurboVLMModel
 from ..modules.attention.gdn import build_gdn_sp_forward
 from ..modules.attention.ulysses import (
     SequenceParallelInputSlicingSpec,
-    patch_forward_for_sp_input_slicing,
+    SequenceParallelSlicingBoundary,
 )
 from ..registry import register_model
 from ..weight_converter import FusedExpertWeightConverter
@@ -226,11 +226,25 @@ class TurboQwen4ExpForConditionalGeneration(
     def get_sequence_parallel_input_slicing_spec(
         self,
     ) -> SequenceParallelInputSlicingSpec:
+        boundaries = [
+            SequenceParallelSlicingBoundary(
+                self.model.language_model,
+                Qwen4ExpTextModel.forward,
+            ),
+        ]
+        if self.mtp is not None:
+            boundaries.append(
+                SequenceParallelSlicingBoundary(
+                    self.mtp,
+                    MtpLayerHC.forward,
+                    sliced_inputs=(("input_ids", -1), ("position_ids", -1)),
+                )
+            )
         return SequenceParallelInputSlicingSpec(
-            self.model.language_model,
-            Qwen4ExpTextModel.forward,
+            boundaries=tuple(boundaries),
             padded_inputs=tuple(
-                (name, padding) for name, padding in SequenceParallelInputSlicingSpec.padded_inputs
+                (name, padding)
+                for name, padding in SequenceParallelInputSlicingSpec.padded_inputs
                 if name != "text_position_ids"
             ),
         )
@@ -262,16 +276,6 @@ class TurboQwen4ExpForConditionalGeneration(
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
         sp_info = parallel_context["sp"]
-        if self.mtp is not None:
-            patch_forward_for_sp_input_slicing(
-                SequenceParallelInputSlicingSpec(
-                    self.mtp,
-                    MtpLayerHC.forward,
-                    sliced_inputs=(("input_ids", -1), ("position_ids", -1)),
-                    padded_inputs=(),
-                ),
-                **sp_info,
-            )
         sp_group = sp_info["sp_group"]
         sp_size = sp_info["sp_size"]
         sp_rank = sp_info["sp_rank"]

@@ -14,6 +14,7 @@ from torchturbo.engine.core import TorchTurboEngine
 from torchturbo.models.base import TurboModel, TurboVLMModel
 from torchturbo.models.modules.attention.ulysses import (
     SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
     patch_forward_for_sp_input_slicing,
 )
 from torchturbo.parallel import FSDPParallelPlan, FSDPPlanSpec
@@ -144,8 +145,55 @@ class _PreEmbeddingModel(TurboModel, nn.Module):
 class _PostEmbeddingModel(TurboVLMModel, _PreEmbeddingModel):
     def get_sequence_parallel_input_slicing_spec(self):
         return SequenceParallelInputSlicingSpec(
-            self.language_model,
-            _LanguageModel.forward,
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self.language_model,
+                    _LanguageModel.forward,
+                ),
+            )
+        )
+
+
+class _MTPHead(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Embedding(8, 4)
+        self.proj = nn.Linear(4, 4, bias=False)
+        self.calls = []
+
+    def forward(self, input_ids, hidden_states, position_ids=None, **kwargs):
+        self.calls.append((input_ids.shape, position_ids, kwargs))
+        return self.proj(hidden_states + self.embedding(input_ids[0]))
+
+
+class _DualBoundaryModel(_PostEmbeddingModel):
+    def __init__(self):
+        super().__init__()
+        self.mtp = _MTPHead()
+
+    def get_sequence_parallel_input_slicing_spec(self):
+        return SequenceParallelInputSlicingSpec(
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self.language_model,
+                    _LanguageModel.forward,
+                ),
+                SequenceParallelSlicingBoundary(
+                    self.mtp,
+                    _MTPHead.forward,
+                    sliced_inputs=(("input_ids", -1), ("position_ids", -1)),
+                ),
+            )
+        )
+
+    def forward(self, input_ids, position_ids=None, **kwargs):
+        hidden = super().forward(input_ids=input_ids, position_ids=position_ids, **kwargs)
+        shifted = torch.stack((input_ids, input_ids.roll(-1, dims=-1)), dim=0)
+        return hidden + self.mtp(
+            input_ids=shifted,
+            hidden_states=hidden,
+            position_ids=position_ids,
+            **kwargs,
         )
 
 
@@ -215,6 +263,81 @@ def test_backend_installs_slicing_with_checkpoint_recomputation(
     embedding_length = local_length if model_cls is _PreEmbeddingModel else global_length
     assert set(model.embedding_lengths) == {embedding_length}
     assert batch["input_ids"].shape[1] == global_length
+
+
+@pytest.mark.parametrize("sp_rank", [0, 1])
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_backend_installs_multiple_slicing_boundaries_before_checkpointing(
+    monkeypatch, sp_rank, checkpointed
+):
+    sp_size = 2
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: sp_size)
+    model = _DualBoundaryModel()
+    reference = copy.deepcopy(model)
+    backend = _backend(sp_size)
+    backend.get_sp_info = lambda: {
+        "sp_size": sp_size,
+        "sp_group": None,
+        "sp_rank": sp_rank,
+    }
+    backend.config = EngineConfig(
+        activation_checkpointing=ActivationCheckpointingConfig(enabled=checkpointed)
+    )
+    backend.prefetch_manager = SimpleNamespace(
+        setup=lambda model: None,
+        suspend_expert_forward_prefetch=nullcontext,
+    )
+    backend.get_ep_info = lambda: {"ep_size": 1}
+    backend._init_mesh = lambda plan: None
+    backend._replace_modules = lambda model, plan: model
+    backend._shard_model = lambda model, plan: model
+    plan = FSDPParallelPlan(
+        plan={
+            "language_model": FSDPPlanSpec(activation_checkpoint=checkpointed),
+            "mtp": FSDPPlanSpec(activation_checkpoint=checkpointed),
+        },
+        sp_size=sp_size,
+    )
+    backend.prepare_model(model, plan)
+
+    ids = torch.tensor([[1, 2, 3, 4, 5]])
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    batch = backend.prepare_inputs(
+        model,
+        {
+            "input_ids": ids,
+            "position_ids": torch.arange(20).reshape(4, 1, 5),
+            "cu_seq_lens_q": cu,
+        },
+    )
+    global_length = batch["input_ids"].shape[1]
+    local_length = global_length // sp_size
+    shard = slice(sp_rank * local_length, (sp_rank + 1) * local_length)
+    local_positions = batch["position_ids"][..., shard]
+
+    expected = reference(
+        input_ids=batch["input_ids"][:, shard],
+        position_ids=local_positions,
+        cu_seq_lens_q=cu,
+    )
+    expected.sum().backward()
+
+    model.zero_grad(set_to_none=True)
+    model.language_model.calls.clear()
+    model.mtp.calls.clear()
+    actual = model(**batch)
+    actual.sum().backward()
+
+    torch.testing.assert_close(actual, expected)
+    for param, ref_param in zip(model.parameters(), reference.parameters()):
+        torch.testing.assert_close(param.grad, ref_param.grad)
+    expected_calls = 2 if checkpointed else 1
+    assert len(model.language_model.calls) == expected_calls
+    assert len(model.mtp.calls) == expected_calls
+    for mtp_shape, mtp_positions, mtp_kwargs in model.mtp.calls:
+        assert mtp_shape == (2, 1, local_length)
+        torch.testing.assert_close(mtp_positions, local_positions)
+        assert mtp_kwargs["cu_seq_lens_q"] is cu
 
 
 @pytest.mark.parametrize("model_cls, media_keys", [

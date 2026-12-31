@@ -14,20 +14,23 @@ from transformers.integrations import flash_attention as flash_integration
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import LossChunkConfig, MTPConfig, ParameterGroup
 from torchturbo.models.modules.attention.interface import attention_forward
+from torchturbo.models.modules.attention.ulysses import (
+    patch_forward_for_sp_input_slicing,
+)
 from torchturbo.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from torchturbo.models.qwen3_5.model import TurboQwen3_5ForConditionalGeneration
 from torchturbo.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5DecoderLayer,
+    Qwen3_5GatedDeltaNet,
     Qwen3_5MLP,
     Qwen3_5ModelOutputWithPast,
     Qwen3_5MTPLayer,
     Qwen3_5MultiTokenPredictor,
+    Qwen3_5TextModel,
     Qwen3_5TextRotaryEmbedding,
 )
 from torchturbo.models.qwen3_5.parallel_plan import get_parallel_plan
-from torchturbo.models.qwen3_5_moe.model import TurboQwen3_5MoeForConditionalGeneration
-from torchturbo.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMultiTokenPredictor
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime.cpu import CpuRuntime
 
@@ -76,8 +79,16 @@ def _model(layers=2):
 
 def _batch():
     ids = torch.tensor([[1, 2, 3, 4, 5]])
-    return {"input_ids": ids, "labels": torch.tensor([[-100, 2, 3, -100, 5]]),
-            "position_ids": torch.arange(5).view(1, 5)}
+    cu = torch.tensor([0, 5], dtype=torch.int32)
+    return {
+        "input_ids": ids,
+        "labels": torch.tensor([[-100, 2, 3, -100, 5]]),
+        "position_ids": torch.arange(5).view(1, 5),
+        "cu_seq_lens_q": cu,
+        "cu_seq_lens_k": cu,
+        "max_length_q": 5,
+        "max_length_k": 5,
+    }
 
 
 def _backend(chunked, scale, detach_heads=False):
@@ -231,54 +242,58 @@ def test_eval_and_disabled_mtp_leave_main_output_unchanged(training, layers):
     torch.testing.assert_close(outputs.logits, model.lm_head(model.model.hidden))
 
 
-@pytest.mark.parametrize("local_ids", [False, True])
 @pytest.mark.parametrize("rank", [0, 1])
-def test_sp_shifts_global_ids_before_local_embedding_slice(monkeypatch, local_ids, rank):
-    ulysses = importlib.import_module("torchturbo.models.modules.attention.ulysses")
-    original = Qwen3_5MultiTokenPredictor.forward
-    moe_original = Qwen3_5MoeMultiTokenPredictor.forward
-    monkeypatch.setattr(Qwen3_5MultiTokenPredictor, "forward", original)
-    monkeypatch.setattr(ulysses, "slice_input_tensor",
-                        lambda tensor, dim, group, rank: tensor.chunk(2, dim=dim)[rank])
-    global_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
+def test_sp_shifts_global_ids_before_local_embedding_slice(monkeypatch, rank):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(Qwen3_5GatedDeltaNet, "forward", Qwen3_5GatedDeltaNet.forward)
+    model = _model(layers=2)
+    model.config.text_config.pad_token_id = 9
+    model.model.hidden = nn.Parameter(torch.randn(1, 4, 8))
+    model.register_sp_attention_interface = lambda sp_info: None
+    sp = {"sp_group": object(), "sp_size": 2, "sp_rank": rank}
+    patch_forward_for_sp_input_slicing(
+        model.get_sequence_parallel_input_slicing_spec(), **sp
+    )
+    patch_forward_for_sp_input_slicing(
+        model.get_sequence_parallel_input_slicing_spec(), **sp
+    )
+    model.on_parallelized({"sp": sp})
+    assert Qwen3_5TextModel.forward is model.model.language_model.forward.__wrapped__
+    assert Qwen3_5MultiTokenPredictor.forward is model.mtp.forward.__wrapped__
 
-    def gather(outputs, inputs, group):
-        for output, ids in zip(outputs, global_ids.chunk(2, dim=1)):
-            output.copy_(ids)
+    cu = torch.tensor([0, 3, 6], dtype=torch.int32)
+    global_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]])
+    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 0, 1]])
+    shard = slice(rank * 4, (rank + 1) * 4)
 
-    monkeypatch.setattr(torch.distributed, "all_gather", gather)
-    TurboQwen3_5MoeForConditionalGeneration.patch_mtp_for_sp(Qwen3_5MultiTokenPredictor, None, 2, rank)
-    assert Qwen3_5MoeMultiTokenPredictor.forward is moe_original
-    predictor = Qwen3_5MultiTokenPredictor(_config())
-    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
-    # Isolate the shift/slice contract from cross-rank attention communication.
     class IdentityLayer(nn.Module):
         def forward(self, hidden_states, **kwargs):
-            assert kwargs["position_ids"].shape[-1] == 3
-            assert kwargs["position_embeddings"][0].shape[1] == 3
+            torch.testing.assert_close(kwargs["position_ids"], positions[:, shard])
+            assert kwargs["position_embeddings"][0].shape[1] == 4
             assert kwargs["cu_seq_lens_q"] is cu
             assert kwargs["cu_seq_lens_k"] is cu
             assert kwargs["max_length_q"] == kwargs["max_length_k"] == 3
             return hidden_states
 
-    predictor.layers = nn.ModuleList([IdentityLayer(), IdentityLayer()])
-    seen = []
-    predictor.pre_fc_norm_embedding.register_forward_pre_hook(
-        lambda module, args: seen.append(args[0].clone())
+    model.mtp.layers = nn.ModuleList([IdentityLayer(), IdentityLayer()])
+    seen_ids = []
+    model.model.language_model.embed_tokens.register_forward_pre_hook(
+        lambda module, args: seen_ids.append(args[0].clone())
     )
-    predictor(
-        global_ids.chunk(2, dim=1)[rank] if local_ids else global_ids,
-        torch.randn(1, 3, 8),
-        lambda ids: ids.unsqueeze(-1).expand(-1, -1, 8).float(),
-        position_ids=torch.arange(6).view(1, 6),
-        position_embeddings=(torch.ones(1, 6, 4), torch.zeros(1, 6, 4)),
+    model(
+        input_ids=global_ids,
+        position_ids=positions,
         cu_seq_lens_q=cu,
         cu_seq_lens_k=cu,
         max_length_q=3,
         max_length_k=3,
     )
-    expected = ([[2, 3, 4], [3, 4, 5]] if rank == 0 else [[5, 6, 0], [6, 0, 0]])
-    assert [tensor[0, :, 0].tolist() for tensor in seen] == expected
+    expected = (
+        [[[2, 3, 9, 5]], [[3, 9, 9, 6]]]
+        if rank == 0
+        else [[[6, 9, 9, 9]], [[9, 9, 9, 9]]]
+    )
+    assert [ids.tolist() for ids in seen_ids] == expected
 
 
 @pytest.mark.parametrize("axes", [2, 3, 4])
@@ -291,11 +306,11 @@ def test_position_rows_and_packed_metadata_reach_mtp(monkeypatch, axes):
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
     captured = {}
 
-    def capture(input_ids, hidden_states, embed_tokens, **kwargs):
+    def capture(hidden_states, **kwargs):
         captured.update(kwargs)
-        return [hidden_states]
+        return hidden_states
 
-    monkeypatch.setattr(model.mtp, "forward", capture)
+    monkeypatch.setattr(model.mtp.layers[0], "forward", capture)
     model(input_ids=_batch()["input_ids"], position_ids=positions,
           cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=3, max_length_k=3)
     # Three-axis inputs use the temporal row for attention; four-axis inputs

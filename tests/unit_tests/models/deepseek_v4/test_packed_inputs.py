@@ -9,6 +9,7 @@ from torchturbo.models.deepseek_v4 import model as turbo_model
 from torchturbo.models.deepseek_v4 import modeling_deepseek_v4 as dsv4
 from torchturbo.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from torchturbo.models.deepseek_v4.model import TurboDeepseekV4ForCausalLM
+from torchturbo.models.deepseek_v4.mtp import DeepseekV4MTPForwarder
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +62,7 @@ def _make_model(ratio):
     # Retain PyTorch reference norms while exercising the Turbo parallelism hook.
     model = object.__new__(TurboDeepseekV4ForCausalLM)
     dsv4.DeepseekV4ForCausalLM.__init__(model, config)
+    model._forward_mtp = DeepseekV4MTPForwarder()
     model.eval()
     return model
 

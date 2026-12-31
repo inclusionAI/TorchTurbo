@@ -973,7 +973,10 @@ def test_chunked_loss_keeps_output_embedding_separate_from_tail_norm(
 
 @pytest.mark.parametrize("sp_size", [1, 2])
 def test_prepare_model_applies_input_slicing_before_checkpointing_and_sharding(sp_size):
-    from torchturbo.models.modules.attention.ulysses import SequenceParallelInputSlicingSpec
+    from torchturbo.models.modules.attention.ulysses import (
+        SequenceParallelInputSlicingSpec,
+        SequenceParallelSlicingBoundary,
+    )
 
     order = []
     model = TaggedModule("root")
@@ -981,7 +984,9 @@ def test_prepare_model_applies_input_slicing_before_checkpointing_and_sharding(s
 
     def get_input_slicing_spec():
         order.append("input_slicing")
-        return SequenceParallelInputSlicingSpec(model, TaggedModule.forward)
+        return SequenceParallelInputSlicingSpec(
+            boundaries=(SequenceParallelSlicingBoundary(model, TaggedModule.forward),)
+        )
 
     model.get_sequence_parallel_input_slicing_spec = get_input_slicing_spec
 
@@ -1008,7 +1013,10 @@ def test_prepare_model_registers_vision_balance_on_prepared_boundary(
     monkeypatch, mode, wrapped
 ):
     from torchturbo.engine.backends.fsdp2 import backend as backend_module
-    from torchturbo.models.modules.attention.ulysses import SequenceParallelInputSlicingSpec
+    from torchturbo.models.modules.attention.ulysses import (
+        SequenceParallelInputSlicingSpec,
+        SequenceParallelSlicingBoundary,
+    )
 
     order = []
     model = TaggedModule("root")
@@ -1016,7 +1024,9 @@ def test_prepare_model_registers_vision_balance_on_prepared_boundary(
     model.unused_visual = nn.Linear(2, 2)
     model.vision_tower_module_names = ("unused_visual",)
     model.get_sequence_parallel_input_slicing_spec = lambda: (
-        SequenceParallelInputSlicingSpec(model, TaggedModule.forward)
+        SequenceParallelInputSlicingSpec(
+            boundaries=(SequenceParallelSlicingBoundary(model, TaggedModule.forward),)
+        )
     )
     boundary = model.encoder
     if wrapped:

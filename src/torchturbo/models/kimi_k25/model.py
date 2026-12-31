@@ -12,7 +12,10 @@ from .configuration_kimi_k25 import KimiK25Config
 from torchturbo.models.modules.moe.moe_layer import MoELayer
 
 from ..base import TurboVLMModel
-from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
+from ..modules.attention.ulysses import (
+    SequenceParallelInputSlicingSpec,
+    SequenceParallelSlicingBoundary,
+)
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from transformers import AutoModelForCausalLM
@@ -116,8 +119,12 @@ class TurboKimiK25ForConditionalGeneration(
     def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
         cls = type(self.language_model)
         return SequenceParallelInputSlicingSpec(
-            self.language_model,
-            cls.forward,
+            boundaries=(
+                SequenceParallelSlicingBoundary(
+                    self.language_model,
+                    cls.forward,
+                ),
+            )
         )
 
     def on_materialized(self):

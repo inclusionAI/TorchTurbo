@@ -21,7 +21,10 @@ from torchturbo.runtime.cpu import CpuRuntime
     [TurboQwen3_5ForConditionalGeneration, TurboQwen3_5MoeForConditionalGeneration],
 )
 def test_sp_padding_keeps_swift_text_positions_aligned(model_cls):
-    model = SimpleNamespace(model=SimpleNamespace(language_model=torch.nn.Module()))
+    model = SimpleNamespace(
+        model=SimpleNamespace(language_model=torch.nn.Module()),
+        mtp=None,
+    )
     spec = model_cls.get_sequence_parallel_input_slicing_spec(model)
     batch = ulysses_pad_inputs(
         {

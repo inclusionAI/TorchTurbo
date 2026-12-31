@@ -18,7 +18,10 @@ from torchturbo.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 class _Backbone(nn.Module):
     def __init__(self):
         super().__init__()
-        self.language_model = SimpleNamespace(embed_tokens=nn.Embedding(8, 3))
+        self.language_model = SimpleNamespace(
+            embed_tokens=nn.Embedding(8, 3),
+            rotary_emb=lambda x, pos: (x, x),
+        )
         self.input_ids = None
 
     def forward(self, input_ids=None, inputs_embeds=None, **kwargs):
@@ -30,6 +33,7 @@ class _Backbone(nn.Module):
 class _MTP(nn.Module):
     def __init__(self):
         super().__init__()
+        self.num_mtp_layers = 1
         self.input_ids = None
 
     def forward(self, *, input_ids, hidden_states, **kwargs):
@@ -83,12 +87,17 @@ def test_qwen_moe_standard_forward_returns_main_and_mtp_hidden_states():
     backend = FSDP2Backend.__new__(FSDP2Backend)
     outputs, hidden_states = backend._forward_for_lm_loss(
         model,
-        {"input_ids": input_ids, "inputs_embeds": inputs_embeds},
+        {
+            "input_ids": input_ids,
+            "inputs_embeds": inputs_embeds,
+            "cu_seq_lens_q": torch.tensor([0, 4], dtype=torch.int32),
+        },
         use_chunked_loss=True,
     )
 
     assert model.model.input_ids is None
-    assert model.mtp.input_ids is input_ids
+    assert len(model.mtp.input_ids) == 1
+    torch.testing.assert_close(model.mtp.input_ids[0], torch.tensor([[1, 1, 1, 0]]))
     assert len(outputs.mtp_hidden_states) == 1
     assert outputs.logits is None
     assert outputs.mtp_logits is None

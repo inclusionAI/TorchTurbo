@@ -22,9 +22,9 @@ from torchturbo.models.bailing_moe_v3_vl.model import (
 )
 from torchturbo.models.bailing_moe_v3_vl.modeling_bailing_moe_v3_vl import (
     BailingMoeV3KimiDeltaAttention,
-    _prepare_mtp_input_ids,
 )
 from torchturbo.models.bailing_moe_v3_vl.vision_balance import BailingVisionBalanceIO
+from torchturbo.models.modules.mtp import prepare_mtp_inputs
 from torchturbo.models.modules.vision.io import VisionBatch
 
 
@@ -656,7 +656,9 @@ def test_mtp_outputs_and_shift_boundaries():
     assert result.mtp_logits[0].shape == result.logits.shape
     result.loss.backward()
     assert model.model.layers[2].eh_proj.weight.grad.norm() > 0
-    shifted = _prepare_mtp_input_ids(ids, torch.tensor([[1, 1, 2, 2]]), 1, 0)
+    shifted, _ = prepare_mtp_inputs(
+        ids, 1, 0, segment_ids=torch.tensor([[1, 1, 2, 2]])
+    )
     assert shifted[0].tolist() == [[3, 0, 5, 0]]
 
 
