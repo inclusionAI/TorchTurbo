@@ -1,0 +1,180 @@
+name: PR Image
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: ci-image-pr-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  approval:
+    name: Approval
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.body == '/build-image'
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Check comment and authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          ASSOCIATION: ${{ github.event.comment.author_association }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          read -r state base_ref head_repo author labels < <(
+            gh api "repos/$REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '[.state, .base.ref, .head.repo.full_name, .user.login,
+                     ([.labels[].name] | join(","))] | @tsv'
+          )
+
+          [ "$state" = open ] || fail "pull request is $state"
+          [ "$base_ref" = main ] || \
+            fail "pull request must target main, got $base_ref"
+
+          case "$ASSOCIATION" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              [ "$COMMENTER" = "$author" ] || \
+                fail "only the pull request author or a maintainer can start the image build"
+
+              if [ "$head_repo" != "$REPOSITORY" ]; then
+                case ",$labels," in
+                  *,ci:image:build,*) ;;
+                  *) fail "fork image PR requires the ci:image:build label" ;;
+                esac
+              fi
+              ;;
+          esac
+
+  dispatch:
+    name: Select images
+    needs: approval
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
+    outputs:
+      image_jobs: ${{ steps.images.outputs.image_jobs || '[]' }}
+      image_count: ${{ steps.images.outputs.image_count || '0' }}
+      deleted_count: ${{ steps.images.outputs.deleted_count || '0' }}
+      unmapped_count: ${{ steps.images.outputs.unmapped_count || '0' }}
+      unmapped: ${{ steps.images.outputs.unmapped || '' }}
+      images: ${{ steps.images.outputs.images || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check merge ref freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          # GitHub refreshes refs/pull/N/merge asynchronously, so a build can
+          # start from a merge result that no longer matches main or the PR.
+          main_sha=$(gh api "repos/$REPOSITORY/commits/main" --jq '.sha')
+          pr_head=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')
+          base_sha=$(git rev-parse HEAD^1)
+          head_sha=$(git rev-parse HEAD^2)
+
+          [ "$base_sha" = "$main_sha" ] || fail \
+            "merge ref is stale: base $base_sha, main $main_sha; wait for GitHub to refresh refs/pull/$PR_NUMBER/merge, then comment /build-image again"
+          [ "$head_sha" = "$pr_head" ] || fail \
+            "merge ref does not contain the latest PR commit: $head_sha, expected $pr_head"
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Select changed images
+        id: images
+        run: |
+          set -euo pipefail
+          changed="$RUNNER_TEMP/changed.txt"
+          base=$(git rev-parse HEAD^1)
+          git diff --name-only --no-renames \
+            "$base...HEAD" > "$changed"
+          python3 -m cicd image plan \
+            --changed-files "$changed" \
+            --allow-unmapped
+
+  image:
+    name: Image ${{ matrix.image_id }}
+    needs: dispatch
+    if: needs.dispatch.outputs.image_count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(vars.CI_IMAGE_MAX_PARALLEL || '3') }}
+      matrix: ${{ fromJSON(needs.dispatch.outputs.image_jobs) }}
+    uses: ./.github/workflows/image-pipeline.yml
+    with:
+      image_id: ${{ matrix.image_id }}
+      checkout_ref: refs/pull/${{ github.event.issue.number }}/merge
+      promote: false
+    secrets:
+      SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+      SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
+
+  image-gate:
+    name: image-gate
+    needs: [approval, dispatch, image]
+    if: >-
+      always() &&
+      needs.approval.result != 'skipped'
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Check workflow result
+        env:
+          IMAGE_COUNT: ${{ needs.dispatch.outputs.image_count || '0' }}
+          DELETED_COUNT: ${{ needs.dispatch.outputs.deleted_count || '0' }}
+          UNMAPPED_COUNT: ${{ needs.dispatch.outputs.unmapped_count || '0' }}
+          UNMAPPED: ${{ needs.dispatch.outputs.unmapped || '' }}
+          APPROVAL_RESULT: ${{ needs.approval.result }}
+          DISPATCH_RESULT: ${{ needs.dispatch.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+          IMAGES: ${{ needs.dispatch.outputs.images }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [ "$APPROVAL_RESULT" = success ] || \
+            fail "approval finished with result $APPROVAL_RESULT"
+
+          [ "$DISPATCH_RESULT" = success ] || \
+            fail "dispatch finished with result $DISPATCH_RESULT"
+
+          if [ "$UNMAPPED_COUNT" -gt 0 ]; then
+            echo "::warning::unmapped Dockerfiles skipped: $UNMAPPED"
+            echo "Skipped unmapped Dockerfiles: $UNMAPPED" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$IMAGE_COUNT" -gt 0 ]; then
+            [ "$IMAGE_RESULT" = success ] || \
+              fail "image finished with result $IMAGE_RESULT"
+
+            echo "Validated images: $IMAGES" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [ "$DELETED_COUNT" -eq 0 ] && [ "$UNMAPPED_COUNT" -eq 0 ]; then
+              fail "no image was selected"
+            fi
+            [ "$IMAGE_RESULT" = skipped ] || \
+              fail "image must be skipped when no image is selected; got $IMAGE_RESULT"
+            if [ "$DELETED_COUNT" -gt 0 ]; then
+              echo "Deleted image Dockerfiles: $DELETED_COUNT" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

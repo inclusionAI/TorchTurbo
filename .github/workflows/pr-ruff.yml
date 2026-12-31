@@ -1,0 +1,57 @@
+name: PR Ruff
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  RUFF_VERSION: "0.17.3"
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ruff
+        run: pip install ruff==${{ env.RUFF_VERSION }}
+
+      - name: Collect changed Python files
+        run: |
+          set -eu
+          base=$(git rev-parse HEAD^1)
+          # NUL-separated names keep paths with spaces or quotes intact.
+          git diff --name-only -z --diff-filter=ACM --no-renames \
+            "$base...HEAD" -- '*.py' > changed.txt
+
+      - name: Run ruff lint
+        run: |
+          set -eu
+          if [ ! -s changed.txt ]; then
+            echo "No Python files changed - skipping lint check."
+            exit 0
+          fi
+          echo "Linting changed files:"
+          tr '\0' '\n' < changed.txt | sed 's/^/  - /'
+          failed=0
+          xargs -0 -a changed.txt ruff check || failed=1
+          # Keep the format check disabled until existing files share one formatter baseline.
+          # xargs -0 -a changed.txt ruff format --check || failed=1
+
+          if [ "$failed" -eq 1 ]; then
+            echo ""
+            echo "=========================================="
+            echo "  Fix: ruff check --fix <files>"
+            echo "  Ruff version: ${{ env.RUFF_VERSION }}"
+            echo "=========================================="
+            exit 1
+          fi

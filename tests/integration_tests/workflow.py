@@ -7,7 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -98,15 +98,25 @@ class IntegrationTestWorkflow:
         self,
         checkpoint_generator: CheckpointGenerator | None = None,
         metrics_comparer: MetricsComparer | None = None,
+        *,
+        skip_install: bool = False,
+        no_save_checkpoint: bool = False,
+        model_path: Path | None = None,
+        dataset_path: Path | None = None,
     ) -> None:
         self.checkpoint_generator = checkpoint_generator or CheckpointGenerator()
         self.metrics_comparer = metrics_comparer or MetricsComparer()
         self.repo_root = INTEGRATION_ROOT.parents[1]
+        self.skip_install = skip_install
+        self.no_save_checkpoint = no_save_checkpoint
+        self.model_path = model_path
+        self.dataset_path = dataset_path
 
     def run_suite(
         self,
         suite: TestSuite,
         platform: str | None,
+        path: str | None = None,
     ) -> list[Path]:
         """Run the cases in ``suite`` for ``platform``; ``None`` runs every case.
 
@@ -114,11 +124,12 @@ class IntegrationTestWorkflow:
             suite: Test suite instance to run.
             platform: Target hardware platform (``"cpu"`` or ``"npu"``), or ``None``
                 to skip platform filtering and run every case in the suite.
+            path: Optional case path within ``suite``; ``None`` runs every match.
 
         Returns:
             List of run directories generated for the executed cases.
         """
-        selected_cases = suite.select_cases(platform=platform)
+        selected_cases = suite.select_cases(platform=platform, path=path)
         scope = platform if platform is not None else "all"
         print(
             f"Running suite {suite.name!r} ({len(selected_cases)} case(s), platform={scope})",
@@ -135,10 +146,16 @@ class IntegrationTestWorkflow:
         config_path = case_dir / "config.yaml"
         golden_path = case_dir / f"golden_values_{case.platform}.json"
 
-        config = CaseConfig.from_yaml(config_path)
+        config = self._load_case_config(case, config_path)
         model_key = "model" if case.framework == "swift" else "model_name_or_path"
+
         self._validate_case_inputs(case, config, model_key, config_path, golden_path)
-        self._install_dependencies(case)
+
+        # skip_install = True: Use the CICD-provided environment.
+        if self.skip_install:
+            print("Use dependencies prepared by CICD", flush=True)
+        else:
+            self._install_dependencies(case)
 
         snapshot = config.to_snapshot(case)
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -203,12 +220,62 @@ class IntegrationTestWorkflow:
 
         return run_dir
 
+    def _load_case_config(self, case: TestCase, config_path: Path) -> CaseConfig:
+        config = CaseConfig.from_yaml(config_path)
+        model_key = "model" if case.framework == "swift" else "model_name_or_path"
+        dataset_key = "dataset" if case.framework == "swift" else "dataset_dir"
+        train_args = dict(config.train_args)
+
+        for key, override in (
+            (model_key, self.model_path),
+            (dataset_key, self.dataset_path),
+        ):
+            if override is not None:
+                train_args[key] = str(override)
+            elif key in train_args:
+                train_args[key] = self._local_asset_value(
+                    train_args[key], field=f"{case.path}.{key}"
+                )
+
+        if self.no_save_checkpoint:
+            train_args["save_strategy"] = "no"
+
+        return replace(config, train_args=train_args)
+
+    def _local_asset_value(self, value: Any, *, field: str) -> Any:
+        if isinstance(value, dict):
+            candidates = [value]
+        elif isinstance(value, list) and all(isinstance(item, dict) for item in value):
+            candidates = value
+        else:
+            return value
+
+        for candidate in candidates:
+            raw_path = candidate.get("path")
+            if (
+                str(candidate.get("source", "")).lower() == "local"
+                and isinstance(raw_path, str)
+                and raw_path
+            ):
+                path = Path(raw_path).expanduser()
+                if not path.is_absolute():
+                    path = INTEGRATION_ROOT / path
+                if path.exists():
+                    return str(path.absolute())
+
+        raise ValueError(
+            f"{field}: no local source is available; "
+            "pass a resolved --model-path or --dataset-path"
+        )
+
     def _resolve_path(self, value: str | Path) -> Path:
-        """Resolve an asset path relative to ``tests/integration_tests``."""
+        """Resolve an asset path without replacing a named symlink with its blob."""
         path = Path(value).expanduser()
         if not path.is_absolute():
             path = INTEGRATION_ROOT / path
-        return path.resolve(strict=True)
+        if not path.exists():
+            raise FileNotFoundError(path)
+        return path.absolute()
 
     def _validate_case_inputs(
         self,

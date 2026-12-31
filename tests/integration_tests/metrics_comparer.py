@@ -161,6 +161,8 @@ class MetricsComparer:
         case_snapshot: dict[str, Any],
     ) -> None:
         """Extract run metrics, save ``actual.json``, and compare with or update ``golden_path``."""
+        from tests.integration_tests.metrics_report import write_metrics_report
+
         actual = self.extract_from_tensorboard(run_dir / "tensorboard", metrics)
         serialized_metrics = {
             name: {str(step): actual[name][step] for step in sorted(actual[name])}
@@ -180,6 +182,14 @@ class MetricsComparer:
             for name, series in golden_raw.items()
         }
         failures = self.compare(actual, golden, metrics)
+        write_metrics_report(
+            actual,
+            golden,
+            metrics,
+            run_dir=run_dir,
+            golden_path=golden_path,
+            failures=failures,
+        )
         if failures:
             raise ValueError("Regression failed:\n" + "\n".join(failures))
 
