@@ -8,6 +8,7 @@ match a merged weight, and the adapter must stay in the autograd graph.
 
 from __future__ import annotations
 
+import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
@@ -19,6 +20,7 @@ from torchturbo.models.deepseek_v4.modeling_deepseek_v4 import (
 )
 
 from .test_mtp import _make_mtp_model
+from .test_packed_inputs import restore_attention_forwards  # noqa: F401
 
 
 def _config() -> DeepseekV4Config:
@@ -142,3 +144,30 @@ def test_mtp_absorption_keeps_adapter_in_graph():
     ).mtp_logits[0].square().sum().backward()
 
     _assert_adapter_in_graph(wrapped.mtp[0].attn.wo_a)
+
+
+@pytest.mark.parametrize(
+    "target,block_size",
+    [("layers.0.attn.wo_a", 0), ("mtp.0.attn.wo_a", 0), ("mtp.0.attn.wo_a", 2)],
+)
+def test_disable_adapter_recovers_backbone_and_mtp_reference(target, block_size):
+    model = _make_mtp_model(block_size=block_size, num_stages=2)
+    tokens = torch.arange(1, 11).unsqueeze(0)
+    with torch.no_grad():
+        reference = model(input_ids=tokens)
+        if block_size:
+            reference_loss = reference.dspark_loss_fn(tokens)
+
+    policy = get_peft_model(
+        model, LoraConfig(r=2, lora_alpha=4, target_modules=[target])
+    )
+    _randomize_adapters(model.get_submodule(target))
+    with torch.no_grad(), policy.disable_adapter():
+        disabled = policy(input_ids=tokens)
+        torch.testing.assert_close(disabled.logits, reference.logits)
+        if block_size:
+            torch.testing.assert_close(disabled.dspark_loss_fn(tokens), reference_loss)
+        else:
+            assert len(disabled.mtp_logits) == len(reference.mtp_logits) == 2
+            for actual, expected in zip(disabled.mtp_logits, reference.mtp_logits):
+                torch.testing.assert_close(actual, expected)
