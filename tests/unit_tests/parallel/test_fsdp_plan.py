@@ -102,6 +102,14 @@ def test_parallel_plan_round_trip_preserves_partial_overrides():
     assert spec.module_kwargs is None
 
 
+def test_from_dict_leaves_absent_sizes_unset_and_keeps_constructor_defaults():
+    plan = FSDPParallelPlan.from_dict({"plan": {"model.visual": {}}})
+
+    assert (plan.sp_size, plan.ep_size, plan.tp_size) == (None, None, 1)
+    assert FSDPParallelPlan.from_dict(plan.to_dict()) == plan
+    assert (FSDPParallelPlan().sp_size, FSDPParallelPlan().ep_size) == (1, 1)
+
+
 def _plan_with_user_patterns(defaults, user):
     return (
         FSDPParallelPlan.from_dict({"plan": defaults}),

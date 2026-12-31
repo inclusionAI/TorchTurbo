@@ -103,7 +103,9 @@ def resolve_plan(model, plan=None, user_plan=None):
 
 
 def prepare_model(backend, model, plan, user_plan=None):
-    model = backend.setup_model(model, default_plan=plan)
+    model = backend.setup_model(
+        model, default_plan=plan, sp_size=plan.sp_size, ep_size=plan.ep_size
+    )
     return backend.apply_parallel_plan(model, default_plan=plan, user_plan=user_plan)
 
 
@@ -228,16 +230,25 @@ def test_resolved_plan_log_groups_and_compresses_fqns_per_spec(monkeypatch):
     _ResolvedFSDPPlan(modules=modules, parameters=parameters).log()
     _ResolvedFSDPPlan(modules=modules, parameters={}).log()
 
-    # Groups keep first-seen order: the root module makes "default" come first.
+    # Specs that configure nothing ("default") are left out of the log.
     assert records == [
         "Parallel plan (modules):\n"
-        "  <root>, model.layers.[0~1].mlp, model.layers.10.mlp -> default\n"
         "  model.layers.[0~1], model.layers.10 -> activation_checkpoint=True",
         "Parallel plan (parameters):\n"
         "  model.layers.0.mlp.weight -> no_shard=True",
         "Parallel plan (modules):\n"
-        "  <root>, model.layers.[0~1].mlp, model.layers.10.mlp -> default\n"
         "  model.layers.[0~1], model.layers.10 -> activation_checkpoint=True",
+    ]
+
+    records.clear()
+    _ResolvedFSDPPlan(modules=modules, parameters={}).log()
+    _ResolvedFSDPPlan(
+        modules={"": plain, "model.layers.0": plain}, parameters={}
+    ).log()
+
+    assert records == [
+        "Parallel plan (modules):\n"
+        "  model.layers.[0~1], model.layers.10 -> activation_checkpoint=True"
     ]
 
 
@@ -253,7 +264,7 @@ def test_setup_model_passes_runtime_sizes_without_mutating_default_plan():
     plan = FSDPParallelPlan(sp_size=2, ep_size=4)
 
     backend.setup_model(model, plan, sp_size=8, ep_size=16)
-    backend.setup_model(model, plan)
+    backend.setup_model(model, plan, sp_size=plan.sp_size, ep_size=plan.ep_size)
 
     assert sizes == [(8, 16), (2, 4)]
     assert order == ["replace", "replace"]
@@ -277,7 +288,7 @@ def test_setup_and_apply_run_on_parallelized_before_activation_checkpointing():
     model = TaggedModule("root")
     model.config = types.SimpleNamespace()
 
-    model = backend.setup_model(model, FSDPParallelPlan())
+    model = backend.setup_model(model, FSDPParallelPlan(), sp_size=1, ep_size=1)
     order.append("on_parallelized")
     backend.apply_parallel_plan(model, FSDPParallelPlan(), None)
 

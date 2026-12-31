@@ -415,7 +415,7 @@ def _backend(*, detach_heads, chunked=False):
 
 def test_detached_draft_logits_only_update_mtp(model):
     backend = _backend(detach_heads=True)
-    model = backend.setup_model(model)
+    model = backend.setup_model(model, sp_size=1, ep_size=1)
     backend.apply_parallel_plan(model)
     outputs = model(**_batch(), use_cache=False)
     outputs.mtp_logits[0].square().mean().backward()
@@ -481,7 +481,7 @@ def test_packed_joint_loss_and_gradients(model, chunked, detach_heads):
         expected_grads = torch.autograd.grad(expected, parameters)
 
     backend = _backend(detach_heads=detach_heads, chunked=chunked)
-    model = backend.setup_model(model)
+    model = backend.setup_model(model, sp_size=1, ep_size=1)
     backend.apply_parallel_plan(model)
     batch["inputs_embeds"] = fused_embeddings()
     loss, outputs = backend.compute_loss(model, {**batch, "labels": labels}, return_outputs=True)

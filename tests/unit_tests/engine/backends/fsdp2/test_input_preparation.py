@@ -178,7 +178,7 @@ def test_backend_installs_slicing_with_checkpoint_recomputation(
         plan={target: FSDPPlanSpec(activation_checkpoint=checkpointed)},
         sp_size=sp_size,
     )
-    model = backend.setup_model(model, plan)
+    model = backend.setup_model(model, plan, sp_size=sp_size, ep_size=plan.ep_size)
     backend.apply_parallel_plan(model, plan, None)
 
     ids = torch.tensor([[1, 2, 3, 4, 5]])

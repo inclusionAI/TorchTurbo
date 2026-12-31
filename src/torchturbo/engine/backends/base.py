@@ -142,13 +142,13 @@ class BaseBackend(ABC):
         default_plan: Any = None,
         peft_config: Any = None,
         *,
-        sp_size: int | None = None,
-        ep_size: int | None = None,
+        sp_size: int,
+        ep_size: int,
     ) -> nn.Module:
         """Fix the model structure and the runtime topology (phase 1).
 
-        Initializes the topology, replaces modules, applies LoRA, and installs
-        SP slicing.
+        Initializes the topology, replaces modules, applies LoRA, and installs SP
+        slicing.
 
         Parameters
         ----------
@@ -159,7 +159,7 @@ class BaseBackend(ABC):
         peft_config:
             Optional PEFT/LoRA configuration (``LoraConfig`` or ``dict``).
         sp_size, ep_size:
-            Runtime SP/EP sizes. Default to the plan's sizes.
+            Effective runtime SP/EP sizes. The caller resolves them first.
         """
 
     @abstractmethod

@@ -168,7 +168,7 @@ class DummyBackend(BaseBackend):
         self._checkpoint = RecordingCheckpointManager()
 
     def setup_model(
-        self, model, default_plan=None, peft_config=None, *, sp_size=None, ep_size=None
+        self, model, default_plan=None, peft_config=None, *, sp_size, ep_size
     ):
         model._dummy_sharded = True
         return model
@@ -570,7 +570,7 @@ class TestEngineSetup:
 
         # Inject model manually to avoid huggingface download logic
         model = TinyModel()
-        engine.model = engine.backend.setup_model(model)
+        engine.model = engine.backend.setup_model(model, sp_size=1, ep_size=1)
 
         engine.prepare_optimizer(
             torch.optim.AdamW,
@@ -589,7 +589,7 @@ class TestEngineSetup:
 
     def test_framework_optimizer_defaults_to_adamw(self, dummy_engine):
         engine = dummy_engine
-        engine.model = engine.backend.setup_model(TinyModel())
+        engine.model = engine.backend.setup_model(TinyModel(), sp_size=1, ep_size=1)
 
         optimizer = engine.prepare_optimizer(lr=0.01, weight_decay=0.0)
 
@@ -1267,7 +1267,7 @@ class TestEngineSetup:
     def test_prepare_lr_scheduler(self, dummy_engine):
         engine = dummy_engine
 
-        engine.model = engine.backend.setup_model(TinyModel())
+        engine.model = engine.backend.setup_model(TinyModel(), sp_size=1, ep_size=1)
         engine.prepare_optimizer(
             torch.optim.AdamW,
             lr=0.01,
@@ -1394,7 +1394,7 @@ class TestEngineSetup:
         assert engine.backend.device_runtime is engine.device_runtime
 
         model = TinyModel()
-        engine.model = engine.backend.setup_model(model)
+        engine.model = engine.backend.setup_model(model, sp_size=1, ep_size=1)
 
         assert engine.model is model
         assert engine.model._dummy_sharded
@@ -1404,7 +1404,7 @@ class TestEngineSetup:
         assert "not setup" in repr(engine)
         assert "DummyBackend" in repr(engine)
 
-        engine.model = engine.backend.setup_model(TinyModel())
+        engine.model = engine.backend.setup_model(TinyModel(), sp_size=1, ep_size=1)
 
         assert "ready" in repr(engine)
         assert "not setup" not in repr(engine)

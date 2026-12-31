@@ -68,13 +68,15 @@ class _ResolvedFSDPPlan:
     parameters: Mapping[str, FSDPPlanSpec]
 
     def log(self) -> None:
-        """Log the effective plan on rank zero, grouping FQNs with an equal spec."""
+        """Log the effective plan on rank zero, grouping FQNs with an equal spec. d"""
         for label, entries in (("modules", self.modules), ("parameters", self.parameters)):
-            if not entries:
-                continue
             groups: dict[str, list[str]] = {}
             for fqn, spec in entries.items():
-                groups.setdefault(str(spec), []).append(fqn)
+                description = str(spec)
+                if description != "default":
+                    groups.setdefault(description, []).append(fqn)
+            if not groups:
+                continue
             lines = [
                 f"  {', '.join(compress_fqns(fqns))} -> {spec_desc}"
                 for spec_desc, fqns in groups.items()
@@ -499,14 +501,14 @@ class FSDP2Backend(BaseBackend):
         default_plan: FSDPParallelPlan | None = None,
         peft_config: Any = None,
         *,
-        sp_size: int | None = None,
-        ep_size: int | None = None,
+        sp_size: int,
+        ep_size: int,
     ) -> nn.Module:
         """Fix the model structure and the runtime topology (phase 1).
 
         Creates the meshes and process groups, replaces model-authored modules
         (MoE), detaches the MTP heads, applies LoRA, and installs SP input
-        slicing. ``sp_size``/``ep_size`` default to the model plan's sizes.
+        slicing. ``sp_size``/``ep_size`` are the already-resolved runtime sizes.
         """
         if default_plan is None:
             default_plan = FSDPParallelPlan()
@@ -514,10 +516,6 @@ class FSDP2Backend(BaseBackend):
             raise ValueError(
                 f"FSDP2Backend requires an FSDPParallelPlan, got {type(default_plan).__name__}"
             )
-        if sp_size is None:
-            sp_size = default_plan.sp_size
-        if ep_size is None:
-            ep_size = default_plan.ep_size
         self._init_mesh(sp_size, ep_size)
 
         # Module replacement only uses the model-default plan. User overrides
@@ -939,14 +937,10 @@ class FSDP2Backend(BaseBackend):
             )
             return model
 
-        # Nested checkpoint regions double-recompute and are almost always an
-        # accidental container/submodule override conflict. Reject them early
-        # instead of silently wrapping both regions.
+        # Reject nested checkpoint regions early instead of silently wrapping both regions.
         target_fqn_set = {fqn for fqn, _ in target_modules}
         for fqn, _ in target_modules:
             prefix = fqn
-            # Stripping segments one by one ends at the root module (""), so a
-            # root checkpoint combined with any other target is rejected too.
             while prefix:
                 prefix = prefix.rsplit(".", 1)[0] if "." in prefix else ""
                 if prefix in target_fqn_set:

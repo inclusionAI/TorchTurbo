@@ -72,22 +72,17 @@ class FSDPPlanSpec:
     Attributes
     ----------
     placement:
-        The parameter/tensor placement definition, or None to inherit the
-        model default in an override.
+        The parameter/tensor placement definition.
     no_shard:
-        Whether to skip FSDP sharding for this module completely. None
-        inherits the model default in an override.
+        Whether to skip FSDP sharding for this module completely.
     standalone_world_shard:
-        Whether to shard this module as a standalone FSDP unit on the world
-        mesh. None inherits the model default in an override.
+        Whether to shard this module as a standalone FSDP unit on the world mesh.
     activation_checkpoint:
         Whether to apply whole-module activation checkpointing to this module.
-        None inherits the model default in an override.
     replace_module:
         A callable to replace the matched module. Signature: `(original_module, **kwargs) -> nn.Module`
     module_kwargs:
-        Keyword arguments to pass to the `replace_module` callable, or None
-        to inherit the model default in an override.
+        Keyword arguments to pass to the `replace_module` callable.
     vision_balance:
         Media balancing mode and the model's input/output adapter. Hooks are
         installed only when the resolved spec has a mode. Non-None fields in
@@ -121,12 +116,7 @@ class FSDPPlanSpec:
             )
 
     def merge(self, override: FSDPPlanSpec) -> FSDPPlanSpec:
-        """Return this spec with every non-``None`` field of *override* applied.
-
-        A ``None`` field in *override* means "not configured", so the model
-        default is kept. ``vision_balance`` is merged field by field the same
-        way.
-        """
+        """Return this spec with every non-``None`` field of *override* applied. """
         if override.vision_balance is None:
             vision_balance = self.vision_balance
         elif self.vision_balance is None:
@@ -189,9 +179,10 @@ class FSDPParallelPlan(ParallelPlan):
     plan:
         FQN pattern to FSDPPlanSpec mapping dictionary.
     sp_size:
-        Sequence Parallelism group size.
+        Sequence Parallelism group size. A user plan leaves it None when the
+        YAML does not set it, so the model default applies.
     ep_size:
-        Expert Parallelism group size.
+        Expert Parallelism group size, with the same None semantics.
     tp_size:
         Tensor Parallelism group size.
     """
@@ -199,8 +190,8 @@ class FSDPParallelPlan(ParallelPlan):
     plan: dict[str, FSDPPlacementSpec | FSDPPlanSpec | Any] = field(
         default_factory=dict
     )
-    sp_size: int = 1
-    ep_size: int = 1
+    sp_size: int | None = 1
+    ep_size: int | None = 1
     tp_size: int = 1
 
     def __post_init__(self) -> None:
@@ -231,7 +222,12 @@ class FSDPParallelPlan(ParallelPlan):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FSDPParallelPlan:
-        """Rebuild a full plan or partial overrides from a dictionary."""
+        """Rebuild a full plan or partial overrides from a dictionary.
+
+        ``sp_size``/``ep_size`` missing from the mapping stay ``None`` so a
+        partial user plan inherits the model defaults.
+        """
+        sizes = {name: data.get(name) for name in ("sp_size", "ep_size")}
         plan_entries = {}
         for fqn, spec_d in (data.get("plan") or {}).items():
             # Fields absent from the mapping stay None, so a partial plan
@@ -248,7 +244,7 @@ class FSDPParallelPlan(ParallelPlan):
                     "mode": VisionBalanceMode(mode) if mode is not None else None,
                 })
             plan_entries[fqn] = FSDPPlanSpec(**spec_kwargs)
-        return cls(**{**data, "plan": plan_entries})
+        return cls(**{**sizes, **data, "plan": plan_entries})
 
     def match(self, fqn: str) -> tuple[str, FSDPPlanSpec] | None:
         """Return the first matching ``(pattern, spec)`` within this plan."""

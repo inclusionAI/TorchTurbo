@@ -785,9 +785,14 @@ class EngineConfig:
         from torchturbo.parallel import FSDPParallelPlan
 
         legacy_parallel = d.get("parallel", {})
+        # Sizes the user did not configure stay unset so the model defaults apply.
         parallel_sizes = {
-            "sp_size": legacy_parallel.get("sp_size", d.get("sp_size", 1)),
-            "ep_size": legacy_parallel.get("ep_size", d.get("ep_size", 1)),
+            key: value
+            for key, value in (
+                ("sp_size", legacy_parallel.get("sp_size", d.get("sp_size"))),
+                ("ep_size", legacy_parallel.get("ep_size", d.get("ep_size"))),
+            )
+            if value is not None
         }
         parallel_d = d.get("parallel_plan")
         if isinstance(parallel_d, FSDPParallelPlan):
@@ -797,7 +802,7 @@ class EngineConfig:
                 raise ValueError("parallel_plan must be a mapping or FSDPParallelPlan.")
             parallel_plan = FSDPParallelPlan.from_dict({**parallel_sizes, **parallel_d})
         else:
-            parallel_plan = FSDPParallelPlan(**parallel_sizes)
+            parallel_plan = FSDPParallelPlan.from_dict(parallel_sizes)
 
         # Backend-specific config
         backend_config = d.get("backend_config", None)
@@ -1126,8 +1131,6 @@ def build_from_args(
                 "backend": "fsdp2",
                 # --- Mixed precision ---
                 "mixed_precision": "fp32",
-                # --- Parallel plan (sp / ep) ---
-                "parallel_plan": {"sp_size": 1, "ep_size": 1},
                 # --- Backend config ---
                 "backend_config": {"reshard_after_forward": True},
             }
@@ -1223,7 +1226,7 @@ def build_from_args(
     )
 
     logger.info_rank0(
-        "Built EngineConfig from TorchTurboArgs: backend=%s, mp=%s, sp=%d, ep=%d",
+        "Built EngineConfig from TorchTurboArgs: backend=%s, mp=%s, sp=%s, ep=%s",
         config.backend.value,
         config.mixed_precision.value,
         config.parallel_plan.sp_size,

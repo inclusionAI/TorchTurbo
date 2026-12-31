@@ -296,11 +296,12 @@ def test_parallel_plan_sp_ep():
     assert cfg.parallel_plan.ep_size == 8
 
 
-def test_default_sp_ep_is_one():
+def test_default_sp_ep_stays_unset():
     _set_tt()
     cfg = build_config_from_swift_args(_base_args())
-    assert cfg.parallel_plan.sp_size == 1
-    assert cfg.parallel_plan.ep_size == 1
+    # Unset sizes inherit the model default plan instead of forcing 1.
+    assert cfg.parallel_plan.sp_size is None
+    assert cfg.parallel_plan.ep_size is None
 
 
 def test_freeze_policy_mapping():
@@ -696,7 +697,7 @@ def test_dpo_with_multimodal_architecture_is_accepted_for_text_batches():
             model_meta=SimpleNamespace(is_multimodal=True),
         )
     )
-    assert cfg.parallel_plan.sp_size == 1
+    assert cfg.parallel_plan.sp_size is None
 
 
 def test_dpo_with_implicit_logits_to_keep_is_accepted():
@@ -704,7 +705,7 @@ def test_dpo_with_implicit_logits_to_keep_is_accepted():
     cfg = build_config_from_swift_args(
         _base_args(rlhf_type="dpo", use_logits_to_keep=None)
     )
-    assert cfg.parallel_plan.sp_size == 1
+    assert cfg.parallel_plan.sp_size is None
 
 
 def test_dpo_with_sp_is_accepted():

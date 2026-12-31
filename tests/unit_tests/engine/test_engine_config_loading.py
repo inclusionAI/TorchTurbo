@@ -410,7 +410,8 @@ def test_empty_config_file_is_noop(tmp_path, content):
         ["--tt_config", _write(tmp_path, "empty.yaml", content)]
     )
 
-    assert cfg.parallel_plan.sp_size == 1
+    assert cfg.parallel_plan.sp_size is None
+    assert cfg.parallel_plan.ep_size is None
     assert cfg.activation_checkpointing.enabled is True
     assert cfg.mixed_precision is MixedPrecisionPolicy.FP32
 
@@ -1113,6 +1114,36 @@ def test_config_sp_ep_override_model_default_plan(tmp_path):
     cfg = _build_from_argv(["--tt_config", path])
 
     assert _resolve_engine_topology(cfg) == (2, 8)
+
+
+def test_yaml_sizes_left_unset_inherit_the_model_defaults(tmp_path):
+    path = _write(
+        tmp_path,
+        "cfg.yaml",
+        _engine_config("parallel_plan:\n  ep_size: 8\n"),
+    )
+
+    cfg = _build_from_argv(["--tt_config", path])
+
+    assert cfg.parallel_plan.sp_size is None
+    assert cfg.parallel_plan.ep_size == 8
+    assert _resolve_engine_topology(cfg) == (1, 8)
+
+
+def test_topology_resolution_requires_every_size_to_be_configured():
+    class ModelWithoutSizes(TurboModel):
+        @classmethod
+        def get_default_parallel_plan(cls, **kwargs):
+            return FSDPParallelPlan(sp_size=None, ep_size=None)
+
+    cfg = EngineConfig(parallel_plan=FSDPParallelPlan.from_dict({"ep_size": 8}))
+
+    with pytest.raises(ValueError, match="sp_size must be set"):
+        _resolve_engine_topology(cfg, ModelWithoutSizes)
+    with pytest.raises(ValueError, match="sp_size and ep_size must be set"):
+        _resolve_engine_topology(EngineConfig(), ModelWithoutSizes)
+    cfg.parallel_plan.sp_size = 2
+    assert _resolve_engine_topology(cfg, ModelWithoutSizes) == (2, 8)
 
 
 def test_topology_resolution_keeps_model_default_plan_intact():

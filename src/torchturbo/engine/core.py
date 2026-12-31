@@ -815,9 +815,26 @@ class TorchTurboEngine:
         default_plan: FSDPParallelPlan,
         user_plan: FSDPParallelPlan | None,
     ) -> tuple[int, int]:
-        """Return the runtime ``(sp_size, ep_size)`` without mutating the plans."""
-        plan = user_plan if user_plan is not None else default_plan
-        return plan.sp_size, plan.ep_size
+        """Return the runtime ``(sp_size, ep_size)`` without mutating the plans.
+
+        A size the user left unset falls back to the model default; a size
+        configured by neither side is an error.
+        """
+        user_sp_size = user_plan.sp_size if user_plan is not None else None
+        user_ep_size = user_plan.ep_size if user_plan is not None else None
+        sp_size = default_plan.sp_size if user_sp_size is None else user_sp_size
+        ep_size = default_plan.ep_size if user_ep_size is None else user_ep_size
+        missing = [
+            name
+            for name, size in (("sp_size", sp_size), ("ep_size", ep_size))
+            if size is None
+        ]
+        if missing:
+            raise ValueError(
+                f"{' and '.join(missing)} must be set by the model default "
+                "plan or the user plan."
+            )
+        return sp_size, ep_size
 
     # ------------------------------------------------------------------
     # Profiling
