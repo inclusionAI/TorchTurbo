@@ -210,6 +210,8 @@ Depending on the change, also cover:
 - `OpPolicy.AUTO` fallback from an unavailable custom candidate to the native one. Build an isolated `OpRegistry` with fake `OpImpl` classes when hardware is unavailable, as `tests/unit_tests/ops/test_dispatch.py` does.
 - `OpPolicy.NATIVE` and `OpPolicy.CUSTOM` raising when the strict policy has no eligible implementation.
 - `OpsConfig.overrides` and call-site `impl=` selection, including the error path for a mismatched op or device.
+- If a model filters or rearranges inputs, exercise the public op directly with valid inputs the model normally filters out. Check that masking and reordering preserve index/value pairs in forward and backward.
+- If one op produces metadata for another, test supported combinations of native and custom producers and consumers. Check index units, sample offsets and padding sentinels across the boundary.
 
 Keep shared semantic tests on CPU and limit hardware tests to device-specific alignment. Do not duplicate a full suite per provider.
 
