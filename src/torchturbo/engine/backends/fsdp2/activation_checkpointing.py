@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
+from weakref import ReferenceType, ref
 
+import torch
 from torch import nn
+from torch.autograd.graph import saved_tensors_hooks
+from torch.utils._pytree import tree_leaves
 
 from torchturbo.utils.torch_utils import torch_version
 
@@ -19,6 +23,56 @@ if torch_version() >= (2, 6, 0):
 else:  # pragma: no cover - torch<2.6 compatibility
     from torch.distributed._composable.fsdp._fsdp_common import TrainingState
     from torch.distributed._composable.fsdp.fully_shard import FSDPModule
+
+
+class _SavedCheckpointInput(NamedTuple):
+    value: torch.Tensor
+    version: int
+    device: torch.device
+    source: ReferenceType[torch.Tensor] | None
+
+
+@contextmanager
+def offload_checkpoint_input(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Iterator[None]:
+    """Store the first positional input of a non-reentrant checkpoint on CPU."""
+    first = args[0] if args else None
+    if (
+        type(first) is not torch.Tensor
+        or first.layout != torch.strided
+        or first.device.type in {"cpu", "meta"}
+        or not torch.is_grad_enabled()
+        # Copying a non-dense slice can change its strides during recomputation.
+        or first.storage_offset() != 0
+        or not torch.ops.aten.is_non_overlapping_and_dense.default(first)
+        or any(
+            isinstance(value, torch.Tensor) and torch._C._is_alias_of(first, value)
+            for value in tree_leaves((args[1:], kwargs))
+        )
+    ):
+        yield
+        return
+
+    # Checkpoint saves positional inputs before installing its own hooks.
+    # Avoid retaining the device activation for the lifetime of the saved hook.
+    input_id = id(first)
+
+    def pack(tensor: torch.Tensor) -> _SavedCheckpointInput:
+        if id(tensor) == input_id:
+            host = tensor.detach().to(device="cpu")
+            source = tensor if tensor._base is None else tensor._base
+            return _SavedCheckpointInput(host, tensor._version, tensor.device, ref(source))
+        return _SavedCheckpointInput(tensor.detach(), tensor._version, tensor.device, None)
+
+    def unpack(saved: _SavedCheckpointInput) -> torch.Tensor:
+        # Custom hooks bypass autograd's version check. A live source
+        # retains its version counter. Otherwise the host copy is a snapshot.
+        original = saved.value if saved.source is None else saved.source()
+        if original is not None and original._version != saved.version:
+            raise RuntimeError("A checkpoint input was modified in place after forward.")
+        return saved.value if saved.source is None else saved.value.to(saved.device)
+
+    with saved_tensors_hooks(pack, unpack):
+        yield
 
 
 @contextmanager
