@@ -232,6 +232,20 @@ class NpuSparseFlashMla(OpImpl):
     def available(self) -> bool:
         return _has_required_cann_ops()
 
+    @staticmethod
+    def validate_packed_layout(
+        *, dtype: torch.dtype, head_dim: int, window: int, heads: int, ratios: list[int], topk: int,
+    ) -> None:
+        """Validate the packed sliding-window and sparse CSA training layout."""
+        if dtype != torch.bfloat16:
+            raise ValueError("CANN sparse MLA requires BF16.")
+        if head_dim != 512 or window != 128:
+            raise ValueError("CANN sparse MLA requires head_dim=512 and sliding_window=128.")
+        if heads not in (1, 2, 4, 8, 16, 32, 64, 128):
+            raise ValueError("CANN sparse MLA received an unsupported query head count.")
+        if set(ratios) - {0, 1, 2, 4} or topk > 8192:
+            raise ValueError("CANN sparse CSA requires ratios 0, 1, 2, or 4 and top-k at most 8192.")
+
     def __call__(
         self,
         query: torch.Tensor,

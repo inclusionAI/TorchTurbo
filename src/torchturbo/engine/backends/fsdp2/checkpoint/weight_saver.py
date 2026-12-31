@@ -4,6 +4,7 @@ import math
 import os
 import shutil
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -38,19 +39,25 @@ _MTP_LAYER_COUNT_PATHS = (
 )
 
 
-def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> None:
+def _sync_mtp_layer_count(
+    config_path: Path,
+    runtime_config: dict[str, Any],
+    *,
+    sync_mtp_fields: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
     """Record the trained MTP layer count in a copied source ``config.json``.
 
     Training with MTP disabled strips the MTP layers, so the export holds no
-    MTP weights and its config must not declare any. Every other field keeps
-    its source value, and the file stays byte-identical when the MTP layer
-    counts it declares match the runtime config.
+    MTP weights and its config must not declare any.
+    A matching MTP layer count leaves the file unchanged.
 
     Args:
         config_path: ``config.json`` copied from the source model.
         runtime_config: ``to_dict()`` of the model config used for training.
             It serializes the MTP layer count at the same locations as the
             source file.
+        sync_mtp_fields: Optional config hook to update related fields in
+            the source section before its MTP layer count changes.
     """
     with open(config_path) as config_file:
         data = json.load(config_file)
@@ -64,6 +71,8 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
         if key not in source_section or key not in runtime_section:
             continue
         if source_section[key] != runtime_section[key]:
+            if sync_mtp_fields is not None:
+                sync_mtp_fields(source_section)
             source_section[key] = runtime_section[key]
             changed = True
     if changed:
@@ -523,7 +532,11 @@ class ShardedParamManager:
                 self.processing_class.save_pretrained(save_path)
             # The export keeps the source config; other training-time
             # changes such as use_cache are not written back.
-            _sync_mtp_layer_count(save_path / CONFIG_NAME, self.model.config.to_dict())
+            config = self.model.config
+            _sync_mtp_layer_count(
+                save_path / CONFIG_NAME, config.to_dict(),
+                sync_mtp_fields=getattr(config, "sync_mtp_export_fields", None),
+            )
             # All shard writers have finished, including atomic renames. Sync
             # config/tokenizer files before publishing the index.
             for directory, _, files in os.walk(save_path):
