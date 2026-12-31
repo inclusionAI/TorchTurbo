@@ -407,6 +407,70 @@ rerun passed on its first restart. NCCL warned about process-group
 cleanup on exit. This tests recovery and finite updates, without a
 bitwise comparison to uninterrupted training.
 
+### CPU affinity control at sequence length 4096
+
+The [six runs](4096-numa.csv) used native prefetch and chunk 256 in
+both arms, with the same pageable offload, two GPUs on separate NUMA
+nodes, four OMP/MKL threads per rank, P2P disabled and 0.48 allocator
+limit as above. Only CPU affinity changed. Order was ABBAAB, with
+A = base (inherited) and B = opt (CPUs local to the rank's GPU).
+Steps 21-70 processed 398,539 effective tokens per run. Per-rank input
+digests and packed lengths matched. The current reducer reproduced the
+rates from the saved rank records. The training runs used the original
+experimental checkout and a fixed CPU list checked against each PCI node.
+
+| Rank affinity | Effective tokens/s by run | Median | Median step (s) | Est. MFU |
+| --- | --- | ---: | ---: | ---: |
+| Inherited | 180.75, 188.84, 148.23 | 180.75 | 43.05 | 0.3992% |
+| GPU-local | 192.72, 192.71, 197.36 | 192.72 | 41.26 | 0.4256% |
+
+Median throughput increased 6.62% and estimated MFU rose 0.0264
+percentage points on this host. Allocated peak fell only 0.0374%.
+This comparison alone misses the memory target. Do not add these
+changes to the prefetch/chunk comparison. The inherited runs varied
+substantially. All 70 updates had finite loss and gradient norm, but
+trajectories varied (maximum relative differences vs base1 across all
+runs were 0.41% and 10.11% respectively, rounded up).
+
+To reproduce the placement on Linux, save the following as an executable
+`local-worker.py`. Set `CUDA_VISIBLE_DEVICES` to full GPU UUIDs in rank
+order. Set `BASE_WORKER` to the same Python executable or allocator
+wrapper in both arms. For the baseline set `PYTHON_EXEC="$BASE_WORKER"`.
+For the local arm set `PYTHON_EXEC="$PWD/local-worker.py"` before launching
+the same torchrun recipe. This helper reproduced both CPU masks and
+argument forwarding in a dry run. It only narrows the inherited CPU set.
+Check the node mapping before comparing results on another host.
+
+```python
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+rank = int(os.environ["LOCAL_RANK"])
+gpu = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[rank].strip()
+if not gpu.startswith("GPU-"):
+    raise SystemExit("Use full GPU UUIDs in CUDA_VISIBLE_DEVICES")
+bus = subprocess.check_output(
+    ["nvidia-smi", "-i", gpu, "--query-gpu=pci.bus_id", "--format=csv,noheader"],
+    text=True,
+).strip().lower()
+domain, address = bus.split(":", 1)
+pci = Path("/sys/bus/pci/devices") / f"{int(domain, 16):04x}:{address}"
+node = int((pci / "numa_node").read_text())
+if node < 0:
+    raise SystemExit("Unknown GPU NUMA node")
+local = {int(p.name[3:]) for p in Path(f"/sys/devices/system/node/node{node}").glob("cpu[0-9]*")}
+allowed = local & os.sched_getaffinity(0)
+if not allowed:
+    raise SystemExit("No permitted CPUs on GPU node")
+os.sched_setaffinity(0, allowed)
+print(f"rank={rank} node={node} cpus={sorted(allowed)}", flush=True)
+worker = os.environ["BASE_WORKER"]
+os.execvp(worker, [worker, *sys.argv[1:]])
+```
+
 ### Full checkpoint recovery at sequence length 2048
 
 Both chunk settings saved full training state at optimizer step 100 and
