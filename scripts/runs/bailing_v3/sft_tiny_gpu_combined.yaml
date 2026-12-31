@@ -1,0 +1,34 @@
+engine_config:
+  backend: fsdp2
+  mixed_precision: bf16
+  parallel_plan:
+    sp_size: 1
+    ep_size: 2
+  backend_config:
+    reshard_after_forward: true
+    prefetch_strategy: auto
+    prefetch_direction: forward_backward
+    cpu_offload:
+      enabled: true
+      mode: selective_hybrid
+      offload_ratio: 0.15
+      cpu_adam_threads: 16
+      offload_grads: true
+  ops:
+    overrides:
+      grouped_matmul: torch_grouped_mm
+      rms_norm: torch_fused_rms_norm
+  moe:
+    z_loss_coeff: 0.0000029
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
+  loss_chunk:
+    enabled: true
+    chunk_size: 1024
+  mfu:
+    enabled: true
+    card: h100
+  mtp:
+    enabled: false
+    loss_scaling_factor: 0.0
