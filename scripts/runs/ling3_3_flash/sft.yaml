@@ -1,0 +1,19 @@
+engine_config:
+  parallel_plan:
+    sp_size: 2
+    ep_size: 8
+  gbs: 32
+  freeze_policy:
+    vision_tower: true
+    multi_modal_projector: true
+  activation_checkpointing:
+    enabled: true
+    use_reentrant: false
+  loss_chunk:
+    enabled: true
+  moe:
+    aux_loss_coeff: 1.0e-6
+  mfu:
+    enabled: true
+  checkpoint:
+    lora_export_mode: merged
