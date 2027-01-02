@@ -185,6 +185,10 @@ def test_bailing_recipe_selects_only_mla_and_configured_query(q_lora_rank):
     assert all(spec.query_projection == query for spec in recipe.qk_clip_specs.values())
     assert f"model.layers.0.attention.{query}.weight" in recipe.parameter_overrides
     assert "model.layers.1.attention.q_proj.weight" in recipe.parameter_overrides
+    for suffix in ("A_log", "dt_bias"):
+        # One-dimensional parameters already fall back to AdamW without decay.
+        assert recipe.match(f"model.layers.1.attention.{suffix}") is None
+    assert recipe.match("model.layers.1.attention.b_proj.weight") == ExcludeFromMuon()
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -241,6 +245,7 @@ def _engine(monkeypatch, model, recipe, *, enabled=True):
             qk_clip=QKClipConfig() if enabled else None,
         ),
     ))
+    backend.config = engine.config
     return engine
 
 

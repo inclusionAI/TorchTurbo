@@ -349,6 +349,7 @@ def test_mtp_uses_engine_moe_runtime_inputs(model, node_group, rank: int) -> Non
     patch_forward_for_sp_input_slicing(model.get_sequence_parallel_input_slicing_spec(), **sp)
     model.on_parallelized({"sp": sp})
     engine = object.__new__(TorchTurboEngine)
+    engine.config = EngineConfig()
     engine._get_parallel_context = lambda: {"sp": sp}
 
     backbone = model.model.language_model.layers[0]

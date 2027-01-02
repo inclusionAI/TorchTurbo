@@ -18,6 +18,7 @@ from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.backends.fsdp2.config import FSDPConfig
 from torchturbo.models.qwen4_exp import ple
 from torchturbo.models.qwen4_exp.model import TurboQwen4ExpForConditionalGeneration
+from torchturbo.plugins import PluginManager
 from torchturbo.runtime.cpu import CpuRuntime
 
 from .test_model import _patch_cpu_qsa, _small_config
@@ -46,6 +47,7 @@ def cpu_engine(monkeypatch, node_group):
     _patch_cpu_qsa(monkeypatch)
     engine = object.__new__(TorchTurboEngine)
     engine.config = EngineConfig()
+    engine.plugin_manager = PluginManager()
     engine.backend = DummyBackend(engine.config, CpuRuntime())
     materializer = object.__new__(FSDP2Backend)
     materializer._device_runtime = CpuRuntime()

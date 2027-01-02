@@ -330,3 +330,15 @@ def test_duplicate_binding_warning_omits_none_config(module, tmp_path, monkeypat
     )
     module.PluginManager([plugin_file, plugin_file])
     assert warnings == [f"Ignoring duplicate --tt_plugin binding: {plugin_file}"]
+
+
+def test_dataset_plugin_stateful_stream_defaults(module):
+    plugin = module.DatasetPlugin()
+    dataset = object()
+    assert plugin.validate_training_config(None, micro_batch_size=1, max_length=128) is None
+    assert plugin.get_dataloader(dataset) is None
+    with pytest.raises(NotImplementedError):
+        plugin.save_state(dataset, "/checkpoint-1", 1)
+    with pytest.raises(NotImplementedError):
+        plugin.load_state(dataset, "/checkpoint-1")
+    assert plugin.close(dataset) is None

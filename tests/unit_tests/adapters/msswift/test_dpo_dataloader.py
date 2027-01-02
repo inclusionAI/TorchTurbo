@@ -39,6 +39,7 @@ def test_dpo_sp_sampler_preserves_preferences_and_collator(monkeypatch, drop_las
 
     trainer = object.__new__(make_turbo_dpo_trainer())
     trainer.train_dataset = dataset
+    trainer._plugin_dataloader = None
     trainer.data_collator = collate_pairs
     trainer._train_batch_size = 2
     trainer.args = SimpleNamespace(

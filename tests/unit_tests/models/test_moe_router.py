@@ -284,13 +284,13 @@ def _router_config() -> MoEConfig:
     )
 
 
-def test_local_token_counts_are_absent_during_meta_construction():
+def test_local_token_counts_reserve_no_storage_during_meta_construction():
     with torch.device("meta"):
         router = TopKRouter(_router_config())
 
-    assert not hasattr(router, "local_tokens_per_expert")
-    assert "local_tokens_per_expert" not in router._buffers
-    assert "local_tokens_per_expert" not in router._non_persistent_buffers_set
+    assert router.local_tokens_per_expert is None
+    assert "local_tokens_per_expert" in router._non_persistent_buffers_set
+    assert "local_tokens_per_expert" not in router.state_dict()
 
 
 def test_local_token_counts_are_absent_when_expert_bias_is_disabled():
@@ -299,13 +299,13 @@ def test_local_token_counts_are_absent_when_expert_bias_is_disabled():
 
     router = TopKRouter(config)
 
-    assert not hasattr(router, "local_tokens_per_expert")
+    assert router.local_tokens_per_expert is None
 
 
-def test_local_token_counts_are_lazily_initialized_and_accumulated():
+def test_local_token_counts_are_initialized_and_accumulated():
     router = TopKRouter(_router_config())
-    assert not hasattr(router, "local_tokens_per_expert")
-    assert "local_tokens_per_expert" not in router._buffers
+    assert router.local_tokens_per_expert is None
+    assert "local_tokens_per_expert" in router._non_persistent_buffers_set
 
     logits = torch.tensor(
         [

@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import torch
 
 
@@ -72,19 +74,71 @@ def z_loss_func(
     return z_loss * z_loss_coeff
 
 
+def normalize_z_loss(
+    local_z_loss: torch.Tensor,
+    *,
+    local_num_tokens: torch.Tensor,
+    total_num_tokens: torch.Tensor,
+    sp_size: int,
+) -> torch.Tensor:
+    """Convert a local routed-token mean to its global SP contribution."""
+    scale = sp_size * local_num_tokens / total_num_tokens.clamp_min(1)
+    return local_z_loss * scale
+
+
 class MoEAuxLossAutoScaler(torch.autograd.Function):
+    """Attach MoE auxiliary losses and manage their gradient scales."""
+
     loss_scale = 1.0
+    z_loss_token_scale: float | torch.Tensor | None = None
 
     @staticmethod
-    def forward(ctx, output: torch.Tensor, aux_loss: torch.Tensor):
-        ctx.save_for_backward(aux_loss)
+    def forward(
+        ctx,
+        output: torch.Tensor,
+        aux_loss: torch.Tensor,
+        scale: float | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Bind the scale to this graph before another microbatch can change it.
+        if scale is None:
+            scale = MoEAuxLossAutoScaler.loss_scale
+        ctx.save_for_backward(torch.ones_like(aux_loss) * scale)
         return output
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (aux_loss,) = ctx.saved_tensors
-        return grad_output, torch.ones_like(aux_loss) * MoEAuxLossAutoScaler.loss_scale
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+        (grad_aux_loss,) = ctx.saved_tensors
+        return grad_output, grad_aux_loss, None
 
     @classmethod
     def set_loss_scale(cls, scale: float) -> None:
         cls.loss_scale = scale
+
+    @classmethod
+    def get_loss_scale(cls) -> float:
+        return cls.loss_scale
+
+    @classmethod
+    def set_z_loss_scale(cls, scale: float | torch.Tensor | None = None) -> None:
+        """Set the supervised-token factor used by Router to scale z-loss."""
+        cls.z_loss_token_scale = scale
+
+    @classmethod
+    def get_z_loss_scale(cls) -> float | torch.Tensor | None:
+        return cls.z_loss_token_scale
+
+    @classmethod
+    @contextmanager
+    def use_scales(
+        cls,
+        loss_scale: float,
+        z_loss_token_scale: float | torch.Tensor | None,
+    ):
+        """Restore one forward graph's auxiliary-loss scales during recompute."""
+        previous = cls.loss_scale, cls.z_loss_token_scale
+        cls.loss_scale = loss_scale
+        cls.z_loss_token_scale = z_loss_token_scale
+        try:
+            yield
+        finally:
+            cls.loss_scale, cls.z_loss_token_scale = previous

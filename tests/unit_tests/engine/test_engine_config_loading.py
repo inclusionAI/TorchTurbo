@@ -189,6 +189,41 @@ def test_moe_dispatcher_file_and_cli_overrides(tmp_path):
     assert (overridden.token_dispatcher, overridden.virtual_expert_load_balance) == ("alltoall", False)
 
 
+def test_z_loss_normalization_from_yaml_and_cli(tmp_path):
+    path = _write(tmp_path, "moe.yaml", _engine_config("moe:\n  z_loss_normalization: supervised_tokens\n"))
+    args = ["--tt_config", path]
+    moe = _build_from_argv(args).moe
+    assert moe.z_loss_normalization == "supervised_tokens"
+    assert not moe.requires_supervised_token_count  # Zero coefficient.
+    overridden = _build_from_argv([*args, "--tt_moe_z_loss_normalization", "routed_tokens"])
+    assert overridden.moe.z_loss_normalization == "routed_tokens"
+    with pytest.raises(ValueError, match="moe.z_loss_normalization"):
+        EngineConfig.from_dict({"moe": {"z_loss_normalization": "unknown"}})
+
+
+def test_expert_bias_yaml_and_explicit_zero_overrides(tmp_path):
+    yaml_config = _engine_config(
+        "moe:\n  expert_bias_update_rate: 1.0e-4\n  expert_bias_zero_mean: true\n"
+    )
+    file_args = ["--tt_config", _write(tmp_path, "moe.yaml", yaml_config)]
+    moe = _build_from_argv(file_args).moe
+    assert moe.expert_bias_update_rate == 1e-4
+    assert moe.expert_bias_zero_mean is True
+
+    overridden = _build_from_argv([
+        *file_args, "--tt_moe_expert_bias_update_rate", "0",
+        "--tt_moe_expert_bias_zero_mean", "false",
+    ]).moe
+    assert overridden.expert_bias_update_rate == 0
+    assert overridden.expert_bias_zero_mean is False
+
+
+@pytest.mark.parametrize("rate", [-1e-4, float("inf"), float("nan")])
+def test_invalid_expert_bias_rate(rate):
+    with pytest.raises(ValueError, match="moe.expert_bias_update_rate"):
+        EngineConfig.from_dict({"moe": {"expert_bias_update_rate": rate}})
+
+
 def test_environment_selects_plain_flex(monkeypatch):
     monkeypatch.setenv("TORCH_TURBO_MOE_TOKEN_DISPATCHER", "flex")
     moe = _build_from_argv([]).moe

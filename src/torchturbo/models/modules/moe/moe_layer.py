@@ -26,6 +26,8 @@ from .token_dispatcher import (
 
 @dataclass
 class MoERuntimeInputs:
+    """MoE inputs captured with each forward for activation recomputation."""
+
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True

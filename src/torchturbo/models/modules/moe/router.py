@@ -17,6 +17,7 @@ from .moe_utils import (
     MoEAuxLossAutoScaler,
     compute_routing_scores_for_aux_loss,
     mask_padding_tokens,
+    normalize_z_loss,
     z_loss_func,
 )
 from .utils import topk_softmax_with_capacity
@@ -129,8 +130,10 @@ class TopKRouter(Router):
                 "expert_bias",
                 torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
             )
+            self.register_buffer("local_tokens_per_expert", None, persistent=False)
         else:
             self.expert_bias = None
+            self.local_tokens_per_expert = None
 
         if self.use_hash_routing:
             self.register_buffer(
@@ -150,16 +153,10 @@ class TopKRouter(Router):
             and self.config.vocab_size > 0
         )
 
-    def _maintain_float32_expert_bias(self):
-        """
-        Maintain the expert bias in float32.
-
-        When using bf16/fp16, the expert bias gets converted to lower precision in Float16Module.
-        We keep it in float32 to avoid routing errors when updating the expert_bias.
-        """
-        if hasattr(self, "expert_bias") and self.expert_bias is not None:
-            if self.expert_bias.dtype != torch.float32:
-                self.expert_bias.data = self.expert_bias.data.to(torch.float32)
+    def _maintain_float32_expert_bias(self) -> None:
+        """Keep the small feedback updates in float32 under mixed precision."""
+        if self.expert_bias is not None and self.expert_bias.dtype != torch.float32:
+            self.expert_bias.data = self.expert_bias.data.to(torch.float32)
 
     def _token_aux_loss(
         self,
@@ -258,16 +255,23 @@ class TopKRouter(Router):
             z_loss_coeff,
             padding_mask=padding_mask,
         )
-        # Convert the local mean to the global SP/FSDP-normalized contribution.
-        global_token_denominator = torch.clamp(total_num_tokens, min=1)
-        local_to_global_scale = sp_size * local_num_tokens / global_token_denominator
-        z_loss = local_z_loss * local_to_global_scale
+        z_metric = normalize_z_loss(
+            local_z_loss,
+            local_num_tokens=local_num_tokens,
+            total_num_tokens=total_num_tokens,
+            sp_size=sp_size,
+        )
+        z_loss_token_scale = MoEAuxLossAutoScaler.get_z_loss_scale()
+        if z_loss_token_scale is None:
+            backward_scale = MoEAuxLossAutoScaler.get_loss_scale()
+        else:
+            backward_scale = total_num_tokens * z_loss_token_scale
         self._metrics = {
             **(self._metrics or {}),
-            "z_loss": (z_loss / z_loss_coeff).detach(),
-            "z_loss_scaled": z_loss.detach(),
+            "z_loss": (z_metric / z_loss_coeff).detach(),
+            "z_loss_scaled": z_metric.detach(),
         }
-        return MoEAuxLossAutoScaler.apply(logits, z_loss)
+        return MoEAuxLossAutoScaler.apply(logits, z_metric, backward_scale)
 
     def pop_metrics(self) -> dict[str, torch.Tensor]:
         metrics = self._metrics or {}
@@ -338,10 +342,11 @@ class TopKRouter(Router):
                 probs, aux_scores, aux_routing_map,
             )
 
-        # Count each training forward once. Evaluation and the reentrant first
-        # pass run without grad; non-reentrant recomputation disables counting.
+        # Reentrant checkpointing counts only the grad-enabled replay.
+        # Non-reentrant replay disables accumulation in the runtime inputs.
         if (
-            self.enable_expert_bias
+            self.training
+            and self.enable_expert_bias
             and accumulate_tokens_per_expert
             and torch.is_grad_enabled()
         ):
@@ -350,12 +355,8 @@ class TopKRouter(Router):
                 tokens_per_expert = expert_indices.new_zeros(self.num_experts).scatter_add_(
                     0, expert_indices.flatten(), valid_routes.flatten(),
                 ).float()
-                if not hasattr(self, "local_tokens_per_expert"):
-                    self.register_buffer(
-                        "local_tokens_per_expert",
-                        torch.zeros_like(tokens_per_expert),
-                        persistent=False,
-                    )
+                if self.local_tokens_per_expert is None:
+                    self.local_tokens_per_expert = torch.zeros_like(tokens_per_expert)
                 self.local_tokens_per_expert.add_(tokens_per_expert)
 
         return probs, routing_map, expert_indices
@@ -374,7 +375,6 @@ class TopKRouter(Router):
             Routing probabilities, routing map, selected expert IDs, and router logits.
         """
         self._maintain_float32_expert_bias()
-
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(

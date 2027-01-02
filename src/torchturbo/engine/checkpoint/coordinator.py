@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ...models.weight_converter import BaseWeightConverter
     from ..backends.base import BaseCheckpointManager
     from ..config import EngineConfig
+    from ...dataset.plugins import DatasetPlugin
 
 logger = get_logger(__name__)
 
@@ -45,9 +46,34 @@ class CheckpointCoordinator:
         self._config = config
         self._manager = manager
         self._parallel_context = parallel_context
+        self._dataset_state: tuple[DatasetPlugin, Any] | None = None
         self._weight_converters: weakref.WeakKeyDictionary[
             nn.Module, tuple[str, BaseWeightConverter]
         ] = weakref.WeakKeyDictionary()
+
+    def register_dataset_state(self, plugin: DatasetPlugin, dataset: Any) -> None:
+        """Attach the stateful dataset used by the training loop.
+
+        Registration is adapter-driven; the engine and coordinator do not
+        depend on a training framework or construct dataset plugins themselves.
+        """
+        if self._dataset_state is not None:
+            registered_plugin, registered_dataset = self._dataset_state
+            if registered_plugin is not plugin or registered_dataset is not dataset:
+                raise ValueError("A stateful dataset is already registered for this engine")
+        self._dataset_state = (plugin, dataset)
+
+    def save_dataset_state(self, checkpoint_dir: str, global_step: int) -> None:
+        """Save the registered stream as part of a training checkpoint."""
+        if self._dataset_state is not None:
+            plugin, dataset = self._dataset_state
+            plugin.save_state(dataset, checkpoint_dir, global_step)
+
+    def load_dataset_state(self, checkpoint_dir: str) -> None:
+        """Restore the registered stream before its first read after resume."""
+        if self._dataset_state is not None:
+            plugin, dataset = self._dataset_state
+            plugin.load_state(dataset, checkpoint_dir)
 
     def load_pretrained(self, model: nn.Module, model_path: str) -> None:
         """Load source HF weights into a model prepared on meta."""
@@ -166,6 +192,7 @@ class CheckpointCoordinator:
                 model, component_dir,
                 weight_converter=self._weight_converter(model, source_path),
             )
+        self.load_dataset_state(checkpoint_dir)
 
     def save_optimizer_and_scheduler(
         self,
@@ -173,8 +200,10 @@ class CheckpointCoordinator:
         optimizer: Optimizer,
         lr_scheduler: LRScheduler | None,
         output_dir: str,
+        *,
+        global_step: int | None = None,
     ) -> None:
-        """Save optimizer and scheduler state."""
+        """Save optimizer, scheduler, and registered dataset state."""
         collective_check(self._manager.validate_optimizer_checkpoint)
         rank_zero_call(lambda: self._reset_optimizer_checkpoint(output_dir))
         self._manager.save_optimizer(
@@ -184,6 +213,10 @@ class CheckpointCoordinator:
             rank_zero_call(
                 lambda: layout.save_scheduler(lr_scheduler.state_dict(), output_dir)
             )
+        if self._dataset_state is not None:
+            if global_step is None:
+                raise ValueError("global_step is required for dataset state checkpoints")
+            self.save_dataset_state(output_dir, global_step)
 
     def load_optimizer_and_scheduler(
         self,

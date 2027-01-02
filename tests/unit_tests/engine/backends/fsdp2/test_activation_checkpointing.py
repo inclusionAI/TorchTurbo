@@ -20,6 +20,7 @@ from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.peft.lora import GroupedMLPLoRA
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
+from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
@@ -101,8 +102,8 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         activation_func=torch.nn.functional.silu, moe_router_dtype="fp32",
         moe_router_topk=1 if on_input else 2,
         moe_router_score_function="sigmoid", moe_apply_probs_on_input=on_input,
-        moe_aux_loss_coeff=0.2, moe_z_loss_coeff=0.3,
         moe_router_enable_expert_bias=True,
+        moe_aux_loss_coeff=0.2, moe_z_loss_coeff=0.3,
     )
     candidate = MoELayer(config, dist.group.WORLD)
     reference = MoELayer(config, dist.group.WORLD)
@@ -160,6 +161,11 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
                 y.float().square().sum().backward()
         else:
             sum(y.float().square().sum() for y in expected).backward()
+        # Replaying a checkpointed layer must count each valid token once.
+        torch.testing.assert_close(
+            candidate.router.local_tokens_per_expert,
+            reference.router.local_tokens_per_expert,
+        )
         for output, ref_output in zip(outputs, expected, strict=True):
             torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
         for x, ref_x in zip(inputs, ref_inputs, strict=True):
@@ -194,6 +200,47 @@ def test_fsdp_mixed_precision_keeps_regular_input_casting(cpu_mesh):
     )
     output = model(torch.ones(2, 8, dtype=torch.float32))
     assert output.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_z_loss_recompute_uses_each_forwards_supervised_count(
+    cpu_mesh, cpu_ops, use_reentrant, monkeypatch
+):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
+    torch.manual_seed(127)
+    layer = MoELayer(
+        MoEConfig(
+            hidden_size=4, moe_ffn_hidden_size=4, num_moe_experts=2,
+            gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+            moe_z_loss_coeff=0.1,
+        ),
+        dist.group.WORLD,
+    )
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.normal_(std=0.1)
+    reference = layer.router.weight.detach().clone().requires_grad_()
+    FSDP2Backend._apply_activation_checkpointing(
+        mixed_precision_backend(use_reentrant), layer,
+        SimpleNamespace(modules={"": FSDPPlanSpec(activation_checkpoint=True)}),
+    )
+    fully_shard(layer, mesh=cpu_mesh)
+
+    outputs = []
+    for count in (2, 7):
+        MoEAuxLossAutoScaler.set_z_loss_scale(1.0 / torch.tensor(count))
+        layer.set_runtime_inputs(MoERuntimeInputs())
+        x = torch.randn(1, 3, 4, requires_grad=True)
+        outputs.append(layer(x)[0])
+        logits = x.detach() @ reference.T
+        (0.1 * logits.logsumexp(-1).square().sum() / count).backward()
+
+    # A later forward can switch back to the default before these graphs replay.
+    MoEAuxLossAutoScaler.set_z_loss_scale()
+    layer.set_runtime_inputs(MoERuntimeInputs())
+    sum(output.sum() * 0 for output in outputs).backward()
+    torch.testing.assert_close(layer.router.weight.grad.to_local(), reference.grad)
+    assert MoEAuxLossAutoScaler.get_z_loss_scale() is None
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])

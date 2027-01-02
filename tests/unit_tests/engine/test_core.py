@@ -177,10 +177,7 @@ class DummyBackend(BaseBackend):
     def create_checkpoint_manager(self):
         return self._checkpoint
 
-    def prepare_optimizer(
-        self,
-        plan,
-    ):
+    def prepare_optimizer(self, plan):
         name = plan.optimizer_name
         groups = [
             group.get_optimizer_param_group()
@@ -756,6 +753,65 @@ class TestEngineSetup:
         ):
             engine.prepare_optimizer()
 
+    @pytest.mark.parametrize("groups", [(), ("nlp_sft",)])
+    def test_dataset_name_alone_keeps_ordinary_loss_reporting(self, dummy_engine, groups):
+        engine = dummy_engine
+        engine.metric_tracker.set_loss_groups(groups)
+
+        def compute_loss(model, inputs, return_outputs=False, **kwargs):
+            assert "dataset_name" not in inputs
+            assert "collect_loss_stats" not in kwargs
+            assert return_outputs
+            return torch.tensor(6.5), SimpleNamespace(
+                main_loss=torch.tensor(2.0), mtp_loss=[torch.tensor(3.0)]
+            )
+
+        engine.backend.compute_loss = compute_loss
+        engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="nlp_sft"),
+            return_outputs=True,
+        )
+        engine.finish_step()
+        logs = {"loss": 6.5}
+        engine.report_metrics(logs, lambda value: value.reshape(1))
+        assert logs == {
+            "loss": 6.5, "mtp_loss/main": 2.0, "mtp_loss/0": 3.0, "mtp_loss/avg": 3.0,
+        }
+
+    def test_grouped_loss_metadata_stays_out_of_model_inputs(self, dummy_engine):
+        engine = dummy_engine
+        engine.metric_tracker.set_loss_groups(("new_sft_data", "nlp_sft"))
+
+        def compute_loss(model, inputs, return_outputs=False, **kwargs):
+            assert "dataset_name" not in inputs
+            assert kwargs["collect_loss_stats"] is True
+            outputs = SimpleNamespace(
+                main_loss=torch.tensor(2.0), mtp_loss=[torch.tensor(3.0)],
+                mtp_loss_scaled=torch.tensor(0.3), loss_stats=torch.tensor([20.0, 4.0]),
+            )
+            return torch.tensor(6.5), outputs
+
+        engine.backend.compute_loss = compute_loss
+        loss = engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="new_sft_data"),
+            gradient_accumulation_steps=2,
+        )
+        assert loss.item() == 6.5
+        assert "mtp_loss/main" not in engine.metric_tracker.totals
+        engine.compute_loss(
+            PackedLossModel(), _minimal_packed_inputs(dataset_name="nlp_sft"),
+            return_outputs=True, gradient_accumulation_steps=2,
+        )
+        assert "mtp_loss/main" not in engine.metric_tracker.totals
+        engine.finish_step()
+        logs = {"loss": 6.5}
+        engine.report_metrics(logs, lambda value: value.reshape(1))
+        assert logs["loss"] == 6.5
+        assert logs["mtp_loss/main"] == 5.0
+        assert logs["loss_token_mean/new_sft_data"] == 5.0
+        assert logs["loss_pack_mean/nlp_sft"] == 5.0
+        assert "loss_total" not in logs
+
     def test_compute_loss_defers_eval_metrics_until_explicit_collect(
         self, dummy_engine
     ):
@@ -789,7 +845,8 @@ class TestEngineSetup:
         engine.report_metrics(logs, lambda value: value.reshape(1))
         assert logs == {"test_metric": 2.0}
 
-    def test_compute_loss_sets_moe_runtime_inputs(self):
+    def test_compute_loss_sets_moe_runtime_inputs(self, monkeypatch):
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
         calls = []
 
         class RuntimeMoELayer(BaseMoELayer):
@@ -838,7 +895,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel()
         padding_mask = torch.tensor([[False, True]])
         prepared_padding_mask = torch.tensor([[False, True, True]])
@@ -846,7 +903,26 @@ class TestEngineSetup:
         engine.compute_loss(model, _minimal_packed_inputs(padding_mask=padding_mask))
 
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
+
+        engine.config.moe.z_loss_normalization = "supervised_tokens"
+        engine.compute_loss(model, _minimal_packed_inputs())  # Zero coefficient.
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
+        engine.config.moe.z_loss_coeff = 0.1
+        with pytest.raises(ValueError, match="num_items_in_batch"):
+            engine.compute_loss(model, _minimal_packed_inputs())
+        monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 1.0)
+        with pytest.raises(ValueError, match="no supervised tokens"):
+            engine.compute_loss(model, _minimal_packed_inputs(), num_items_in_batch=torch.tensor(0))
+        engine.compute_loss(
+            model, _minimal_packed_inputs(), num_items_in_batch=8, gradient_accumulation_steps=2,
+        )
+        assert MoEAuxLossAutoScaler.z_loss_token_scale == 1.0 / 8
+        assert MoEAuxLossAutoScaler.loss_scale == 0.5
+        engine.compute_loss(model.eval(), _minimal_packed_inputs())
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
 
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
@@ -914,7 +990,7 @@ class TestEngineSetup:
         engine = object.__new__(TorchTurboEngine)
         engine.backend = RuntimeBackend()
         engine.metric_tracker = engine_core.MetricTracker()
-        engine.config = SimpleNamespace(mfu=SimpleNamespace(enabled=False))
+        engine.config = EngineConfig()
         model = RuntimeModel().train(training)
 
         engine.compute_loss(
@@ -975,6 +1051,49 @@ class TestEngineSetup:
         assert calls[0][0] == (2, 1)
         assert engine.model.weight.grad is not None
         assert torch.isfinite(engine.model.weight.grad)
+
+    def test_forward_backward_batch_accumulates_expert_counts_across_calls(self, dummy_engine):
+        from torchturbo.models.modules.moe.moe_config import MoEConfig
+        from torchturbo.models.modules.moe.router import TopKRouter
+
+        class RoutedModel(TurboModel, nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.router = TopKRouter(MoEConfig(
+                    hidden_size=2, num_moe_experts=2, moe_router_topk=1,
+                    moe_router_score_function="sigmoid", moe_router_enable_expert_bias=True,
+                ))
+
+            def forward(self, input_ids):
+                logits = torch.nn.functional.one_hot(input_ids, 2).float().requires_grad_()
+                probs, _, _ = self.router.routing(logits)
+                return SimpleNamespace(logits=probs.unsqueeze(0))
+
+        engine = dummy_engine
+        engine.config.moe.expert_bias_update_rate = 1e-4
+        engine.model = RoutedModel()
+        engine.get_dp_info = lambda: {"dp_size": 1, "dp_group": None}
+
+        def run(ids, forward_only=False):
+            engine.forward_backward_batch(
+                [{"orig_mb": {}, "padded_mb": {"input_ids": torch.tensor([ids])}}],
+                process_fn=lambda logits, *_: logits.sum(),
+                loss_fn=None,
+                loss_weight_fn=lambda _: torch.tensor(1.0),
+                forward_only=forward_only,
+            )
+
+        router = engine.model.router
+        run([0, 0])
+        with torch.no_grad():
+            run([1, 1], forward_only=True)
+        run([1])
+        assert not router.expert_bias.any()
+        torch.testing.assert_close(router.local_tokens_per_expert, torch.tensor([2., 1.]))
+
+        engine.finalize_model_grads()
+        torch.testing.assert_close(router.expert_bias, torch.tensor([-1e-4, 1e-4]))
+        assert not router.local_tokens_per_expert.any()
 
     def test_forward_backward_batch_forward_only_skips_backward(self):
         engine = object.__new__(TorchTurboEngine)
@@ -1618,3 +1737,22 @@ def test_checkpoint_loads_and_optimizer_state_delegate_to_the_backend(dummy_engi
         ("save_optimizer_and_scheduler", optimizer, scheduler, "/out/checkpoint-1"),
         ("load_optimizer_and_scheduler", optimizer, scheduler, "/out/checkpoint-1"),
     ]
+
+
+def test_dataset_state_uses_checkpoint_coordinator(dummy_engine):
+    coordinator = Mock()
+    dummy_engine._checkpoint = coordinator
+    plugin = Mock()
+    dataset = object()
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    dummy_engine.register_dataset_state(plugin, dataset)
+    dummy_engine.save_optimizer_and_scheduler(
+        model, optimizer, None, "/out/checkpoint-7", global_step=7
+    )
+
+    coordinator.register_dataset_state.assert_called_once_with(plugin, dataset)
+    coordinator.save_optimizer_and_scheduler.assert_called_once_with(
+        model, optimizer, None, "/out/checkpoint-7", global_step=7
+    )

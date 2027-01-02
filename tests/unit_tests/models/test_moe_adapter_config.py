@@ -39,6 +39,7 @@ def _adapter_cases():
         hidden_size=4, moe_intermediate_size=4, num_experts=4,
         n_routed_experts=4, num_experts_per_tok=2, n_group=1, topk_group=1,
         routed_scaling_factor=1.0, scoring_func="sigmoid", router_dtype="fp32",
+        moe_router_enable_expert_bias=True,
         norm_topk_prob=True,
         torch_dtype=torch.float32,
     )

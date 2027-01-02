@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torchturbo.models.modules.lm_head import LMHead
 from torchturbo.models.modules.loss import (
     chunk_loss,
+    compute_supervised_token_normalizer,
     logits_loss,
 )
 from torchturbo.ops import get_or_create_ops
@@ -25,6 +26,18 @@ def _process_ops(monkeypatch):
     monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
     get_or_create_ops(device_runtime=CpuRuntime())
     yield
+
+
+@pytest.mark.parametrize("count", [208, torch.tensor(208)])
+def test_supervised_token_normalizer_removes_sp_replicas(monkeypatch, count):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    # Two SP ranks duplicate each row across four data-parallel replicas.
+    assert compute_supervised_token_normalizer(count, sp_size=2) == 26
+
+
+def test_supervised_token_normalizer_rejects_empty_step():
+    with pytest.raises(ValueError, match="positive"):
+        compute_supervised_token_normalizer(0, sp_size=2)
 
 
 def _make_inputs(b=2, s=6, h=4, v=7, dtype=torch.float32, seed=0):

@@ -129,11 +129,12 @@ def test_aux_loss_autoscaler_adds_scaled_gradient():
 
     MoEAuxLossAutoScaler.set_loss_scale(0.25)
     attached = MoEAuxLossAutoScaler.apply(main_loss, aux_loss)
+    # A later microbatch must not overwrite this graph's gradient scale.
+    MoEAuxLossAutoScaler.set_loss_scale(1.0)
     attached.backward()
 
     torch.testing.assert_close(attached, main_loss)
     torch.testing.assert_close(logits.grad, expected_grad)
-    MoEAuxLossAutoScaler.set_loss_scale(1.0)
 
 
 def test_token_aux_loss_ignores_padding_tokens():
@@ -428,6 +429,80 @@ def test_sp_z_loss_matches_global_valid_token_mean(tmp_path):
     )
 
 
+def _run_supervised_tokens_step(rank: int, init_file: str) -> None:
+    """Compare DP=2, SP=2, GA=2 against one unsharded supervised-token sum."""
+    from torchturbo.engine import EngineConfig, TorchTurboEngine
+    from torchturbo.models.base import TurboModel
+    from torchturbo.models.modules.moe.moe_layer import MoELayer
+    from torchturbo.ops import OpPolicy, get_or_create_ops
+    from torchturbo.runtime.cpu import CpuRuntime
+
+    class Model(TurboModel, torch.nn.Module):
+        pass
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=4)
+    try:
+        get_or_create_ops(device_runtime=CpuRuntime(), default_policy=OpPolicy.NATIVE)
+        dp_rank, sp_rank = divmod(rank, 2)
+        group = [dist.new_group([0, 1]), dist.new_group([2, 3])][dp_rank]
+        sp = {"sp_size": 2, "sp_group": group, "sp_rank": sp_rank}
+        engine = object.__new__(TorchTurboEngine)
+        engine.config = EngineConfig.from_dict({
+            "moe": {"z_loss_coeff": 0.1, "z_loss_normalization": "supervised_tokens"},
+        })
+        engine.backend = SimpleNamespace(get_parallel_context=lambda: {"sp": sp})
+        model = Model()
+        model.layer = MoELayer(
+            _router_config(
+                moe_z_loss_coeff=0.1, moe_aux_loss_coeff=0.0, expert_model_parallel_size=2,
+                moe_ffn_hidden_size=4, gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+            ),
+            ep_group=group, sp_group=group,
+        )
+        torch.manual_seed(317)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.normal_(std=0.2)
+        weight = model.layer.router.weight
+        hidden = torch.randn(2, 2, 6, 3)
+        lengths = torch.tensor([[6, 2], [5, 3]])
+        valid = torch.arange(6) < lengths.unsqueeze(-1)
+        # DP replica zero has no supervised labels, but all its valid tokens route.
+        count = torch.tensor([0, 5])[dp_rank].clone()
+        dist.all_reduce(count)
+        for step in range(2):
+            inputs = {
+                "input_ids": torch.arange(6).unsqueeze(0),
+                "cu_seq_lens_q": torch.tensor([0, lengths[dp_rank, step]]),
+            }
+            engine._prepare_moe_runtime(model, inputs, 2, num_items_in_batch=count)
+            row = hidden[dp_rank, step]
+            runtime = model.layer._runtime_inputs
+            probs, _, _, _ = model.layer.router(
+                row.chunk(2)[sp_rank].unsqueeze(0),
+                padding_mask=runtime.padding_mask,
+                accumulate_tokens_per_expert=runtime.accumulate_tokens_per_expert,
+            )
+            (probs.sum() * 0).backward()
+            metrics = model.layer.router.pop_metrics()
+            reported = metrics["z_loss"].clone()
+            dist.all_reduce(reported, group=group)
+            logits = row[valid[dp_rank, step]] @ weight.detach().T
+            torch.testing.assert_close(reported / 2, logits.logsumexp(-1).square().mean())
+            torch.testing.assert_close(metrics["z_loss_scaled"], metrics["z_loss"] * 0.1)
+        dist.all_reduce(weight.grad)
+        reference = weight.detach().clone().requires_grad_()
+        logits = hidden[valid] @ reference.T
+        (0.1 * logits.logsumexp(-1).square().sum() / 5).backward()
+        torch.testing.assert_close(weight.grad / 4, reference.grad)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_z_loss_uses_supervised_tokens_across_dp_sp_and_accumulation(tmp_path):
+    mp.spawn(_run_supervised_tokens_step, args=(str(tmp_path / "supervised_tokens"),), nprocs=4)
+
+
 def _run_sp_moe_runtime_inputs_test(
     rank: int, world_size: int, init_file: str
 ) -> None:
@@ -697,7 +772,8 @@ def test_router_z_loss_does_not_change_forward_routing():
     torch.testing.assert_close(z_routing_map, plain_routing_map)
 
 
-def test_z_loss_autoscaler_adds_scaled_gradient():
+def test_z_loss_autoscaler_adds_scaled_gradient(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
     logits = torch.randn(5, 4, requires_grad=True)
     main_loss = logits.square().mean()
     z_loss = z_loss_func(logits, 0.1)
@@ -714,6 +790,18 @@ def test_z_loss_autoscaler_adds_scaled_gradient():
     MoEAuxLossAutoScaler.set_loss_scale(1.0)
 
 
+def test_aux_loss_autoscaler_restores_scales_for_recompute(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 0.5)
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", 0.25)
+
+    with MoEAuxLossAutoScaler.use_scales(0.125, 0.75):
+        assert MoEAuxLossAutoScaler.get_loss_scale() == 0.125
+        assert MoEAuxLossAutoScaler.get_z_loss_scale() == 0.75
+
+    assert MoEAuxLossAutoScaler.get_loss_scale() == 0.5
+    assert MoEAuxLossAutoScaler.get_z_loss_scale() == 0.25
+
+
 def test_z_loss_disabled_when_coeff_zero():
     router = TopKRouter(
         _router_config(
@@ -727,6 +815,25 @@ def test_z_loss_disabled_when_coeff_zero():
 
     assert out is logits
     assert router.pop_metrics() == {}
+
+
+def test_supervised_tokens_only_rescale_z_gradient(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 0.5)
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
+    router = TopKRouter(_router_config(moe_z_loss_coeff=0.1, moe_aux_loss_coeff=0.2))
+    logits = torch.randn(1, 4, 4, requires_grad=True)
+    default = router.routing(logits)[0]
+    metrics = router.pop_metrics()
+    MoEAuxLossAutoScaler.set_z_loss_scale(1.0 / 4)
+    scaled = router.routing(logits)[0]
+    torch.testing.assert_close(default, scaled)
+    torch.testing.assert_close(metrics, router.pop_metrics())
+    # The supervised denominator replaces the 1/GA scale for z-loss only.
+    expected = default.square().sum() + z_loss_func(logits.reshape(-1, 4), 0.1) * 0.5
+    torch.testing.assert_close(
+        torch.autograd.grad(scaled.square().sum(), logits)[0],
+        torch.autograd.grad(expected, logits)[0],
+    )
 
 
 def test_z_loss_tracker_reports_both_losses():

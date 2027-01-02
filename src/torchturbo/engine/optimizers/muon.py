@@ -438,6 +438,7 @@ class MuonPlan(OptimizerPlan):
         recipe: MuonRecipe,
         config: MuonOptimizerConfig,
         model_fqn_map: ModelFQNMap | None = None,
+        parameter_lrs: Mapping[str, float] | None = None,
     ) -> None:
         self._validate(model, recipe, config)
         if model_fqn_map is None:
@@ -521,7 +522,7 @@ class MuonPlan(OptimizerPlan):
         self.muon_kwargs = MappingProxyType(muon_kwargs)
         self.adamw_kwargs = MappingProxyType(adamw_kwargs)
         self.overlap_comm_compute = bool(config.overlap_comm_compute)
-        self._param_groups = self._prepare_param_groups(model)
+        self._param_groups = self._prepare_param_groups(model, parameter_lrs or {})
         self._validate_param_groups(model, self._param_groups)
         self._param_groups_by_optimizer_name = (
             self._group_param_groups_by_optimizer_name(self._param_groups)
@@ -640,38 +641,27 @@ class MuonPlan(OptimizerPlan):
     def _prepare_param_groups(
         self,
         model: nn.Module,
+        parameter_lrs: Mapping[str, float],
     ) -> tuple[ParamGroup, ...]:
         param_groups = []
-        if self.muon_fqns:
-            param_groups.append(
-                ParamGroup(
-                    model,
-                    optimizer_name="Muon",
-                    param_names=self.muon_fqns,
-                    optimizer_kwargs=self.muon_kwargs,
+        for optimizer_name, fqns, kwargs in (
+            ("Muon", self.muon_fqns, self.muon_kwargs),
+            ("AdamW", self.adamw_no_decay_fqns, {**self.adamw_kwargs, "weight_decay": 0.0}),
+            ("AdamW", self.adamw_decay_fqns, self.adamw_kwargs),
+        ):
+            groups: dict[float, list[str]] = {}
+            for fqn in fqns:
+                lr = parameter_lrs.get(fqn, kwargs["lr"])
+                groups.setdefault(lr, []).append(fqn)
+            for lr, names in groups.items():
+                param_groups.append(
+                    ParamGroup(
+                        model,
+                        optimizer_name=optimizer_name,
+                        param_names=names,
+                        optimizer_kwargs={**kwargs, "lr": lr},
+                    )
                 )
-            )
-        if self.adamw_no_decay_fqns:
-            param_groups.append(
-                ParamGroup(
-                    model,
-                    optimizer_name="AdamW",
-                    param_names=self.adamw_no_decay_fqns,
-                    optimizer_kwargs={
-                        **self.adamw_kwargs,
-                        "weight_decay": 0.0,
-                    },
-                )
-            )
-        if self.adamw_decay_fqns:
-            param_groups.append(
-                ParamGroup(
-                    model,
-                    optimizer_name="AdamW",
-                    param_names=self.adamw_decay_fqns,
-                    optimizer_kwargs=self.adamw_kwargs,
-                )
-            )
         return tuple(param_groups)
 
     @staticmethod

@@ -12,7 +12,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention as flash_integration
 
 from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-from torchturbo.engine.config import LossChunkConfig, MTPConfig, ParameterGroup
+from torchturbo.engine.config import EngineConfig, ParameterGroup
 from torchturbo.models.modules.attention.interface import attention_forward
 from torchturbo.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from torchturbo.models.qwen3_5.model import TurboQwen3_5ForConditionalGeneration
@@ -83,9 +83,15 @@ def _batch():
 def _backend(chunked, scale, detach_heads=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.rank = 0
-    backend.config = SimpleNamespace(
-        loss_chunk=LossChunkConfig(enabled=chunked),
-        mtp=MTPConfig(enabled=True, detach_heads=detach_heads, loss_scaling_factor=scale),
+    backend.config = EngineConfig.from_dict(
+        {
+            "loss_chunk": {"enabled": chunked},
+            "mtp": {
+                "enabled": True,
+                "detach_heads": detach_heads,
+                "loss_scaling_factor": scale,
+            },
+        }
     )
     backend._init_mesh = lambda plan: None
     backend._shard_model = lambda model, plan: model

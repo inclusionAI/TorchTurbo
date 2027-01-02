@@ -441,10 +441,11 @@ def test_muon_optimizer_bypasses_swift_optimizer_resolution(monkeypatch):
 
         def prepare_optimizer(self, *args, **kwargs):
             assert args == ()
-            assert kwargs == {}
+            assert kwargs == {"parameter_lrs": {}}
             return optimizer
 
     trainer = object.__new__(TurboTrainerMixin)
+    trainer.args = SimpleNamespace()
     trainer.optimizer = None
     trainer.get_optimizer_cls_and_kwargs = lambda *_args: (_ for _ in ()).throw(
         AssertionError("swift optimizer resolver must not be called")
@@ -584,11 +585,11 @@ def test_checkpoint_hooks_use_engine_optimizer(monkeypatch):
         def __init__(self):
             self.optimizer = raw_optimizer
 
-        def save_optimizer_and_scheduler(self, *args):
-            calls.append(("save", args))
+        def save_optimizer_and_scheduler(self, *args, **kwargs):
+            calls.append(("save", args, kwargs))
 
         def load_optimizer_and_scheduler(self, *args):
-            calls.append(("load", args))
+            calls.append(("load", args, {}))
 
     engine = Engine()
     monkeypatch.setattr(engine_registry, "get_engine", lambda: engine)
@@ -596,14 +597,16 @@ def test_checkpoint_hooks_use_engine_optimizer(monkeypatch):
     trainer.model = object()
     trainer.optimizer = object()
     trainer.lr_scheduler = object()
+    trainer.state = SimpleNamespace(global_step=2)
 
     trainer._save_optimizer_and_scheduler("output")
     trainer._load_optimizer_and_scheduler(None)
     trainer._load_optimizer_and_scheduler("checkpoint")
 
-    assert [kind for kind, _args in calls] == ["save", "load"]
+    assert [kind for kind, _args, _kwargs in calls] == ["save", "load"]
     assert calls[0][1][1] is raw_optimizer
     assert calls[1][1][1] is raw_optimizer
+    assert calls[0][2] == {"global_step": 2}
 
 
 @pytest.mark.parametrize(
