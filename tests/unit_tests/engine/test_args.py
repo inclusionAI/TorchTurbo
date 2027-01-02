@@ -258,3 +258,12 @@ def test_parse_torchturbo_args_mtp_flag(field):
     args, remaining = parse_torchturbo_args([f"--tt_{field}", "--other"])
     assert getattr(args, field) is True
     assert remaining == ["--other"]
+
+
+def test_mega_moe_options_are_not_registered_as_cli_flags():
+    from torchturbo.engine.args import parse_torchturbo_args
+
+    flags = ["--tt_enable_mega_moe", "true", "--tt_moe_local_token_capacity", "256"]
+    args, remaining = parse_torchturbo_args(flags)
+    assert remaining == flags
+    assert not args.config_overrides

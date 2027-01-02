@@ -1,9 +1,7 @@
 from typing import Any
 
 from ...parallel import FSDPPlanSpec, FSDPParallelPlan
-from ..modules.moe.moe_layer import MoELayer, MoEConfig, MoESubmodules
-from ..modules.moe.module import ModuleSpec
-from ..modules.moe.experts import GroupedMLP
+from ..modules.moe.moe_layer import MoELayer, MoEConfig
 from ..modules.moe.config_converter import get_base_moe_config
 
 
@@ -12,7 +10,7 @@ def _is_moe_module(module: Any) -> bool:
 
 
 def _replace_moe_only(
-    original_module, hf_config, sp_info, ep_info, moe_submodules,
+    original_module, hf_config, sp_info, ep_info,
     engine_config, **kwargs
 ):
     if not _is_moe_module(original_module):
@@ -27,6 +25,7 @@ def _replace_moe_only(
         num_moe_experts=hf_config.n_routed_experts,
         moe_aux_loss_coeff=engine_config.moe.aux_loss_coeff,
         moe_z_loss_coeff=engine_config.moe.z_loss_coeff,
+        mega_moe=engine_config.moe.mega_moe,
         moe_token_dispatcher_type=engine_config.moe.token_dispatcher,
         moe_virtual_expert_load_balance=(
             engine_config.moe.virtual_expert_load_balance
@@ -43,7 +42,6 @@ def _replace_moe_only(
     moe_layer = MoELayer(
         config=moe_config,
         ep_group=ep_group,
-        submodules=moe_submodules,
         sp_group=sp_info["sp_group"],
     )
 
@@ -57,8 +55,6 @@ def get_parallel_plan() -> FSDPParallelPlan:
     from torch.distributed._tensor import Shard
     from ...parallel import FSDPPlacementSpec
 
-    moe_submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
-
     return FSDPParallelPlan(
         plan={
             "model.layers.*": FSDPPlanSpec(
@@ -67,10 +63,7 @@ def get_parallel_plan() -> FSDPParallelPlan:
             "model.layers.*.mlp.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
-            "model.layers.*.mlp": FSDPPlanSpec(
-                replace_module=_replace_moe_only,
-                module_kwargs={"moe_submodules": moe_submodules},
-            ),
+            "model.layers.*.mlp": FSDPPlanSpec(replace_module=_replace_moe_only),
             "model.embed_tokens": FSDPPlanSpec(
                 standalone_world_shard=True,
             ),

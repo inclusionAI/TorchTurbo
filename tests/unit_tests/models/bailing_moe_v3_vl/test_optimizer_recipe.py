@@ -88,7 +88,7 @@ def test_hybrid_muon_plan_resolves_configured_attention_and_mtp(
             assert spec.compute_placement == Owned()
 
     attention = "model.layers.0.attention"
-    assert "model.layers.0.input_layernorm.weight" in plan.adamw_decay_fqns
+    assert "model.layers.0.input_layernorm.weight" in plan.adamw_no_decay_fqns
     for projection in ("q_proj", "k_proj", "v_proj"):
         _assert_per_head(plan, model, f"{attention}.{projection}.weight", (8, 16))
     for gate in ("f", "g"):

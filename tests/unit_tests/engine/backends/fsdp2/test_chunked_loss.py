@@ -135,10 +135,13 @@ def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, 
 
     def run(model, collect):
         inputs = {"input_ids": torch.ones_like(labels), "labels": labels.clone(),
-                  "labels_shifted": shifted, "cu_seq_lens_q": boundaries}
+                  "cu_seq_lens_q": boundaries}
         if weighted:
             inputs["loss_scale"] = weights.clone()
-        return _backend(enabled=chunked, mtp=True).compute_loss(
+        backend = _backend(enabled=chunked, mtp=True)
+        if shifted:
+            backend.label_offset = 0
+        return backend.compute_loss(
             model, inputs,
             return_outputs=True, num_items_in_batch=19, collect_loss_stats=collect,
         )
@@ -464,9 +467,11 @@ def test_flattened_mtp_loss_matches_independent_rows(
 
 
 @pytest.mark.parametrize("sp_size", [1, 2, 3])
-@pytest.mark.parametrize("labels_shifted", [False, True])
-def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, sp_size, labels_shifted):
+@pytest.mark.parametrize("label_offset", [1, 0])
+def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, sp_size, label_offset):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: sp_size)
+    backend = _backend(mtp=True)
+    backend.label_offset = label_offset
     rows = [torch.tensor([10, 11, 12]), torch.tensor([20]), torch.tensor([30, 31, -100, 33, 34])]
     # Non-ignored tail labels exercise masking from cu, independently of the adapter.
     labels = torch.cat([*rows, torch.tensor([90, 91, 92])]).unsqueeze(0)
@@ -476,7 +481,7 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
 
     loss_scale = torch.arange(1, 1 + labels.shape[-1], dtype=torch.float32).unsqueeze(0)
     for rank in range(sp_size):
-        shifted_labels, normalizers, shifted_loss_scale = FSDP2Backend._prepare_loss_labels(
+        shifted_labels, normalizers, shifted_loss_scale = backend._prepare_loss_labels(
             predictions,
             labels,
             sp_size=sp_size,
@@ -485,10 +490,9 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
             num_items_in_batch=None,
             cu_seq_lens=cu,
             loss_scale=loss_scale,
-            labels_shifted=labels_shifted,
         )
         for shift, (actual, normalizer, weights) in enumerate(
-                zip(shifted_labels, normalizers, shifted_loss_scale), 0 if labels_shifted else 1):
+                zip(shifted_labels, normalizers, shifted_loss_scale), label_offset):
             expected = torch.full_like(labels, -100)
             expected_weights = torch.zeros_like(loss_scale)
             offset = 0
@@ -520,8 +524,10 @@ def test_pre_shifted_eos_matches_token_count_loss_and_gradient(monkeypatch, chun
     labels = torch.tensor([[-100, 6, 4, 6]])
     num_items = labels.ne(-100).sum()
     inputs = {"input_ids": torch.tensor([[1, 2, 3, 4]]), "labels": labels,
-              "labels_shifted": True, "cu_seq_lens_q": torch.tensor([0, 2, 4], dtype=torch.int32)}
-    loss, outputs = _backend(enabled=chunked, mtp=True).compute_loss(
+              "cu_seq_lens_q": torch.tensor([0, 2, 4], dtype=torch.int32)}
+    backend = _backend(enabled=chunked, mtp=True)
+    backend.label_offset = 0
+    loss, outputs = backend.compute_loss(
         model, inputs, num_items_in_batch=num_items, return_outputs=True, collect_loss_stats=True,
     )
     main = F.cross_entropy(reference.lm_head(reference.hidden).flatten(0, 1), labels.flatten())
@@ -549,7 +555,7 @@ def test_global_token_normalizer_quantizes_to_sp_multiple(monkeypatch, count):
         importlib.import_module("torchturbo.engine.backends.fsdp2.backend"),
         "slice_input_tensor", lambda tensor, **kwargs: tensor.chunk(16, dim=1)[0],
     )
-    _, normalizers, _ = FSDP2Backend._prepare_loss_labels(
+    _, normalizers, _ = _backend()._prepare_loss_labels(
         [torch.empty(1, 8, 1)], torch.zeros(1, 128, dtype=torch.long),
         sp_size=16, sp_group=None, sp_rank=0, num_items_in_batch=count,
     )

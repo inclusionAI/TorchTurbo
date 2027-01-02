@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from itertools import chain, groupby
+import os
 from typing import Any, Union
 
 import torch
@@ -165,6 +166,13 @@ class AdamWSwapMixin:
         self.workspace: DeviceWorkspace | None = None
         self._workspace_adamw_logged = False
         self._checkpoint_meshes: dict[DeviceMesh, DeviceMesh] = {}
+        if self.optimizer_memory_fraction == 0:
+            # torchrun defaults OMP_NUM_THREADS to 1; set per-rank CPU threads
+            # so host torch._fused_adamw_ runs across multiple cores.
+            cpu_count = os.cpu_count() or 1
+            local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+            cpus_per_rank = max(1, cpu_count // local_world_size)
+            torch.set_num_threads(1 << (cpus_per_rank.bit_length() - 1))
         self._opt_states_initialization()
 
     def _acquire_workspace(self) -> DeviceWorkspace | None:

@@ -433,9 +433,7 @@ def _run_supervised_tokens_step(rank: int, init_file: str) -> None:
     """Compare DP=2, SP=2, GA=2 against one unsharded supervised-token sum."""
     from torchturbo.engine import EngineConfig, TorchTurboEngine
     from torchturbo.models.base import TurboModel
-    from torchturbo.models.modules.moe.experts import GroupedMLP
-    from torchturbo.models.modules.moe.module import ModuleSpec
-    from torchturbo.models.modules.moe.moe_layer import MoELayer, MoESubmodules
+    from torchturbo.models.modules.moe.moe_layer import MoELayer
     from torchturbo.ops import OpPolicy, get_or_create_ops
     from torchturbo.runtime.cpu import CpuRuntime
 
@@ -460,7 +458,6 @@ def _run_supervised_tokens_step(rank: int, init_file: str) -> None:
                 moe_ffn_hidden_size=4, gated_linear_unit=True, activation_func=torch.nn.functional.silu,
             ),
             ep_group=group, sp_group=group,
-            submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
         )
         torch.manual_seed(317)
         with torch.no_grad():
@@ -480,8 +477,13 @@ def _run_supervised_tokens_step(rank: int, init_file: str) -> None:
             }
             engine._prepare_moe_runtime(model, inputs, 2, num_items_in_batch=count)
             row = hidden[dp_rank, step]
-            output, _ = model.layer(row.chunk(2)[sp_rank].unsqueeze(0))
-            (output.sum() * 0).backward()
+            runtime = model.layer._runtime_inputs
+            probs, _, _, _ = model.layer.router(
+                row.chunk(2)[sp_rank].unsqueeze(0),
+                padding_mask=runtime.padding_mask,
+                accumulate_tokens_per_expert=runtime.accumulate_tokens_per_expert,
+            )
+            (probs.sum() * 0).backward()
             metrics = model.layer.router.pop_metrics()
             reported = metrics["z_loss"].clone()
             dist.all_reduce(reported, group=group)

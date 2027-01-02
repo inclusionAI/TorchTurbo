@@ -585,11 +585,11 @@ def test_checkpoint_hooks_use_engine_optimizer(monkeypatch):
         def __init__(self):
             self.optimizer = raw_optimizer
 
-        def save_optimizer_and_scheduler(self, *args):
-            calls.append(("save", args))
+        def save_optimizer_and_scheduler(self, *args, **kwargs):
+            calls.append(("save", args, kwargs))
 
         def load_optimizer_and_scheduler(self, *args):
-            calls.append(("load", args))
+            calls.append(("load", args, {}))
 
     engine = Engine()
     monkeypatch.setattr(engine_registry, "get_engine", lambda: engine)
@@ -597,14 +597,16 @@ def test_checkpoint_hooks_use_engine_optimizer(monkeypatch):
     trainer.model = object()
     trainer.optimizer = object()
     trainer.lr_scheduler = object()
+    trainer.state = SimpleNamespace(global_step=2)
 
     trainer._save_optimizer_and_scheduler("output")
     trainer._load_optimizer_and_scheduler(None)
     trainer._load_optimizer_and_scheduler("checkpoint")
 
-    assert [kind for kind, _args in calls] == ["save", "load"]
+    assert [kind for kind, _args, _kwargs in calls] == ["save", "load"]
     assert calls[0][1][1] is raw_optimizer
     assert calls[1][1][1] is raw_optimizer
+    assert calls[0][2] == {"global_step": 2}
 
 
 @pytest.mark.parametrize(
@@ -673,8 +675,6 @@ def test_train_checks_the_output_dir_before_training(
     monkeypatch.setattr(engine_registry, "get_engine_or_none", lambda: engine)
     trainer = object.__new__(type("Trainer", (TurboTrainerMixin, SwiftTrainer), {}))
     trainer.args = SimpleNamespace(output_dir=str(tmp_path / output))
-    trainer._plugin_dataloader = None
-    trainer._step_callback = SimpleNamespace(profiling_enabled=False)
 
     if rejected:
         with pytest.raises(ValueError, match="must not be the source model directory"):
@@ -872,3 +872,35 @@ def test_lora_config_dora_rslora_flags():
     )
     assert lora.use_rslora is True
     assert lora.use_dora is True
+
+
+@pytest.mark.parametrize("bound,swift_args,expected", [
+    ("null", {"max_length": 65}, 33),
+    ("null", {"packing": True, "packing_length": 33, "max_length": 65}, 17),
+    ("null", {"packing": True, "packing_length": None, "max_length": 65}, 33),
+    ("128", {"max_length": 65}, 128),
+    ("null", {"rlhf_type": "dpo", "max_length": 65}, None),
+    ("128", {"rlhf_type": "dpo", "max_length": 65}, 128),
+    ("null", {}, None),
+])
+def test_hot_replica_token_bound(tmp_path, bound, swift_args, expected):
+    path = tmp_path / "mega.yaml"
+    path.write_text(
+        "engine_config:\n  parallel_plan: {sp_size: 4}\n"
+        "  moe:\n    mega_moe:\n      enable: true\n"
+        "      expert_balance: hot_replica\n"
+        f"      max_tokens_per_rank: {bound}\n"
+    )
+    _set_tt(config_path=str(path))
+    args = _base_args(per_device_train_batch_size=2, **swift_args)
+    config = build_config_from_swift_args(args)
+    assert config.moe.mega_moe.max_tokens_per_rank == expected
+
+
+def test_mega_moe_does_not_infer_without_expert_balance(tmp_path):
+    path = tmp_path / "mega.yaml"
+    path.write_text("engine_config:\n  moe: {mega_moe: {enable: true}}\n")
+    _set_tt(config_path=str(path))
+    config = build_config_from_swift_args(_base_args(max_length=65))
+    assert config.moe.mega_moe.expert_balance is None
+    assert config.moe.mega_moe.max_tokens_per_rank is None

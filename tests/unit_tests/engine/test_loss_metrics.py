@@ -66,6 +66,18 @@ def test_step_boundaries_missing_sources_and_interrupted_step():
     assert _report(tracker) == {}
 
 
+def test_zero_loss_pack_with_valid_tokens_counts_toward_pack_mean():
+    tracker = _tracker()
+    tracker.record_loss("nlp_sft", torch.tensor([0.0, 2.0]), sp_rank=0)
+    tracker.finish_step()
+
+    assert _report(tracker) == {
+        "mtp_loss/main": 0.0,
+        "loss_token_mean/nlp_sft": 0.0,
+        "loss_pack_mean/nlp_sft": 0.0,
+    }
+
+
 def test_reporting_ordinary_metrics_preserves_pending_packs():
     tracker = _tracker()
     tracker.record_loss("nlp_sft", torch.tensor([2.0, 1.0], requires_grad=True), sp_rank=0)
@@ -157,7 +169,11 @@ def _check_sp_loss_statistics(rank, device, sp_group):
     global_tokens = pack_tokens.clone()
     dist.all_reduce(global_tokens)
     backend = FSDP2Backend.__new__(FSDP2Backend)
-    backend.config = SimpleNamespace(mtp=SimpleNamespace(enabled=True), loss_chunk=SimpleNamespace(chunk_size=2))
+    backend.label_offset = 0
+    backend.config = SimpleNamespace(
+        mtp=SimpleNamespace(enabled=True, detach_heads=False),
+        loss_chunk=SimpleNamespace(chunk_size=2),
+    )
     for chunked in (False, True):
         results = []
         for collect in (False, True):
@@ -170,7 +186,7 @@ def _check_sp_loss_statistics(rank, device, sp_group):
                 sp_size=2, sp_group=sp_group, sp_rank=rank % 2,
                 num_items_in_batch=global_tokens, mtp_loss_scaling_factor=0.1,
                 cu_seq_lens=torch.tensor([0, 4, 8], dtype=torch.int32, device=device),
-                labels_shifted=True, collect_loss_stats=collect,
+                collect_loss_stats=collect,
             )
             total.backward()
             results.append((total.detach(), local_hidden.grad, model.head.weight.grad))

@@ -12,12 +12,12 @@ import torch.nn as nn
 from torchturbo.logging import get_logger
 
 from ..optimizers import OptimizersContainer
-from ..plugins import CheckpointExportPlugin, Plugin, PluginConsumer
 from ..utils import is_peft_adapter_param
 from . import layout
 from .distributed import collective_check, rank_zero_call
 from .format import CheckpointFormat, ComponentStatus
 from .metadata import build_metadata, load_metadata, save_metadata, validate_peft_configs
+from .plugins import CheckpointExportPlugin
 
 if TYPE_CHECKING:
     from torch.optim import Optimizer
@@ -26,40 +26,9 @@ if TYPE_CHECKING:
     from ...models.weight_converter import BaseWeightConverter
     from ..backends.base import BaseCheckpointManager
     from ..config import EngineConfig
+    from ...dataset.plugins import DatasetPlugin
 
 logger = get_logger(__name__)
-
-
-class CheckpointExportPluginConsumer(PluginConsumer):
-    """Register export plugins and notify them on global rank zero."""
-
-    def __init__(self) -> None:
-        self._export_plugins: list[CheckpointExportPlugin] = []
-
-    def matches(self, plugin: Plugin) -> bool:
-        return isinstance(plugin, CheckpointExportPlugin)
-
-    def consume(self, plugin: Plugin) -> None:
-        if not isinstance(plugin, CheckpointExportPlugin):
-            raise TypeError("Expected a CheckpointExportPlugin.")
-        self._export_plugins.append(plugin)
-
-    def notify_hf_export(self, export_dir: str) -> None:
-        """Notify plugins after an HF export, waiting on all ranks."""
-        if not self._export_plugins:
-            return
-
-        def notify() -> None:
-            for plugin in self._export_plugins:
-                try:
-                    plugin.on_hf_export(export_dir)
-                except Exception:
-                    logger.warning_rank0(
-                        "HF export plugin %s failed for %s; continuing training.",
-                        type(plugin).__name__, export_dir, exc_info=True,
-                    )
-
-        rank_zero_call(notify)
 
 
 class CheckpointCoordinator:
@@ -71,15 +40,40 @@ class CheckpointCoordinator:
         manager: BaseCheckpointManager,
         *,
         parallel_context: dict[str, Any],
-        export_plugin_consumer: CheckpointExportPluginConsumer,
+        export_plugins: list[CheckpointExportPlugin],
     ) -> None:
-        self._export_plugin_consumer = export_plugin_consumer
+        self._export_plugins = export_plugins
         self._config = config
         self._manager = manager
         self._parallel_context = parallel_context
+        self._dataset_state: tuple[DatasetPlugin, Any] | None = None
         self._weight_converters: weakref.WeakKeyDictionary[
             nn.Module, tuple[str, BaseWeightConverter]
         ] = weakref.WeakKeyDictionary()
+
+    def register_dataset_state(self, plugin: DatasetPlugin, dataset: Any) -> None:
+        """Attach the stateful dataset used by the training loop.
+
+        Registration is adapter-driven; the engine and coordinator do not
+        depend on a training framework or construct dataset plugins themselves.
+        """
+        if self._dataset_state is not None:
+            registered_plugin, registered_dataset = self._dataset_state
+            if registered_plugin is not plugin or registered_dataset is not dataset:
+                raise ValueError("A stateful dataset is already registered for this engine")
+        self._dataset_state = (plugin, dataset)
+
+    def save_dataset_state(self, checkpoint_dir: str, global_step: int) -> None:
+        """Save the registered stream as part of a training checkpoint."""
+        if self._dataset_state is not None:
+            plugin, dataset = self._dataset_state
+            plugin.save_state(dataset, checkpoint_dir, global_step)
+
+    def load_dataset_state(self, checkpoint_dir: str) -> None:
+        """Restore the registered stream before its first read after resume."""
+        if self._dataset_state is not None:
+            plugin, dataset = self._dataset_state
+            plugin.load_state(dataset, checkpoint_dir)
 
     def load_pretrained(self, model: nn.Module, model_path: str) -> None:
         """Load source HF weights into a model prepared on meta."""
@@ -147,10 +141,27 @@ class CheckpointCoordinator:
                     weight_converter=self._weight_converter(model, source_path),
                     lora_export_mode=lora_export_mode,
                 )
-                self._export_plugin_consumer.notify_hf_export(
+                self._notify_hf_export(
                     os.path.join(output_dir, layout.HF_MODEL_DIR)
                 )
         return formats
+
+    def _notify_hf_export(self, export_dir: str) -> None:
+        """Notify plugins after an HF export, waiting on all ranks."""
+        if not self._export_plugins:
+            return
+
+        def notify() -> None:
+            for plugin in self._export_plugins:
+                try:
+                    plugin.on_hf_export(export_dir)
+                except Exception:
+                    logger.warning_rank0(
+                        "HF export plugin %s failed for %s; continuing training.",
+                        type(plugin).__name__, export_dir, exc_info=True,
+                    )
+
+        rank_zero_call(notify)
 
     def load_model(
         self,
@@ -181,6 +192,7 @@ class CheckpointCoordinator:
                 model, component_dir,
                 weight_converter=self._weight_converter(model, source_path),
             )
+        self.load_dataset_state(checkpoint_dir)
 
     def save_optimizer_and_scheduler(
         self,
@@ -188,8 +200,10 @@ class CheckpointCoordinator:
         optimizer: Optimizer,
         lr_scheduler: LRScheduler | None,
         output_dir: str,
+        *,
+        global_step: int | None = None,
     ) -> None:
-        """Save optimizer and scheduler state."""
+        """Save optimizer, scheduler, and registered dataset state."""
         collective_check(self._manager.validate_optimizer_checkpoint)
         rank_zero_call(lambda: self._reset_optimizer_checkpoint(output_dir))
         self._manager.save_optimizer(
@@ -199,6 +213,10 @@ class CheckpointCoordinator:
             rank_zero_call(
                 lambda: layout.save_scheduler(lr_scheduler.state_dict(), output_dir)
             )
+        if self._dataset_state is not None:
+            if global_step is None:
+                raise ValueError("global_step is required for dataset state checkpoints")
+            self.save_dataset_state(output_dir, global_step)
 
     def load_optimizer_and_scheduler(
         self,

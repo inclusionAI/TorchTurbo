@@ -6,8 +6,9 @@ import dataclasses
 import json
 import os
 import socket
-from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Iterator, Optional
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing_extensions import override
 
 import math
 import torch
@@ -16,11 +17,15 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
+if TYPE_CHECKING:
+    from ..dataset.plugins import DatasetPlugin
+    from .dp_rebalance import DPRebalancePlanner
+
 from ..logging import get_logger
 from .backend_registry import get_available_backends, get_backend
 from .backends.base import BaseBackend
 from .checkpoint import CheckpointFormat
-from .checkpoint.coordinator import CheckpointCoordinator, CheckpointExportPluginConsumer
+from .checkpoint.coordinator import CheckpointCoordinator
 from .config import EngineConfig, FreezePolicy, ParameterGroup
 from .metrics import MetricTracker
 from .optimizers import MuonPlan, OptimizerClassPlan
@@ -32,8 +37,7 @@ from torchturbo.adapters.rl.packed import (
     prepare_packed_mb_inputs,
     shifted_packed_tensor,
 )
-from ..ops import get_or_create_ops
-from ..ops.plugins import OpPluginConsumer
+from ..ops import OpPlugin, get_or_create_ops
 from ..runtime import (
     BaseProfiler,
     NumaAffinityBinder,
@@ -52,9 +56,12 @@ class DPBlockDistributedSampler(DistributedSampler):
     ``dp_rank`` (e.g. an SP group) yield the identical sequence. The
     sampler only knows the dp info and the block size; the engine picks
     ``rank_block`` as ``ga * batch_size`` with ``tt_gbs`` (whole optimizer
-    steps) or ``sp_size`` (legacy full-world sweep).
+    steps) or ``sp_size`` (legacy full-world sweep). An optional
+    ``rebalance_planner`` can transform the per-DP-rank epoch streams via
+    ``plan_epoch(streams)`` before iteration.
     """
 
+    @override
     def __init__(
         self,
         dataset: Dataset,
@@ -67,6 +74,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         shuffle: bool = True,
         seed: int = 0,
         drop_last: bool = True,
+        rebalance_planner: DPRebalancePlanner | None = None,
     ) -> None:
         # Let DistributedSampler handle defaults for num_replicas / rank
         super().__init__(
@@ -81,6 +89,7 @@ class DPBlockDistributedSampler(DistributedSampler):
         self.dp_size = dp_size
         self.dp_rank = dp_rank
         self.rank_block = rank_block
+        self.rebalance_planner = rebalance_planner
 
         # Recompute sizing: the epoch covers whole blocks of dp_size * rank_block.
         total = len(self.dataset)  # type: ignore[arg-type]
@@ -108,8 +117,20 @@ class DPBlockDistributedSampler(DistributedSampler):
             self.num_samples,
         )
 
-    def __iter__(self) -> Iterator[int]:
-        # Build full index list (deterministic across all ranks)
+        self._prepared_epoch: int | None = None
+        self._prepared_rank_indices: list[int] | None = None
+        if self.rebalance_planner is not None:
+            self._prepare_epoch()
+
+    @override
+    def set_epoch(self, epoch: int) -> None:
+        """Set the epoch and prepare rank indices before workers are forked."""
+        super().set_epoch(epoch)
+        if self._prepared_epoch != epoch:
+            self._prepare_epoch()
+
+    def _indices(self) -> list[int]:
+        """Return the full epoch index list, deterministic across all ranks."""
         if self.shuffle:
             g = torch.Generator()
             g.manual_seed(self.seed + self.epoch)
@@ -117,29 +138,48 @@ class DPBlockDistributedSampler(DistributedSampler):
         else:
             indices = list(range(len(self.dataset)))  # type: ignore[arg-type]
 
-        # Pad or truncate to total_size
         if len(indices) < self.total_size:
-            # Cycle the full list until we reach total_size.
             indices = (indices * math.ceil(self.total_size / len(indices)))[: self.total_size]
         else:
             indices = indices[: self.total_size]
+        return indices
 
-        # Each block is consecutive per-group slices; DP rank d takes
-        # [d*rank_block, (d+1)*rank_block). Ranks sharing a dp_rank yield
-        # the identical list.
-        rank_indices = []
+    def _prepare_epoch(self) -> None:
+        """Build this rank's epoch indices, applying ``rebalance_planner`` if set."""
+        indices = self._indices()
+        if self.rebalance_planner is None:
+            rank_indices = self._dp_stream(indices, self.dp_rank)
+        else:
+            streams = [self._dp_stream(indices, r) for r in range(self.dp_size)]
+            rank_indices = self.rebalance_planner.plan_epoch(streams)[self.dp_rank]
+        self._prepared_rank_indices = rank_indices
+        self._prepared_epoch = self.epoch
+
+    @override
+    def __iter__(self) -> Iterator[int]:
+        if (
+            self._prepared_rank_indices is None
+            or self._prepared_epoch != self.epoch
+        ):
+            self._prepare_epoch()
+        return iter(self._prepared_rank_indices)
+
+    def _dp_stream(self, indices: Sequence[int], dp_rank: int) -> list[int]:
+        """Return one DP rank's epoch index stream (shuffled when ``self.shuffle`` is True)."""
+        stream = []
         for i in range(self.num_iterations):
-            base = i * self.dp_size * self.rank_block + self.dp_rank * self.rank_block
-            rank_indices.extend(indices[base : base + self.rank_block])
+            base = i * self.dp_size * self.rank_block + dp_rank * self.rank_block
+            stream.extend(indices[base : base + self.rank_block])
 
         if self.shuffle:
-            g2 = torch.Generator()
-            g2.manual_seed(self.seed + self.epoch + self.dp_rank)
-            perm = torch.randperm(len(rank_indices), generator=g2)
-            rank_indices = [rank_indices[i] for i in perm.tolist()]
+            g = torch.Generator()
+            g.manual_seed(self.seed + self.epoch + dp_rank)
+            perm = torch.randperm(len(stream), generator=g)
+            stream = [stream[i] for i in perm.tolist()]
 
-        return iter(rank_indices)
+        return stream
 
+    @override
     def __len__(self) -> int:
         return self.num_samples
 
@@ -156,7 +196,7 @@ class TorchTurboEngine:
     Owns model preparation, distributed sharding, optimizer setup, loss
     computation, profiling, and checkpoint I/O.
 
-    In a custom loop using ``loss.backward()``, call ``finalize_model_grads()``
+    In a custom loop using ``loss.backward()``, call ``before_optimizer_step()``
     once after the last backward of a global batch, before clipping or
     stepping the optimizer. The ms-swift adapter handles this automatically.
 
@@ -191,9 +231,10 @@ class TorchTurboEngine:
         else:
             self.config = config
 
-        from .plugins import PluginManager
+        from ..plugins import get_plugin_manager
 
-        self.plugin_manager = PluginManager(list(self.config.plugin_paths))
+        self.plugin_manager = get_plugin_manager()
+        self.plugin_manager.load(self.config.plugin_paths)
         self._mfu_estimator: Any = None
 
         # Select distributed backend before configuring process-wide state.
@@ -214,13 +255,14 @@ class TorchTurboEngine:
         self.backend: BaseBackend = backend_cls(self.config, self.device_runtime)
         self._checkpoint: CheckpointCoordinator | None = None
         self._profiler: BaseProfiler | None = None
-        op_consumer = OpPluginConsumer()
-        self.plugin_manager.try_consume(op_consumer, strict=True)
+
         self.ops = get_or_create_ops(
             device_runtime=self.device_runtime,
             default_policy=self.config.ops.policy,
             overrides=self.config.ops.overrides,
-            plugin_specs=op_consumer.specs,
+            plugin_specs=[
+                p.to_spec() for p in self.plugin_manager.get_plugins(OpPlugin)
+            ],
         )
 
         # These are set by setup()
@@ -316,28 +358,13 @@ class TorchTurboEngine:
         # This bypasses AutoModelForCausalLM.from_config entirely, avoiding
         # the type(config) mismatch that occurs when the config object was
         # created from a remote config class (e.g. via trust_remote_code).
-        from transformers import PreTrainedModel
-
-        from ..models.base import TurboModel
-        from ..models.registry import get_model
+        from ..models.registry import get_model, validate_model_class
 
         model_type = getattr(config, "model_type", None)
         turbo_cls = get_model(model_type) if model_type else None
-
         turbo_model_cls = turbo_cls if turbo_cls is not None else model_cls
-        if not isinstance(turbo_model_cls, type) or not issubclass(
-            turbo_model_cls, TurboModel
-        ):
-            raise TypeError(
-                "TorchTurboEngine requires a TurboModel subclass. "
-                f"Got {getattr(turbo_model_cls, '__name__', turbo_model_cls)!r} "
-                f"for model_type={model_type!r}."
-            )
-        if not issubclass(turbo_model_cls, PreTrainedModel):
-            raise TypeError(
-                "TorchTurboModel classes must also inherit transformers.PreTrainedModel. "
-                f"Got {turbo_model_cls.__name__}."
-            )
+        validate_model_class(turbo_model_cls, model_type)
+
         with turbo_model_cls.init_context(config, engine_config=self.config):
             logger.info_rank0("Building model on meta device: %s", model_name_or_path)
             with torch.device("meta"):
@@ -361,12 +388,12 @@ class TorchTurboEngine:
                 model.on_parallelized(parallel_context)
 
         if self._checkpoint is None:
-            export_plugin_consumer = CheckpointExportPluginConsumer()
-            self.plugin_manager.try_consume(export_plugin_consumer)
+            from .checkpoint.plugins import CheckpointExportPlugin
+
             self._checkpoint = CheckpointCoordinator(
                 self.config, self.backend.create_checkpoint_manager(),
                 parallel_context=parallel_context,
-                export_plugin_consumer=export_plugin_consumer,
+                export_plugins=self.plugin_manager.get_plugins(CheckpointExportPlugin),
             )
 
         logger.info_rank0(
@@ -542,6 +569,12 @@ class TorchTurboEngine:
 
         self._log_model_info(self.model)
 
+    def register_dataset_state(self, plugin: DatasetPlugin, dataset: Any) -> None:
+        """Register a stateful data stream with the checkpoint coordinator."""
+        if self._checkpoint is None:
+            raise RuntimeError("Call engine.prepare_model() before registering dataset state.")
+        self.checkpoint.register_dataset_state(plugin, dataset)
+
     def save_model(
         self,
         model: nn.Module,
@@ -595,8 +628,10 @@ class TorchTurboEngine:
         wrapper is applied. ``model`` and ``lr_scheduler`` are the training
         loop's live objects.
         """
+        global_step = kwargs.pop("global_step", None)
+        checkpoint_kwargs = {} if global_step is None else {"global_step": global_step}
         self.checkpoint.save_optimizer_and_scheduler(
-            model, optimizer, lr_scheduler, output_dir
+            model, optimizer, lr_scheduler, output_dir, **checkpoint_kwargs
         )
 
     def load_optimizer_and_scheduler(
@@ -979,6 +1014,29 @@ class TorchTurboEngine:
         else:
             rank_block = sp_info["sp_size"]
 
+        rebalance_planner = None
+        if self.config.dp_rebalance.enabled:
+            from .dp_rebalance import DPRebalancePlanner
+
+            if self.model is None:
+                raise RuntimeError(
+                    "DP rebalance requires engine.model to be initialized before "
+                    "create_dataloader()."
+                )
+            persistent_workers = bool(kwargs.get("persistent_workers", False))
+            rebalance_planner = DPRebalancePlanner(
+                self.config.dp_rebalance,
+                dataset,
+                flops_cls=self.model.get_flops_class(),
+                model_config=self.model.config,
+                dp_size=dp_info["dp_size"],
+                batch_size=batch_size,
+                rank_block=rank_block,
+                drop_last=drop_last,
+                allow_repack=not (num_workers > 0 and persistent_workers),
+            )
+            dataset = rebalance_planner.dataset
+
         sampler = DPBlockDistributedSampler(
             dataset,
             num_replicas=dist.get_world_size(),
@@ -989,6 +1047,7 @@ class TorchTurboEngine:
             shuffle=shuffle,
             seed=seed,
             drop_last=drop_last,
+            rebalance_planner=rebalance_planner,
         )
 
         logger.info_rank0(
@@ -1125,13 +1184,19 @@ class TorchTurboEngine:
         for module in moe_layers:
             module.set_runtime_inputs(runtime_inputs)
 
-    def finalize_model_grads(self) -> None:
-        """Finalize global-batch router counts after FSDP backward, before clipping."""
+    def before_optimizer_step(self) -> None:
+        """Run global-batch model updates after backward and before clipping.
+
+        This lifecycle belongs to the engine rather than an optimizer or a
+        specific distributed backend. Other backends can reuse the same hook.
+        """
+        if self.model is None:
+            raise RuntimeError("Call engine.prepare_model() before before_optimizer_step().")
         moe = self.config.moe
         if moe.expert_bias_update_rate or moe.expert_bias_zero_mean:
-            from ..models.modules.moe.router import TopKRouter
+            from ..models.modules.moe.expert_bias import update_expert_bias
 
-            TopKRouter.update_expert_bias(
+            update_expert_bias(
                 self.model,
                 update_rate=moe.expert_bias_update_rate,
                 zero_mean=moe.expert_bias_zero_mean,
@@ -1360,7 +1425,7 @@ class TorchTurboEngine:
         """Run packed-token forward and optional backward over micro-batches.
 
         A training step may span multiple calls. For expert bias updates, call
-        ``finalize_model_grads()`` once after the last backward, before clipping.
+        ``before_optimizer_step()`` once after the last backward, before clipping.
 
         ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
         each packed micro-batch (matching its ``Callable[..., torch.Tensor]``

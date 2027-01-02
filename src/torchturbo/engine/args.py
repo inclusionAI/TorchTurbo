@@ -2,11 +2,13 @@
 
 Usage::
 
-    from torchturbo.engine.args import parse_torchturbo_args, set_torchturbo_args
+    import sys
+    import torchturbo
+    from torchturbo.engine.args import parse_torchturbo_args
 
     argv = sys.argv[1:]
     tt_args, remaining_argv = parse_torchturbo_args(argv)
-    set_torchturbo_args(tt_args)
+    torchturbo.activate("msswift", tt_args=tt_args)
     # pass remaining_argv to the training framework
 
 The parsed args can later be retrieved::

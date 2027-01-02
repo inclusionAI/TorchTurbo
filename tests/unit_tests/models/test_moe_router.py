@@ -87,7 +87,7 @@ def test_flex_router_metadata_and_training_losses(hash_routing, virtual):
     probs, routes, indices, _ = router(inputs, ids, padding)
     dense, ref_map, ref_indices, _ = reference(ref_inputs, ids, padding)
     if virtual:
-        # Compact routes keep top-k order. Only dense routing sorts by expert ID.
+        # Compact routes keep top-k slot order. The dense reference sorts by expert ID.
         torch.testing.assert_close(routes, indices)
         torch.testing.assert_close(indices.sort(dim=-1).values, ref_indices)
         expected = dense.gather(1, indices)
@@ -304,7 +304,7 @@ def test_local_token_counts_are_absent_when_expert_bias_is_disabled():
 
 def test_local_token_counts_are_initialized_and_accumulated():
     router = TopKRouter(_router_config())
-    torch.testing.assert_close(router.local_tokens_per_expert, torch.zeros(3))
+    assert router.local_tokens_per_expert is None
     assert "local_tokens_per_expert" in router._non_persistent_buffers_set
 
     logits = torch.tensor(

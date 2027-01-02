@@ -55,6 +55,12 @@ class BaseAdapter(ABC):
 
     def __init__(self) -> None:
         self._patches: list[BasePatch] = []
+        self._active = False
+
+    @property
+    def is_active(self) -> bool:
+        """Whether this adapter has completed activation."""
+        return self._active
 
     @abstractmethod
     def detect(self) -> bool:

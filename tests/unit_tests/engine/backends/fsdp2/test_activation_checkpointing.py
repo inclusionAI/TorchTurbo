@@ -18,10 +18,8 @@ from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend, FSDPModule, _
 from torchturbo.engine.backends.fsdp2.prefetch import FSDPPrefetchManager
 from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.peft.lora import GroupedMLPLoRA
-from torchturbo.models.modules.moe.experts import GroupedMLP
-from torchturbo.models.modules.moe.module import ModuleSpec
 from torchturbo.models.modules.moe.moe_config import MoEConfig
-from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs, MoESubmodules
+from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
@@ -106,9 +104,8 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         moe_router_enable_expert_bias=True,
         moe_aux_loss_coeff=0.2, moe_z_loss_coeff=0.3,
     )
-    submodules = MoESubmodules(experts=ModuleSpec(module=GroupedMLP))
-    candidate = MoELayer(config, dist.group.WORLD, submodules=submodules)
-    reference = MoELayer(config, dist.group.WORLD, submodules=submodules)
+    candidate = MoELayer(config, dist.group.WORLD)
+    reference = MoELayer(config, dist.group.WORLD)
     for model in (candidate, reference):
         if use_lora:
             model.requires_grad_(False)
@@ -124,7 +121,7 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
     )
     fsdp_kwargs = FSDP2Backend._build_fsdp_kwargs(backend, set())
     FSDP2Backend._apply_fsdp(
-        backend, list(candidate.named_modules()),
+        backend, candidate,
         [_FSDPUnit([candidate.experts], cpu_mesh), _FSDPUnit([candidate], cpu_mesh)],
         fsdp_kwargs,
     )
@@ -186,6 +183,9 @@ def test_fsdp_checkpoint_preserves_expert_probability_dtype(
         ):
             torch.testing.assert_close(parameter, ref_parameter)
         assert candidate._runtime_inputs is runtime_inputs
+        torch.testing.assert_close(
+            candidate.router.local_tokens_per_expert, reference.router.local_tokens_per_expert,
+        )
     assert expert_dtypes
     assert set(expert_dtypes) == {(torch.bfloat16, torch.float32)}
 
@@ -194,7 +194,7 @@ def test_fsdp_mixed_precision_keeps_regular_input_casting(cpu_mesh):
     model = nn.Linear(8, 4)
     backend = mixed_precision_backend()
     FSDP2Backend._apply_fsdp(
-        backend, list(model.named_modules()), [_FSDPUnit([model], cpu_mesh)],
+        backend, model, [_FSDPUnit([model], cpu_mesh)],
         FSDP2Backend._build_fsdp_kwargs(backend, set()),
     )
     output = model(torch.ones(2, 8, dtype=torch.float32))
@@ -211,7 +211,6 @@ def test_z_loss_recompute_uses_each_forwards_supervised_count(cpu_mesh, cpu_ops,
             moe_z_loss_coeff=0.1,
         ),
         dist.group.WORLD,
-        submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
     )
     with torch.no_grad():
         for parameter in layer.parameters():

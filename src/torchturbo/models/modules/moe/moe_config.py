@@ -7,11 +7,13 @@
   # Modified by the TorchTurbo contributors.
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
 import torch
 import torch.nn.functional as F
+
+from torchturbo.engine.config import MegaMoEConfig
 
 
 def init_method_normal(sigma):
@@ -35,8 +37,6 @@ class MoEConfig:
     init_method: Optional[Callable] = None
     init_method_std: float = 0.02
     # MoE related
-    """Shared expert total ffn hidden size."""
-    moe_shared_expert_intermediate_size: Optional[int] = None
     """MoE Feed-Forward Network hidden size"""
     moe_ffn_hidden_size: Optional[int] = None
     """The load balancing strategy for the router."""
@@ -74,6 +74,7 @@ class MoEConfig:
     num_hash_layers: int = 0
     """Vocabulary size for token-id hash routing table."""
     vocab_size: int = 0
+    mega_moe: MegaMoEConfig = field(default_factory=MegaMoEConfig)
 
     def __post_init__(self):
         if self.init_method is None:

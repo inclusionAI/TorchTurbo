@@ -7,10 +7,7 @@
   # Modified by the TorchTurbo contributors.
 
 from abc import ABC
-from collections import defaultdict
-from collections.abc import Iterable
-from typing import ClassVar, Optional
-from weakref import WeakKeyDictionary
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -107,12 +104,6 @@ class Router(ABC, torch.nn.Module):
 class TopKRouter(Router):
     """Route each token to the top-k experts."""
 
-    # A policy and a reference can share an engine. Keep only tensors here so
-    # destroying either model also releases its shared storage.
-    _bias_buffers: ClassVar[
-        WeakKeyDictionary[torch.nn.Module, list[tuple[torch.Tensor, torch.Tensor | None]]]
-    ] = WeakKeyDictionary()
-
     def __init__(
         self,
         config: MoEConfig,
@@ -131,17 +122,15 @@ class TopKRouter(Router):
         self._metrics = None
         self.use_hash_routing = self._is_hash_routing_layer()
 
-        if self.config.moe_router_enable_expert_bias and not self.use_hash_routing:
+        self.enable_expert_bias = (
+            self.config.moe_router_enable_expert_bias and not self.use_hash_routing
+        )
+        if self.enable_expert_bias:
             self.register_buffer(
                 "expert_bias",
                 torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
             )
-            # Meta routers receive a row of the shared counters after loading.
-            self.register_buffer(
-                "local_tokens_per_expert",
-                None if self.expert_bias.is_meta else torch.zeros_like(self.expert_bias),
-                persistent=False,
-            )
+            self.register_buffer("local_tokens_per_expert", None, persistent=False)
         else:
             self.expert_bias = None
             self.local_tokens_per_expert = None
@@ -164,44 +153,10 @@ class TopKRouter(Router):
             and self.config.vocab_size > 0
         )
 
-    @classmethod
-    @torch.no_grad()
-    def pack_expert_bias(
-        cls, model: torch.nn.Module, routers: Iterable["TopKRouter"], *, update_rate: float
-    ) -> None:
-        """Bind loaded router buffers to shared rows without changing checkpoint keys."""
-        by_width: dict[int, list[TopKRouter]] = defaultdict(list)
-        for router in routers:
-            if router.expert_bias is not None:
-                by_width[router.num_experts].append(router)
-
-        buffers = []
-        for group in by_width.values():
-            bias = torch.stack([router.expert_bias for router in group]).float()
-            counts = torch.zeros_like(bias) if update_rate else None
-            for index, router in enumerate(group):
-                router.expert_bias = bias[index]
-                router.local_tokens_per_expert = counts[index] if counts is not None else None
-            buffers.append((bias, counts))
-        cls._bias_buffers[model] = buffers
-
-    @classmethod
-    @torch.no_grad()
-    def update_expert_bias(
-        cls, model: torch.nn.Module, *, update_rate: float, zero_mean: bool
-    ) -> None:
-        """Apply one global-batch update to the buffers used by top-k routing."""
-        for bias, counts in cls._bias_buffers[model]:
-            if counts is not None:
-                # Routing is local before EP dispatch. Each DP and SP token
-                # contributes once, including zeros from empty ranks.
-                if dist.is_initialized():
-                    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-                torch.sub(counts.mean(dim=-1, keepdim=True), counts, out=counts)
-                bias.add_(counts.sign_(), alpha=update_rate)
-                counts.zero_()
-            if zero_mean:
-                bias.sub_(bias.mean(dim=-1, keepdim=True))
+    def _maintain_float32_expert_bias(self) -> None:
+        """Keep the small feedback updates in float32 under mixed precision."""
+        if self.expert_bias is not None and self.expert_bias.dtype != torch.float32:
+            self.expert_bias.data = self.expert_bias.data.to(torch.float32)
 
     def _token_aux_loss(
         self,
@@ -333,10 +288,10 @@ class TopKRouter(Router):
 
         Returns:
             probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk] for
-                MoonEP, or [num_tokens, num_experts] otherwise.
+                MoonEP and MegaMoE, or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): Top-k expert IDs shaped [num_tokens, topk]
-                for MoonEP, or a boolean assignment mask shaped [num_tokens, num_experts]
-                otherwise.
+                for MoonEP and MegaMoE, or a boolean assignment mask shaped
+                [num_tokens, num_experts] otherwise.
             expert_indices (torch.Tensor): Selected expert IDs shaped [num_tokens, topk].
         """
         seq_length, bsz = logits.shape[:2]
@@ -361,7 +316,7 @@ class TopKRouter(Router):
                 use_hash_routing=self.use_hash_routing,
                 hash_table=getattr(self, "tid2eid", None),
                 input_ids=input_ids,
-                compact_output=self.config.moe_virtual_expert_load_balance,
+                compact_output=self.config.moe_virtual_expert_load_balance or self.config.mega_moe.enable,
             )
         else:
             raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")
@@ -387,7 +342,7 @@ class TopKRouter(Router):
         # Non-reentrant replay disables accumulation in the runtime inputs.
         if (
             self.training
-            and self.local_tokens_per_expert is not None
+            and self.enable_expert_bias
             and accumulate_tokens_per_expert
             and torch.is_grad_enabled()
         ):
@@ -396,6 +351,8 @@ class TopKRouter(Router):
                 tokens_per_expert = expert_indices.new_zeros(self.num_experts).scatter_add_(
                     0, expert_indices.flatten(), valid_routes.flatten(),
                 ).float()
+                if self.local_tokens_per_expert is None:
+                    self.local_tokens_per_expert = torch.zeros_like(tokens_per_expert)
                 self.local_tokens_per_expert.add_(tokens_per_expert)
 
         return probs, routing_map, expert_indices
@@ -413,6 +370,7 @@ class TopKRouter(Router):
         Returns:
             Routing probabilities, routing map, selected expert IDs, and router logits.
         """
+        self._maintain_float32_expert_bias()
         logits = self.gating(input)
 
         probs, routing_map, expert_indices = self.routing(

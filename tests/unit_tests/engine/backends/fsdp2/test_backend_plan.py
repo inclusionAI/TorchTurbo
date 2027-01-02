@@ -4,6 +4,7 @@ import os
 import sys
 import types
 from contextlib import nullcontext
+from unittest.mock import Mock
 
 os.environ.setdefault("TORCH_TURBO_DISABLE", "1")
 
@@ -63,6 +64,7 @@ def make_backend(*, mtp_enabled=False):
     backend = FSDP2Backend.__new__(FSDP2Backend)
     backend.config = types.SimpleNamespace(
         mtp=MTPConfig(enabled=mtp_enabled),
+        moe=types.SimpleNamespace(mega_moe=types.SimpleNamespace(enable=False)),
         loss_chunk=types.SimpleNamespace(enabled=False),
     )
     return backend
@@ -274,6 +276,35 @@ class CheckpointBlock(TaggedModule):
         return x * self.weight
 
 
+def test_mega_moe_uses_standard_forward_without_fsdp_method_registration(monkeypatch):
+    import torch.distributed.fsdp as fsdp
+
+    from torchturbo.engine.backends.fsdp2.backend import _FSDPUnit
+    from torchturbo.models.modules.moe.experts import MegaMoeGMM
+    from torchturbo.models.modules.moe.moe_config import MoEConfig
+
+    config = MoEConfig(
+        hidden_size=4, moe_ffn_hidden_size=3, num_moe_experts=4,
+        gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+    )
+    model = nn.Module()
+    model.experts = MegaMoeGMM(2, config, ep_group=object())
+    unit = _FSDPUnit([model.experts], mesh=object())
+    events = []
+
+    def fully_shard(modules, *, mesh, **kwargs):
+        assert mesh is unit.mesh
+        events.append(tuple(modules))
+
+    monkeypatch.setattr(fsdp, "fully_shard", fully_shard)
+    monkeypatch.setattr(
+        fsdp, "register_fsdp_forward_method",
+        lambda *args: pytest.fail("expert forward must use standard FSDP hooks"),
+    )
+    make_backend()._apply_fsdp(model, [unit], {})
+    assert events == [tuple(unit.modules)]
+
+
 def test_standalone_world_shard_skips_default_descendant_wrapping(monkeypatch):
     calls = []
 
@@ -467,7 +498,7 @@ def test_inactive_modules_to_save_copy_gets_its_own_fsdp_unit(monkeypatch):
     assert set(inactive.parameters()).isdisjoint(ignored_params)
 
 
-def test_expert_bias_materialization_skips_inactive_peft_copy(monkeypatch):
+def test_expert_bias_materialization_preserves_peft_copies(monkeypatch):
     other = pytest.importorskip("peft.utils.other")
     from torchturbo.engine.config import EngineConfig
     from torchturbo.models.modules.moe.moe_config import MoEConfig
@@ -495,13 +526,9 @@ def test_expert_bias_materialization_skips_inactive_peft_copy(monkeypatch):
     active.expert_bias.fill_(0.25)
     inactive.expert_bias.fill_(0.5)
     backend.finalize_model_load(model)
-    ((bias, counts),) = TopKRouter._bias_buffers[model]
-    assert bias.shape == counts.shape == (1, 4)
-    assert active.expert_bias.data_ptr() == bias.data_ptr()
-    assert active.local_tokens_per_expert.data_ptr() == counts.data_ptr()
-    assert not counts.any()
+    assert active.local_tokens_per_expert is None
     assert inactive.local_tokens_per_expert is None
-    torch.testing.assert_close(bias, torch.full_like(bias, 0.25))
+    torch.testing.assert_close(active.expert_bias, torch.full((4,), 0.25))
     torch.testing.assert_close(inactive.expert_bias, torch.full((4,), 0.5))
 
 
@@ -1425,3 +1452,42 @@ def test_activation_checkpointing_disabled_warns_and_skips_plan_targets(monkeypa
     assert len(warnings) == 1
     assert "skipping activation checkpointing" in warnings[0][0]
     assert not hasattr(model.layers[0], "_tt_original_forward")
+
+
+def test_megakernel_with_peft_fails_before_mesh_setup():
+    backend = make_backend()
+    backend.config.moe.mega_moe.enable = True
+    backend._init_mesh = lambda plan: pytest.fail("mesh setup should not run")
+    with pytest.raises(AssertionError, match="does not support PEFT/LoRA"):
+        backend.prepare_model(TaggedModule("root"), FSDPParallelPlan(), peft_config=object())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen_layers_propagate_mega_moe_config(monkeypatch, enabled):
+    from torchturbo.engine.config import EngineConfig
+    from torchturbo.models.modules.moe.moe_layer import MoELayer
+    from torchturbo.models.qwen3_5_moe.parallel_plan import get_parallel_plan
+
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    backend = make_preparing_backend([], {"sp_group": None, "sp_size": 1, "sp_rank": 0})
+    del backend._replace_modules
+    backend.config = EngineConfig()
+    backend.get_ep_info = lambda: {"ep_group": group, "ep_size": 2}
+    model = nn.Module()
+    model.config = types.SimpleNamespace(hidden_size=8, moe_intermediate_size=4,
+                                         num_experts=4, num_experts_per_tok=2)
+    for name in ("mlp", "second_mlp"):
+        submodule = nn.Module()
+        submodule.gate = submodule.experts = nn.Identity()
+        setattr(model, name, submodule)
+    spec = get_parallel_plan().plan["model.language_model.layers.*.mlp"]
+    plan = FSDPParallelPlan(plan={"mlp": spec, "second_mlp": spec})
+    backend.config.moe.mega_moe.enable = enabled
+    backend.prepare_model(model, plan)
+    for layer in (model.mlp, model.second_mlp):
+        assert isinstance(layer, MoELayer)
+        assert layer.config.mega_moe.enable == enabled
+        assert (layer.token_dispatcher is None) == enabled
+    assert model.mlp.experts is not model.second_mlp.experts

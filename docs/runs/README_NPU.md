@@ -301,3 +301,59 @@ DATASET=/datasets/AM-Thinking-v1-Distilled/science.jsonl \
     MODEL=/models/Ling-3.0-flash OUTPUT_DIR=/torchturbo/output \
     bash scripts/runs/bailing_v3/swift_sft.sh
 ```
+
+### HyperMulticore MegaMoE on Ascend A3
+
+**CANN.** Use CANN 9.1.0 or later. Install CANN Toolkit and Ops, including
+`bisheng` and `asc_opc`.
+[HMC build guide](https://github.com/mindspore-ai/hyper-multicore/blob/2ebbd58db1bdfc57012664342e118b24ad0ea082/docs/build.md)
+
+**Clone and build.** Use Linux AArch64 with matching PyTorch and torch_npu installed.
+
+```bash
+git clone https://github.com/mindspore-ai/hyper-multicore.git
+cd hyper-multicore
+git checkout --detach 2ebbd58db1bdfc57012664342e118b24ad0ea082
+source /path/to/cann/set_env.sh
+python -m pip install -r requirements.txt -r requirements-build.txt
+bash build.sh --soc-list ascend910_93 --jobs 24
+```
+
+**Install.** Install the built wheel in the training environment and source the
+runtime environment before launching training.
+
+```bash
+python -m pip install dist/hyper_multicore-*.whl
+source /path/to/cann/set_env.sh
+source "$(command -v hyper_multicore_set_env.bash)"
+```
+
+**Use.** For BF16 full-parameter training with SwiGLU experts and EP size greater
+than one, add the following to the YAML passed to `--tt_config`.
+
+```yaml
+engine_config:
+  moe:
+    mega_moe:
+      enable: true
+      expert_balance: null
+      max_tokens_per_rank: null
+```
+
+Leave both optional fields unset or `null` for ordinary MegaMoE. Set
+`expert_balance: hot_replica` to let less-loaded EP ranks temporarily copy hot
+experts and process some of their tokens.
+
+Only HotReplica accepts a non-null `max_tokens_per_rank`. This is the maximum
+number of source tokens entering MoE on one rank in one forward after
+sequence parallelism, before top-k dispatch.
+A positive integer overrides automatic sizing. If omitted or `null`, MS-Swift
+SFT and pretraining use `ceil(length * per_device_train_batch_size / sp_size)`,
+where `length` is `packing_length` for packed batches when set, otherwise
+`max_length`. For DPO, LlamaFactory or unknown lengths, set the bound manually
+or leave it unset. Without a bound, the HMC provider warns once and the
+workspace can grow during training.
+
+MegaMoE handles expert dispatch and combine internally. Keep
+`moe.token_dispatcher` at its default (`alltoall`) and leave MoonEP
+(`moe.virtual_expert_load_balance`) disabled when enabling MegaMoE.

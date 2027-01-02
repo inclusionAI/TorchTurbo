@@ -935,7 +935,6 @@ def test_sp_slices_after_media_fusion_and_global_mtp_shift(monkeypatch):
 def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):
     import torchturbo.models.bailing_hybrid.parallel_plan as shared
     from torchturbo.models.bailing_moe_v3_vl.parallel_plan import _replace_vl_moe
-    from torchturbo.models.modules.moe.moe_layer import MoESubmodules
 
     model = make_model()
     model.save_pretrained(tmp_path, max_shard_size="10KB")
@@ -961,7 +960,6 @@ def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):
         model.config,
         {"sp_group": None},
         context["ep"],
-        MoESubmodules(),
         EngineConfig(),
     )
     dense = model.model.layers[0].mlp
@@ -978,9 +976,9 @@ def test_expert_converter_and_layer_limits(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("rate", [0.0, 1e-4])
-def test_expert_bias_binding_reuses_active_routers(single_rank_group, monkeypatch, rate):
+def test_expert_bias_uses_model_instances(single_rank_group, monkeypatch, rate):
     from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
-    from torchturbo.models.modules.moe.router import TopKRouter
+    from torchturbo.models.modules.moe.expert_bias import update_expert_bias
     from torchturbo.runtime.cpu import CpuRuntime
 
     monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", None)
@@ -992,7 +990,6 @@ def test_expert_bias_binding_reuses_active_routers(single_rank_group, monkeypatc
         model = backend.prepare_model(model, model.get_default_parallel_plan())
         with patch.object(model, "get_submodule", side_effect=AssertionError("unexpected lookup")):
             backend.finalize_model_load(model)
-        assert not backend._pending_routers
         return model
 
     policy = prepare(1)
@@ -1002,10 +999,8 @@ def test_expert_bias_binding_reuses_active_routers(single_rank_group, monkeypatc
     for router in routers:
         router.train()
         router.routing(torch.tensor([[[3., 2., 1., 0.]]]))
-        if not rate:
-            assert router.local_tokens_per_expert is None
 
-    TopKRouter.update_expert_bias(policy, update_rate=rate, zero_mean=False)
+    update_expert_bias(policy, update_rate=rate, zero_mean=False)
     for router in routers:
         torch.testing.assert_close(router.expert_bias, torch.tensor([-rate, -rate, rate, rate]))
     torch.testing.assert_close(reference.model.layers[1].mlp.router.expert_bias, torch.zeros(4))
@@ -1051,7 +1046,7 @@ def test_expert_bias_updates_main_and_mtp_once_per_muon_step(
     model.train()
     routers = [layer.mlp.router for layer in model.model.layers[1:]]
     assert all(isinstance(router, TopKRouter) for router in routers)
-    assert all(not router.local_tokens_per_expert.any() for router in routers)
+    assert all(router.local_tokens_per_expert is None for router in routers)
     optimizer = engine.prepare_optimizer()
     assert isinstance(optimizer, OptimizersContainer)
     assert optimizer.optimizer_names == ["Muon", "AdamW"]
@@ -1071,21 +1066,15 @@ def test_expert_bias_updates_main_and_mtp_once_per_muon_step(
             assert router.local_tokens_per_expert.sum() == 10 * microbatch
             assert "local_tokens_per_expert" not in router.state_dict()
 
-    ((bias_rows, count_rows),) = TopKRouter._bias_buffers[model]
-    for index, router in enumerate(routers):
-        assert router.expert_bias.data_ptr() == bias_rows[index].data_ptr()
-        assert router.local_tokens_per_expert.data_ptr() == count_rows[index].data_ptr()
     counts = torch.stack([router.local_tokens_per_expert for router in routers])
     expected = initial + 1e-4 * (counts.mean(-1, keepdim=True) - counts).sign()
     expected -= expected.mean(-1, keepdim=True)
-    with (
-        patch.object(model, "modules", side_effect=AssertionError("step must not scan the model")),
-        patch.object(torch, "stack", side_effect=AssertionError("step must reuse packed storage")),
-        patch.object(torch.distributed, "all_reduce", wraps=torch.distributed.all_reduce) as reduce,
-    ):
-        engine.finalize_model_grads()
+    with patch.object(
+        torch.distributed, "all_reduce", wraps=torch.distributed.all_reduce
+    ) as reduce:
+        engine.before_optimizer_step()
     reduce.assert_called_once()
-    assert reduce.call_args.args[0] is count_rows
+    assert reduce.call_args.args[0].shape == (len(routers), routers[0].num_experts)
     for router, bias in zip(routers, expected, strict=True):
         torch.testing.assert_close(router.expert_bias, bias, atol=1e-8, rtol=0)
         assert not router.local_tokens_per_expert.any()
@@ -1095,31 +1084,29 @@ def test_expert_bias_updates_main_and_mtp_once_per_muon_step(
     with patch.object(torch.distributed, "all_reduce") as reduce:
         engine.finish_step()
     reduce.assert_not_called()
-    torch.testing.assert_close(bias_rows, expected)
+    torch.testing.assert_close(torch.stack([r.expert_bias for r in routers]), expected)
 
     native = str(tmp_path / "native")
     checkpoint.save_native(model, native)
     for router in routers:
         router.expert_bias.zero_()
     checkpoint.load_native(model, native)
-    torch.testing.assert_close(bias_rows, expected)
-    for index, router in enumerate(routers):
-        assert router.expert_bias.data_ptr() == bias_rows[index].data_ptr()
-        assert router.local_tokens_per_expert.data_ptr() == count_rows[index].data_ptr()
+    torch.testing.assert_close(torch.stack([r.expert_bias for r in routers]), expected)
 
     exported = str(tmp_path / "export")
     checkpoint.save_hf(model, exported, source_path=source_path, weight_converter=converter)
-    bias_rows.zero_()
+    for router in routers:
+        router.expert_bias.zero_()
     checkpoint.load_hf(model, exported, weight_converter=converter)
-    torch.testing.assert_close(bias_rows, expected)
+    torch.testing.assert_close(torch.stack([r.expert_bias for r in routers]), expected)
 
     # The first step after resume must update the same buffers seen by routing.
     routers[0].local_tokens_per_expert[0] = 1
-    engine.finalize_model_grads()
+    engine.before_optimizer_step()
     expected[0] += torch.tensor([-1., 1., 1., 1.]) * 1e-4
     expected -= expected.mean(-1, keepdim=True)
     torch.testing.assert_close(torch.stack([r.expert_bias for r in routers]), expected)
-    assert not count_rows.any()
+    assert all(not r.local_tokens_per_expert.any() for r in routers)
 
 
 def test_grouped_experts_cap_activated_gate_like_checkpoint_mlp(monkeypatch):

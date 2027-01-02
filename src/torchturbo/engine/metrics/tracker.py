@@ -45,8 +45,8 @@ class MetricTracker:
         totals[index, 0].add_(loss_sum)
         counts[index, 0].add_(num_tokens.to(torch.int64))
         totals[index, 1].add_(loss_sum / num_tokens.clamp(min=1))
-        # Only packs with positive loss and valid targets count toward the pack mean.
-        counts[index, 1].add_(((loss_sum > 0) & (num_tokens > 0)).to(torch.int64))
+        # Every pack with valid targets contributes, including a zero-loss pack.
+        counts[index, 1].add_((num_tokens > 0).to(torch.int64))
 
     @torch.no_grad()
     def finish_step(self) -> None:

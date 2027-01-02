@@ -155,8 +155,8 @@ def test_packed_sample_starts_are_unsupervised():
     inputs = _packed_inputs([2, 3])
     inputs["labels"] = torch.arange(10, 15).unsqueeze(0)
     out = bridge_packed_inputs(inputs, sequence_lengths=[2, 3])
-    # The trainer counts labels before the backend shift, which never
-    # targets a sample start.
+    # Native bridge output remains in the input-token layout when alignment is
+    # not requested explicitly.
     assert out["labels"].tolist() == [[-100, 11, -100, 13, 14]]
 
 
@@ -190,9 +190,9 @@ def test_collator_captures_lengths_before_native_batch_mutation(nested):
 
     out = SwiftInputCollator(native_collator, template)(batch)
     assert out["cu_seq_lens_q"].tolist() == [0, 2, 5]
-    assert out["labels"].tolist() == [[-100, 11, -100, 13, 14]]
+    assert out["labels"].tolist() == [[11, -100, 13, 14, -100]]
     assert "attention_mask" not in out
-    assert out["loss_scale"].tolist() == [[1.0, 0.0, 1.0, 1.0, 1.0]]
+    assert out["loss_scale"].tolist() == [[0.0, 0.0, 1.0, 1.0, 0.0]]
     assert out["cu_seq_lens_q"].device.type == "cpu"
 
 
@@ -389,13 +389,13 @@ def test_nonpacked_collator_flattens_binary_mask_batches():
     template = SimpleNamespace(padding_free=False, padding_side="left", is_training=True)
     out = SwiftInputCollator(lambda batch: inputs, template)([{"input_ids": [10, 11]}])
     assert out["input_ids"].tolist() == [[10, 11]]
-    # Each row's first token is not predictable: shifted loss keeps -100.
-    assert out["labels"].tolist() == [[-100, 11]]
+    # The final logit has no next token after the row is aligned.
+    assert out["labels"].tolist() == [[11, -100]]
     assert out["cu_seq_lens_q"].tolist() == [0, 2]
     assert "attention_mask" not in out
 
 
-def test_bridge_keeps_swift_loss_scale_verbatim():
+def test_bridge_aligns_swift_loss_scale_with_labels():
     inputs = {
         "input_ids": _t([[0, 0, 10, 11, 12]]),
         "position_ids": _t([[0, 0, 0, 1, 2]]),
@@ -405,8 +405,8 @@ def test_bridge_keeps_swift_loss_scale_verbatim():
     }
     template = SimpleNamespace(padding_free=False, padding_side="left", is_training=True)
     out = SwiftInputCollator(lambda batch: inputs, template)([{"input_ids": [10, 11, 12]}])
-    assert out["labels"].tolist() == [[-100, 11, -100]]
-    assert torch.allclose(out["loss_scale"], _t([[0.5, 2.0, 0.0]]))
+    assert out["labels"].tolist() == [[11, -100, -100]]
+    assert torch.allclose(out["loss_scale"], _t([[2.0, 0.0, 0.0]]))
 
 
 def test_bridge_keeps_zero_weight_labels_unmasked():
@@ -421,8 +421,8 @@ def test_bridge_keeps_zero_weight_labels_unmasked():
     }
     template = SimpleNamespace(padding_free=False, padding_side="left", is_training=True)
     out = SwiftInputCollator(lambda batch: inputs, template)([{"input_ids": [10, 11, 12, 13]}])
-    assert out["labels"].tolist() == [[-100, 11, 12, 13]]
-    assert torch.allclose(out["loss_scale"], loss_scale)
+    assert out["labels"].tolist() == [[11, 12, 13, -100]]
+    assert torch.allclose(out["loss_scale"], _t([[0.0, 1.0, 0.3, 0.0]]))
 
 
 def test_bridge_without_loss_scale_adds_none():
@@ -457,5 +457,5 @@ def test_nonpacked_collator_keeps_fractional_loss_scale():
     }
     template = SimpleNamespace(padding_free=False, padding_side="left", is_training=True)
     out = SwiftInputCollator(lambda batch: inputs, template)([{"input_ids": [10, 11]}])
-    assert out["labels"].tolist() == [[-100, 11]]
-    assert torch.allclose(out["loss_scale"], _t([[0.5, 2.0]]))
+    assert out["labels"].tolist() == [[11, -100]]
+    assert torch.allclose(out["loss_scale"], _t([[2.0, 0.0]]))

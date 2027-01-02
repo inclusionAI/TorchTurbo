@@ -30,6 +30,7 @@ from ..logging import get_logger
 from ..ops.base import OpPolicy
 from ..runtime.numa import NumaBindingConfig
 from .args import TorchTurboArgs, get_arg_specs, string_to_bool
+from .dp_rebalance import DPRebalanceConfig
 
 logger = get_logger(__name__)
 
@@ -497,6 +498,36 @@ class LossChunkConfig:
 
 
 @dataclass
+class MegaMoEConfig:
+    enable: bool = False
+    expert_balance: Literal["hot_replica"] | None = None
+    max_tokens_per_rank: int | None = None
+    """Maximum source tokens per rank after sequence parallelism for HotReplica."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enable, bool):
+            raise ValueError("moe.mega_moe.enable must be a boolean.")
+        if self.expert_balance not in (None, "hot_replica"):
+            raise ValueError("moe.mega_moe.expert_balance must be null or 'hot_replica'.")
+        bound = self.max_tokens_per_rank
+        if bound is not None:
+            if self.expert_balance is None:
+                raise ValueError("moe.mega_moe.max_tokens_per_rank requires expert_balance='hot_replica'.")
+            if type(bound) is not int or bound <= 0:
+                raise ValueError("moe.mega_moe.max_tokens_per_rank must be a positive integer or null.")
+
+    def validate_dispatcher(self, token_dispatcher: str, virtual_expert_load_balance: bool) -> None:
+        """Validate options for native routing that MegaMoE would bypass."""
+        if self.enable and virtual_expert_load_balance:
+            raise ValueError(
+                "moe.mega_moe.enable and moe.virtual_expert_load_balance (MoonEP) "
+                "cannot be enabled together."
+            )
+        if self.enable and token_dispatcher != "alltoall":
+            raise ValueError("moe.mega_moe.enable requires moe.token_dispatcher='alltoall'.")
+
+
+@dataclass
 class MoEConfig:
     """MoE training configuration."""
 
@@ -512,6 +543,8 @@ class MoEConfig:
     """Step size for the global-batch expert-bias feedback update."""
     expert_bias_zero_mean: bool = False
     """Center each router's expert bias after the feedback update."""
+
+    mega_moe: MegaMoEConfig = field(default_factory=MegaMoEConfig)
 
     def __post_init__(self) -> None:
         self.aux_loss_coeff = float(self.aux_loss_coeff)
@@ -531,6 +564,10 @@ class MoEConfig:
                 "moe.expert_bias_update_rate must be finite and non-negative."
             )
         self.expert_bias_zero_mean = string_to_bool(self.expert_bias_zero_mean)
+        if isinstance(self.mega_moe, Mapping):
+            self.mega_moe = MegaMoEConfig(**self.mega_moe)
+        elif not isinstance(self.mega_moe, MegaMoEConfig):
+            raise ValueError("moe.mega_moe must be a mapping.")
         if isinstance(self.virtual_expert_load_balance, str):
             self.virtual_expert_load_balance = string_to_bool(
                 self.virtual_expert_load_balance
@@ -539,6 +576,7 @@ class MoEConfig:
             self.virtual_expert_load_balance = bool(
                 self.virtual_expert_load_balance
             )
+        self.mega_moe.validate_dispatcher(self.token_dispatcher, self.virtual_expert_load_balance)
         if self.token_dispatcher not in ("alltoall", "flex"):
             raise ValueError("moe.token_dispatcher must be 'alltoall' or 'flex'.")
         if self.virtual_expert_load_balance and self.token_dispatcher != "flex":
@@ -743,6 +781,9 @@ class EngineConfig:
     mfu: MfuConfig = field(default_factory=MfuConfig)
     """MFU/HFU reporting settings."""
 
+    dp_rebalance: DPRebalanceConfig = field(default_factory=DPRebalanceConfig)
+    """DP rebalance settings for packed datasets."""
+
     gbs: int | None = None
     """Global batch size in micro-batch units (``--tt_gbs``). When set, the
     engine derives ``gradient_accumulation_steps = gbs * sp_size / world_size``
@@ -781,6 +822,7 @@ class EngineConfig:
             raise TypeError("optimizer must be an OptimizerConfig or dict")
         if not isinstance(self.runtime, RuntimeConfig):
             self.runtime = RuntimeConfig(**self.runtime)
+        self.dp_rebalance = DPRebalanceConfig.from_value(self.dp_rebalance)
         if self.gbs is not None and self.gbs <= 0:
             raise ValueError(
                 f"gbs (--tt_gbs) must be a positive integer, got {self.gbs}."
@@ -907,6 +949,9 @@ class EngineConfig:
         # MFU/HFU reporting
         mfu_config = cls._parse_mfu_config(d.get("mfu", {}))
 
+        # DP rebalance for packed datasets
+        dp_rebalance_config = DPRebalanceConfig.from_value(d.get("dp_rebalance"))
+
         # Extra
         known_keys = {
             "backend",
@@ -950,6 +995,7 @@ class EngineConfig:
             "freeze_policy",
             "diffusion",
             "mfu",
+            "dp_rebalance",
             "gbs",
             "plugin_paths",
             "extra",
@@ -976,6 +1022,7 @@ class EngineConfig:
             freeze_policy=freeze_policy,
             diffusion=_build_diffusion_config(d),
             mfu=mfu_config,
+            dp_rebalance=dp_rebalance_config,
             gbs=d.get("gbs"),
             plugin_paths=list(d.get("plugin_paths") or []),
             extra=extra,
@@ -1236,6 +1283,7 @@ def build_from_args(
         loss_chunk=_build_loss_chunk_config(fields),
         freeze_policy=_build_freeze_policy(fields),
         mfu=_build_mfu_config(fields),
+        dp_rebalance=DPRebalanceConfig.from_value(fields.get("dp_rebalance")),
         diffusion=_build_diffusion_config(fields),
         gbs=fields.get("gbs"),
         plugin_paths=list(tt.plugins or []),
@@ -1285,7 +1333,9 @@ def _validate_config_file(data: Mapping[str, Any], parents: tuple[str, ...] = ()
             "freeze_policy.patterns",
         }
     )
+    allowed.update(_dataclass_config_paths(MegaMoEConfig, ("moe", "mega_moe")))
     allowed.update(_dataclass_config_paths(OptimizerConfig, ("optimizer",)))
+    allowed.update(_dataclass_config_paths(DPRebalanceConfig, ("dp_rebalance",)))
 
     for key, value in data.items():
         parts = (*parents, key)
@@ -1408,6 +1458,7 @@ def _build_moe_config(fields: Mapping[str, Any]) -> MoEConfig:
     """MoEConfig from the merged config dict."""
     moe_d = fields.get("moe") or {}
     return MoEConfig(
+        mega_moe=moe_d.get("mega_moe", {}),
         aux_loss_coeff=float(moe_d.get("aux_loss_coeff", 0.0)),
         z_loss_coeff=float(moe_d.get("z_loss_coeff", 0.0)),
         z_loss_normalization=moe_d.get("z_loss_normalization", "routed_tokens"),

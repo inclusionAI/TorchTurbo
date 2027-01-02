@@ -28,11 +28,17 @@ def restore_pipeline_globals(monkeypatch):
     """Keep persistent adapter registrations from leaking between tests."""
     from importlib import import_module
 
+    from swift.model.model_meta import MODEL_MAPPING
+
     from torchturbo.adapters.msswift.stages import iter_stages
 
+    original_models = MODEL_MAPPING.copy()
     for stage in iter_stages():
         module = import_module(stage.pipeline_module)
         monkeypatch.setattr(module, stage.pipeline_attr, vars(module)[stage.pipeline_attr])
+    yield
+    MODEL_MAPPING.clear()
+    MODEL_MAPPING.update(original_models)
 
 
 def test_adapter_detection():
@@ -44,6 +50,81 @@ def test_adapter_detection():
     assert adapter.detect() is True
     ver = get_swift_version()
     assert isinstance(ver, str) and ver.count(".") >= 1
+
+
+def test_duplicate_model_raises_on_registration(monkeypatch):
+    from swift.model import MODEL_MAPPING
+
+    from torchturbo.adapters.msswift import model_registry
+    from torchturbo.models import get_model_spec, registry
+
+    monkeypatch.setattr(
+        registry,
+        "get_all_model_specs",
+        lambda: {"qwen3_5": get_model_spec("qwen3_5")},
+    )
+    model_mapping = MODEL_MAPPING.copy()
+    model_mapping["turbo_qwen3_5"] = object()
+    monkeypatch.setattr("swift.model.register.MODEL_MAPPING", model_mapping)
+    monkeypatch.setattr("swift.model.model_meta.MODEL_MAPPING", model_mapping)
+
+    with pytest.raises(ValueError, match="turbo_qwen3_5.*already"):
+        model_registry.register_turbo_models_to_swift()
+
+
+def test_swift_integration_customizes_native_metadata_without_lf_patches(monkeypatch):
+    from dataclasses import replace
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    from swift.model import MODEL_MAPPING
+
+    from torchturbo.adapters.msswift import model_registry
+    from torchturbo.models import get_model_spec, registry
+
+    native = MODEL_MAPPING["qwen3_5_moe"]
+    module = ModuleType("custom_model.swift_template")
+    module.__spec__ = ModuleSpec(module.__name__, loader=None)
+    module.get_patches = Mock()
+
+    def register():
+        MODEL_MAPPING["turbo_custom"].tags.append("custom")
+
+    module.register = register
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    spec = replace(
+        get_model_spec("qwen3_5_moe"),
+        name="custom",
+        template_package="custom_model",
+    )
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: {spec.name: spec})
+
+    model_registry.register_turbo_models_to_swift()
+
+    meta = MODEL_MAPPING["turbo_custom"]
+    assert meta.template == native.template
+    assert meta.requires == native.requires
+    assert meta.task_type == native.task_type
+    assert meta.tags == [*native.tags, "custom"]
+    module.get_patches.assert_not_called()
+
+
+def test_swift_integrations_can_use_models_registered_later(monkeypatch):
+    from swift.model import MODEL_MAPPING
+
+    from torchturbo.adapters.msswift import model_registry
+    from torchturbo.models import get_model_spec, registry
+
+    names = ("qwen4_exp", "qwen4_moe", "qwen3_5_moe")
+    specs = {name: get_model_spec(name) for name in names}
+    monkeypatch.setattr(registry, "get_all_model_specs", lambda: specs)
+
+    model_registry.register_turbo_models_to_swift()
+
+    loader = MODEL_MAPPING["turbo_qwen3_5_moe"].loader
+    assert MODEL_MAPPING["turbo_qwen4_exp"].loader is loader
+    assert MODEL_MAPPING["turbo_qwen4_moe"].loader is loader
 
 
 def test_native_registration_populates_swift_registries():
@@ -121,7 +202,7 @@ def test_trainer_subclasses_swift_seq2seq():
 
 
 def test_trainer_registry_is_stage_driven():
-    from torchturbo.adapters.msswift.stages import SFT_STAGE, iter_stages
+    from torchturbo.adapters.msswift.stages import iter_stages
 
     # The SFT stage contributes the causal_lm trainer to TrainerFactory.
     assert any(s.name == "sft" for s in iter_stages())

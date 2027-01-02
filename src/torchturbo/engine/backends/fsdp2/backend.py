@@ -44,7 +44,6 @@ from torchturbo.models.modules.loss import (
     compute_supervised_token_normalizer,
     logits_loss,
 )
-from torchturbo.models.modules.moe.router import TopKRouter
 from torchturbo.models.modules.vision import register_vision_balance
 from torchturbo.parallel import (
     FSDPParallelPlan,
@@ -181,7 +180,6 @@ class FSDP2Backend(BaseBackend):
         self.gradient_scaling_factor = 1.0
         self.parallel_plan: FSDPParallelPlan = None
         self._resolved_parallel_plan: _ResolvedFSDPPlan | None = None
-        self._pending_routers: list[TopKRouter] = []
 
     def _create_sp_group(self, sp_size: int) -> dist.ProcessGroup | None:
         """Create sequence parallel process group.
@@ -452,6 +450,9 @@ class FSDP2Backend(BaseBackend):
         parallel_plan: Any = None,
         peft_config: Any = None,
     ) -> nn.Module:
+        if self.config.moe.mega_moe.enable and peft_config is not None:
+            raise AssertionError("MegaMoE does not support PEFT/LoRA training.")
+
         if parallel_plan is None:
             plan = FSDPParallelPlan()
         elif not isinstance(parallel_plan, FSDPParallelPlan):
@@ -607,11 +608,6 @@ class FSDP2Backend(BaseBackend):
         # Register after loading or materialization because assign=True can
         # replace parameter objects and discard hooks registered earlier.
         self._register_no_shard_params_grad_sync(model)
-        # assign=True also replaces router buffers. Bind only the loaded values.
-        TopKRouter.pack_expert_bias(
-            model, self._pending_routers, update_rate=self.config.moe.expert_bias_update_rate
-        )
-        self._pending_routers.clear()
         return model
 
     def _build_fsdp_kwargs(
@@ -648,7 +644,7 @@ class FSDP2Backend(BaseBackend):
 
     def _apply_fsdp(
         self,
-        named_modules: Sequence[tuple[str, nn.Module]],
+        model: nn.Module,
         units: list[_FSDPUnit],
         fsdp_kwargs: dict[str, Any],
     ) -> None:
@@ -658,7 +654,7 @@ class FSDP2Backend(BaseBackend):
 
         expert_modules = {
             module.experts
-            for _, module in named_modules
+            for module in model.modules()
             if isinstance(module, BaseMoELayer)
         }
         mp_policy = fsdp_kwargs.get("mp_policy")
@@ -669,7 +665,7 @@ class FSDP2Backend(BaseBackend):
 
         applied: set[int] = set()
 
-        for _, module in reversed(named_modules):
+        for _, module in reversed(list(model.named_modules())):
             item = unit_by_module_id.get(id(module))
             if item is None:
                 continue
@@ -1228,13 +1224,7 @@ class FSDP2Backend(BaseBackend):
             for root in inactive_roots
             for child in root.modules()
         }
-        # Keep the active routers in model order until checkpoint assignment.
-        named_modules = []
-        self._pending_routers = []
-        for name, module in model.named_modules():
-            named_modules.append((name, module))
-            if isinstance(module, TopKRouter) and id(module) not in inactive_subtree_modules:
-                self._pending_routers.append(module)
+        named_modules = list(model.named_modules())
 
         for submodule in no_shard_modules:
             for child in submodule.modules():
@@ -1322,7 +1312,7 @@ class FSDP2Backend(BaseBackend):
                 _add_unit(child, self._world_mesh)
 
         units = self._optimize_fsdp_units(model, units)
-        self._apply_fsdp(named_modules, units, fsdp_kwargs)
+        self._apply_fsdp(model, units, fsdp_kwargs)
 
         return model
 
@@ -1786,7 +1776,6 @@ class FSDP2Backend(BaseBackend):
         labels = inputs.pop("labels", None)
         assert labels is not None, "'labels' should not be None in inputs"
         loss_scale = inputs.pop("loss_scale", None)
-        labels_shifted = inputs.pop("labels_shifted", False)
 
         num_items_in_batch = kwargs.get("num_items_in_batch", None)
         sp_size = self.get_sp_info()["sp_size"]
@@ -1814,7 +1803,6 @@ class FSDP2Backend(BaseBackend):
             num_items_in_batch=num_items_in_batch,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             loss_scale=loss_scale,
-            labels_shifted=labels_shifted,
             collect_loss_stats=kwargs.get("collect_loss_stats", False),
         )
         if dspark_loss_fn is not None:
@@ -1838,7 +1826,6 @@ class FSDP2Backend(BaseBackend):
                         sp_group=sp_group,
                         sp_rank=sp_rank,
                         num_items_in_batch=num_items_in_batch,
-                        labels_shifted=labels_shifted,
                         cu_seq_lens=inputs.get("cu_seq_lens_q"),
                     )
                     num_tokens = (shifted_labels[0] != -100).sum()
@@ -1868,8 +1855,8 @@ class FSDP2Backend(BaseBackend):
             ).detach()
         return (total_loss, outputs) if return_outputs else total_loss
 
-    @staticmethod
     def _prepare_loss_labels(
+        self,
         predictions: list[torch.Tensor],
         labels: torch.Tensor,
         *,
@@ -1880,7 +1867,6 @@ class FSDP2Backend(BaseBackend):
         cu_seq_lens: torch.Tensor | None = None,
         ignore_index: int = -100,
         loss_scale: torch.Tensor | None = None,
-        labels_shifted: bool = False,
     ) -> tuple[
         list[torch.Tensor],
         list[float | torch.Tensor],
@@ -1921,8 +1907,7 @@ class FSDP2Backend(BaseBackend):
         shifted_loss_scale: list[torch.Tensor] | None = (
             [] if loss_scale is not None else None
         )
-        for shift_extra, prediction in enumerate(predictions):
-            shift = shift_extra if labels_shifted else 1 + shift_extra
+        for shift, prediction in enumerate(predictions, start=self.label_offset):
             labels_i = shift_targets(labels, shift, ignore_index)
             if sequence_ends is not None:
                 # Pre-shifted labels can supervise EOS at the last logit.
@@ -1961,7 +1946,6 @@ class FSDP2Backend(BaseBackend):
         mtp_loss_scaling_factor: float,
         cu_seq_lens: torch.Tensor | None = None,
         loss_scale: torch.Tensor | None = None,
-        labels_shifted: bool = False,
         collect_loss_stats: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Compute the total and per-stream LM losses with sequence parallelism."""
@@ -1977,7 +1961,6 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
-                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(hidden_states) - 1)
             (
@@ -2020,7 +2003,6 @@ class FSDP2Backend(BaseBackend):
                 num_items_in_batch=num_items_in_batch,
                 cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
-                labels_shifted=labels_shifted,
             )
             loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(logits) - 1)
             total_loss, component_losses = logits_loss(

@@ -1,4 +1,4 @@
-"""ms-swift adapter"""
+"""ms-swift adapter for TorchTurbo."""
 
 from __future__ import annotations
 
@@ -17,10 +17,6 @@ class MSSwiftAdapter(BaseAdapter):
 
     framework_name = "msswift"
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._active = False
-
     def get_framework_version(self) -> str:
         return get_swift_version()
 
@@ -28,7 +24,7 @@ class MSSwiftAdapter(BaseAdapter):
         return is_swift_supported()
 
     def activate(self) -> None:
-        """Register turbo models/trainers + swap stage pipeline globals (idempotent)."""
+        """Register models/trainers and swap stage pipeline globals (idempotent)."""
         if self._active:
             return
         import importlib
@@ -52,6 +48,7 @@ class MSSwiftAdapter(BaseAdapter):
         logger.info_rank0("ms-swift adapter activated (turbo models/trainers registered)")
 
     def deactivate(self) -> None:
+        """Clear adapter state."""
         from . import engine_registry
 
         engine_registry.clear()

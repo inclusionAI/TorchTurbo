@@ -59,7 +59,7 @@ def install_accelerator_overrides(trainer, engine) -> None:
     def _plain_backward(loss, **kwargs):
         loss.backward()
         if trainer.accelerator.sync_gradients:
-            engine.finalize_model_grads()
+            engine.before_optimizer_step()
 
     original_prepare_optimizer = trainer.accelerator.prepare_optimizer
 
@@ -110,36 +110,11 @@ class TurboTrainerMixin:
             engine.optimizer,
             self.lr_scheduler,
             output_dir,
-        )
-
-    def _save_checkpoint(self, model, trial):
-        """Finalize plugin state after Swift/HF completes the checkpoint save."""
-        super()._save_checkpoint(model, trial)
-
-        if not self._uses_plugin_stream or self.args.save_only_model:
-            return
-        if self._dataset_plugin is None:
-            raise RuntimeError("A dataset plugin is required for dataset state checkpoints")
-
-        from transformers.trainer import PREFIX_CHECKPOINT_DIR
-
-        checkpoint_dir = os.path.join(
-            self._get_output_dir(trial=trial),
-            f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}",
-        )
-        self._dataset_plugin.save_state(
-            self.train_dataset,
-            checkpoint_dir,
-            self.state.global_step,
+            global_step=self.state.global_step,
         )
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         engine = engine_registry.get_engine()
-        if self._uses_plugin_stream:
-            self._dataset_plugin.load_state(
-                self.train_dataset,
-                resume_from_checkpoint,
-            )
         engine.load_from_checkpoint(self.model, resume_from_checkpoint)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
@@ -180,6 +155,10 @@ class TurboTrainerMixin:
             training_args = kwargs['args']
             self._plugin_dataloader = self._dataset_plugin.get_dataloader(dataset)
             if self._uses_plugin_stream:
+                if not getattr(self._plugin_dataloader, "labels_shifted", False):
+                    raise ValueError(
+                        "A Swift plugin-owned loader must yield labels aligned with logits"
+                    )
                 if training_args.max_steps <= 0:
                     raise ValueError("Set a positive --max_steps for a stateful data stream")
                 if template.packing:
@@ -192,10 +171,17 @@ class TurboTrainerMixin:
                 training_args.ignore_data_skip = True
             elif isinstance(dataset[0], list):
                 template.packing = template.padding_free = True
+            if not self._uses_plugin_stream and self._plugin_collator is not None:
+                if not getattr(self._dataset_plugin, "labels_shifted", False):
+                    raise ValueError(
+                        "A Swift plugin collator must yield labels aligned with logits"
+                    )
         super().__init__(*args, **kwargs)
         engine = engine_registry.get_engine_or_none()
         if engine is None:
             return
+        if self._uses_plugin_stream:
+            engine.register_dataset_state(self._dataset_plugin, self.train_dataset)
 
         # Resolve GA here (not in get_train_dataloader) so the HF/swift
         # "Running training" summary shows the SP-compensated value instead
@@ -285,8 +271,9 @@ class TurboTrainerMixin:
             return super().train(*args, **kwargs)
         finally:
             try:
-                if self._dataset_plugin is not None:
-                    self._dataset_plugin.close(self.train_dataset)
+                dataset_plugin = getattr(self, "_dataset_plugin", None)
+                if dataset_plugin is not None:
+                    dataset_plugin.close(self.train_dataset)
             finally:
                 if profiling_enabled or memory_snapshot_steps is not None:
                     engine.stop_profiling()

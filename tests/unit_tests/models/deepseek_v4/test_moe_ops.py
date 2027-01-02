@@ -82,7 +82,6 @@ def test_generic_moe_plan_config_uses_routed_scaling_factor(monkeypatch):
         config,
         sp_info={"sp_group": None},
         ep_info={"ep_group": None, "ep_size": 1},
-        moe_submodules=None,
         engine_config=EngineConfig(),
     )
 
