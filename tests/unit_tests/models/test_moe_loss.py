@@ -772,7 +772,8 @@ def test_router_z_loss_does_not_change_forward_routing():
     torch.testing.assert_close(z_routing_map, plain_routing_map)
 
 
-def test_z_loss_autoscaler_adds_scaled_gradient():
+def test_z_loss_autoscaler_adds_scaled_gradient(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
     logits = torch.randn(5, 4, requires_grad=True)
     main_loss = logits.square().mean()
     z_loss = z_loss_func(logits, 0.1)
@@ -787,6 +788,18 @@ def test_z_loss_autoscaler_adds_scaled_gradient():
     torch.testing.assert_close(attached, main_loss)
     torch.testing.assert_close(logits.grad, expected_grad)
     MoEAuxLossAutoScaler.set_loss_scale(1.0)
+
+
+def test_aux_loss_autoscaler_restores_scales_for_recompute(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 0.5)
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", 0.25)
+
+    with MoEAuxLossAutoScaler.use_scales(0.125, 0.75):
+        assert MoEAuxLossAutoScaler.get_loss_scale() == 0.125
+        assert MoEAuxLossAutoScaler.get_z_loss_scale() == 0.75
+
+    assert MoEAuxLossAutoScaler.get_loss_scale() == 0.5
+    assert MoEAuxLossAutoScaler.get_z_loss_scale() == 0.25
 
 
 def test_z_loss_disabled_when_coeff_zero():
@@ -806,11 +819,12 @@ def test_z_loss_disabled_when_coeff_zero():
 
 def test_supervised_tokens_only_rescale_z_gradient(monkeypatch):
     monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 0.5)
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
     router = TopKRouter(_router_config(moe_z_loss_coeff=0.1, moe_aux_loss_coeff=0.2))
     logits = torch.randn(1, 4, 4, requires_grad=True)
     default = router.routing(logits)[0]
     metrics = router.pop_metrics()
-    router.z_loss_scale = 1.0 / 4
+    MoEAuxLossAutoScaler.set_z_loss_scale(1.0 / 4)
     scaled = router.routing(logits)[0]
     torch.testing.assert_close(default, scaled)
     torch.testing.assert_close(metrics, router.pop_metrics())

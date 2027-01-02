@@ -109,7 +109,7 @@ def test_expert_bias_updates_after_last_backward_before_clipping(setup_trainer):
     accelerator = trainer.accelerator
     weight = torch.tensor(1.0, requires_grad=True)
     events = []
-    engine.before_optimizer_step.side_effect = lambda: events.append(("finalize", weight.grad.item()))
+    engine.finalize_model_grads.side_effect = lambda: events.append(("finalize", weight.grad.item()))
     engine.clip_grad_norm_.side_effect = lambda *_: events.append(("clip", weight.grad.item()))
 
     # One full accumulation window followed by a single remaining microbatch.

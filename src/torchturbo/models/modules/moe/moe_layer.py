@@ -14,7 +14,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from ..loss import compute_supervised_token_normalizer
 from .experts import GroupedMLP, MegaMoeGMM
 from .moe_config import MoEConfig
 from .router import TopKRouter
@@ -32,14 +31,6 @@ class MoERuntimeInputs:
     padding_mask: torch.Tensor | None = None
     # False while recomputation replays a forward that already counted its tokens.
     accumulate_tokens_per_expert: bool = True
-    z_loss_scale: float | torch.Tensor | None = None
-
-    def set_z_loss_scale(self, num_items_in_batch: int | torch.Tensor, sp_size: int) -> None:
-        """Use the full step's supervised-token denominator for z-loss gradients."""
-        normalizer = compute_supervised_token_normalizer(num_items_in_batch, sp_size)
-        if normalizer <= 0:
-            raise ValueError("The global optimizer step has no supervised tokens")
-        self.z_loss_scale = 1.0 / normalizer
 
 
 class BaseMoELayer(torch.nn.Module, ABC):
@@ -149,10 +140,6 @@ class MoELayer(BaseMoELayer):
         self.experts = GroupedMLP(self.num_local_experts, use_te, config, layer_number)
         if config.moe_virtual_expert_load_balance:
             self.token_dispatcher._comm_manager.bind_experts(self.experts)
-
-    def set_runtime_inputs(self, inputs: MoERuntimeInputs) -> None:
-        super().set_runtime_inputs(inputs)
-        self.router.z_loss_scale = inputs.z_loss_scale
 
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Compute optional shared-expert outputs on the original hidden layout."""

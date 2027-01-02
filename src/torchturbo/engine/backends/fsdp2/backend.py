@@ -855,6 +855,7 @@ class FSDP2Backend(BaseBackend):
         from torch.utils.checkpoint import checkpoint
 
         from torchturbo.models.modules.moe.moe_layer import BaseMoELayer, MoERuntimeInputs
+        from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 
         from .activation_checkpointing import fsdp_recompute_context, restore_moe_runtime_inputs
 
@@ -895,6 +896,7 @@ class FSDP2Backend(BaseBackend):
             module: nn.Module,
             use_reentrant: bool,
             moe_runtime_inputs: tuple[tuple[BaseMoELayer, MoERuntimeInputs], ...],
+            moe_loss_scales: tuple[float, float | torch.Tensor | None],
         ) -> Iterator[None]:
             # The recompute context is active only in backward. Expert containers
             # can be nested FSDP units under the checkpointed layer, and their
@@ -902,6 +904,7 @@ class FSDP2Backend(BaseBackend):
             # experts.forward(). Without this guard, expert forward-prefetch
             # edges can leak into backward.
             with ExitStack() as stack:
+                stack.enter_context(MoEAuxLossAutoScaler.use_scales(*moe_loss_scales))
                 stack.enter_context(restore_moe_runtime_inputs(moe_runtime_inputs))
                 stack.enter_context(
                     self.prefetch_manager.suspend_expert_forward_prefetch(model)
@@ -937,6 +940,10 @@ class FSDP2Backend(BaseBackend):
 
                 base_fn = functools.partial(original_forward, **checkpoint_kwargs)
                 moe_runtime_inputs = tuple((moe, moe._runtime_inputs) for moe in moe_modules)
+                moe_loss_scales = (
+                    MoEAuxLossAutoScaler.get_loss_scale(),
+                    MoEAuxLossAutoScaler.get_z_loss_scale(),
+                )
 
                 def checkpoint_context_fn():
                     # Replaying the forward must not count its router assignments again.
@@ -944,7 +951,9 @@ class FSDP2Backend(BaseBackend):
                         (moe, replace(inputs, accumulate_tokens_per_expert=False))
                         for moe, inputs in moe_runtime_inputs
                     )
-                    return nullcontext(), recompute_context(module, False, replay_inputs)
+                    return nullcontext(), recompute_context(
+                        module, False, replay_inputs, moe_loss_scales
+                    )
 
                 if not use_reentrant:
                     return checkpoint(
@@ -956,7 +965,9 @@ class FSDP2Backend(BaseBackend):
 
                 def run_fn(*a, **kw):
                     if torch.is_grad_enabled():
-                        with recompute_context(module, True, moe_runtime_inputs):
+                        with recompute_context(
+                            module, True, moe_runtime_inputs, moe_loss_scales
+                        ):
                             return base_fn(*a, **kw)
                     return base_fn(*a, **kw)
 

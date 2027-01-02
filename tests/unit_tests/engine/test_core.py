@@ -846,6 +846,7 @@ class TestEngineSetup:
         assert logs == {"test_metric": 2.0}
 
     def test_compute_loss_sets_moe_runtime_inputs(self, monkeypatch):
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
         calls = []
 
         class RuntimeMoELayer(BaseMoELayer):
@@ -902,12 +903,12 @@ class TestEngineSetup:
         engine.compute_loss(model, _minimal_packed_inputs(padding_mask=padding_mask))
 
         assert model.moe._runtime_inputs.padding_mask is prepared_padding_mask
-        assert model.moe._runtime_inputs.z_loss_scale is None
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
         assert calls == ["prepare_inputs", "moe_runtime", "compute_loss"]
 
         engine.config.moe.z_loss_normalization = "supervised_tokens"
         engine.compute_loss(model, _minimal_packed_inputs())  # Zero coefficient.
-        assert model.moe._runtime_inputs.z_loss_scale is None
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
         engine.config.moe.z_loss_coeff = 0.1
         with pytest.raises(ValueError, match="num_items_in_batch"):
             engine.compute_loss(model, _minimal_packed_inputs())
@@ -918,10 +919,10 @@ class TestEngineSetup:
         engine.compute_loss(
             model, _minimal_packed_inputs(), num_items_in_batch=8, gradient_accumulation_steps=2,
         )
-        assert model.moe._runtime_inputs.z_loss_scale == 1.0 / 8
+        assert MoEAuxLossAutoScaler.z_loss_token_scale == 1.0 / 8
         assert MoEAuxLossAutoScaler.loss_scale == 0.5
         engine.compute_loss(model.eval(), _minimal_packed_inputs())
-        assert model.moe._runtime_inputs.z_loss_scale is None
+        assert MoEAuxLossAutoScaler.z_loss_token_scale is None
 
     @pytest.mark.parametrize(
         ("training", "gradient_accumulation_steps", "expected_scale"),
@@ -1090,7 +1091,7 @@ class TestEngineSetup:
         assert not router.expert_bias.any()
         torch.testing.assert_close(router.local_tokens_per_expert, torch.tensor([2., 1.]))
 
-        engine.before_optimizer_step()
+        engine.finalize_model_grads()
         torch.testing.assert_close(router.expert_bias, torch.tensor([-1e-4, 1e-4]))
         assert not router.local_tokens_per_expert.any()
 

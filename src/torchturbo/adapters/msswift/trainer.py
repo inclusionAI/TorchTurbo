@@ -59,7 +59,7 @@ def install_accelerator_overrides(trainer, engine) -> None:
     def _plain_backward(loss, **kwargs):
         loss.backward()
         if trainer.accelerator.sync_gradients:
-            engine.before_optimizer_step()
+            engine.finalize_model_grads()
 
     original_prepare_optimizer = trainer.accelerator.prepare_optimizer
 

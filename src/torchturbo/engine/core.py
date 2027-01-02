@@ -196,7 +196,7 @@ class TorchTurboEngine:
     Owns model preparation, distributed sharding, optimizer setup, loss
     computation, profiling, and checkpoint I/O.
 
-    In a custom loop using ``loss.backward()``, call ``before_optimizer_step()``
+    In a custom loop using ``loss.backward()``, call ``finalize_model_grads()``
     once after the last backward of a global batch, before clipping or
     stepping the optimizer. The ms-swift adapter handles this automatically.
 
@@ -1166,10 +1166,12 @@ class TorchTurboEngine:
         if not moe_layers:
             return
 
+        from ..models.modules.loss import compute_supervised_token_normalizer
         from ..models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 
         if model.training:
             MoEAuxLossAutoScaler.set_loss_scale(1.0 / gradient_accumulation_steps)
+        MoEAuxLossAutoScaler.set_z_loss_scale()
 
         parallel_context = self._get_parallel_context()
         runtime_inputs = model.get_moe_runtime_inputs(inputs, parallel_context)
@@ -1179,19 +1181,25 @@ class TorchTurboEngine:
                     "moe.z_loss_normalization='supervised_tokens' requires a world-summed "
                     "num_items_in_batch for the entire optimizer step"
                 )
-            runtime_inputs.set_z_loss_scale(num_items_in_batch, parallel_context["sp"]["sp_size"])
+            normalizer = compute_supervised_token_normalizer(
+                num_items_in_batch, parallel_context["sp"]["sp_size"]
+            )
+            if normalizer <= 0:
+                raise ValueError("The global optimizer step has no supervised tokens")
+            z_loss_token_scale = 1.0 / normalizer
+            MoEAuxLossAutoScaler.set_z_loss_scale(z_loss_token_scale)
 
         for module in moe_layers:
             module.set_runtime_inputs(runtime_inputs)
 
-    def before_optimizer_step(self) -> None:
+    def finalize_model_grads(self) -> None:
         """Run global-batch model updates after backward and before clipping.
 
         This lifecycle belongs to the engine rather than an optimizer or a
         specific distributed backend. Other backends can reuse the same hook.
         """
         if self.model is None:
-            raise RuntimeError("Call engine.prepare_model() before before_optimizer_step().")
+            raise RuntimeError("Call engine.prepare_model() before finalize_model_grads().")
         moe = self.config.moe
         if moe.expert_bias_update_rate or moe.expert_bias_zero_mean:
             from ..models.modules.moe.expert_bias import update_expert_bias
@@ -1425,7 +1433,7 @@ class TorchTurboEngine:
         """Run packed-token forward and optional backward over micro-batches.
 
         A training step may span multiple calls. For expert bias updates, call
-        ``before_optimizer_step()`` once after the last backward, before clipping.
+        ``finalize_model_grads()`` once after the last backward, before clipping.
 
         ``loss_weight_fn`` must return a scalar ``torch.Tensor`` weight for
         each packed micro-batch (matching its ``Callable[..., torch.Tensor]``

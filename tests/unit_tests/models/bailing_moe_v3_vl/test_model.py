@@ -1072,7 +1072,7 @@ def test_expert_bias_updates_main_and_mtp_once_per_muon_step(
     with patch.object(
         torch.distributed, "all_reduce", wraps=torch.distributed.all_reduce
     ) as reduce:
-        engine.before_optimizer_step()
+        engine.finalize_model_grads()
     reduce.assert_called_once()
     assert reduce.call_args.args[0].shape == (len(routers), routers[0].num_experts)
     for router, bias in zip(routers, expected, strict=True):
@@ -1102,7 +1102,7 @@ def test_expert_bias_updates_main_and_mtp_once_per_muon_step(
 
     # The first step after resume must update the same buffers seen by routing.
     routers[0].local_tokens_per_expert[0] = 1
-    engine.before_optimizer_step()
+    engine.finalize_model_grads()
     expected[0] += torch.tensor([-1., 1., 1., 1.]) * 1e-4
     expected -= expected.mean(-1, keepdim=True)
     torch.testing.assert_close(torch.stack([r.expert_bias for r in routers]), expected)

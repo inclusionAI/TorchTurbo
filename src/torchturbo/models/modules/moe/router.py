@@ -17,6 +17,7 @@ from .moe_utils import (
     MoEAuxLossAutoScaler,
     compute_routing_scores_for_aux_loss,
     mask_padding_tokens,
+    normalize_z_loss,
     z_loss_func,
 )
 from .utils import topk_softmax_with_capacity
@@ -118,7 +119,6 @@ class TopKRouter(Router):
         self.input_jitter = None
         self.layer_number = layer_number
         self.sp_group = sp_group
-        self.z_loss_scale: float | torch.Tensor | None = None
         self._metrics = None
         self.use_hash_routing = self._is_hash_routing_layer()
 
@@ -255,19 +255,23 @@ class TopKRouter(Router):
             z_loss_coeff,
             padding_mask=padding_mask,
         )
-        # Convert the local mean to the global SP/FSDP-normalized contribution.
-        global_token_denominator = torch.clamp(total_num_tokens, min=1)
-        local_to_global_scale = sp_size * local_num_tokens / global_token_denominator
-        z_loss = local_z_loss * local_to_global_scale
+        z_metric = normalize_z_loss(
+            local_z_loss,
+            local_num_tokens=local_num_tokens,
+            total_num_tokens=total_num_tokens,
+            sp_size=sp_size,
+        )
+        z_loss_token_scale = MoEAuxLossAutoScaler.get_z_loss_scale()
+        if z_loss_token_scale is None:
+            backward_scale = MoEAuxLossAutoScaler.get_loss_scale()
+        else:
+            backward_scale = total_num_tokens * z_loss_token_scale
         self._metrics = {
             **(self._metrics or {}),
-            "z_loss": (z_loss / z_loss_coeff).detach(),
-            "z_loss_scaled": z_loss.detach(),
+            "z_loss": (z_metric / z_loss_coeff).detach(),
+            "z_loss_scaled": z_metric.detach(),
         }
-        # Metrics use the routed-token mean. For supervised tokens the step
-        # denominator already includes all microbatches, so it replaces 1/GA.
-        scale = total_num_tokens * self.z_loss_scale if self.z_loss_scale is not None else None
-        return MoEAuxLossAutoScaler.apply(logits, z_loss, scale)
+        return MoEAuxLossAutoScaler.apply(logits, z_metric, backward_scale)
 
     def pop_metrics(self) -> dict[str, torch.Tensor]:
         metrics = self._metrics or {}

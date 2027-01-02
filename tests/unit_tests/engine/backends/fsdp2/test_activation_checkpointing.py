@@ -20,6 +20,7 @@ from torchturbo.engine.config import EngineConfig
 from torchturbo.engine.peft.lora import GroupedMLPLoRA
 from torchturbo.models.modules.moe.moe_config import MoEConfig
 from torchturbo.models.modules.moe.moe_layer import MoELayer, MoERuntimeInputs
+from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 from torchturbo.ops import OpPolicy, get_or_create_ops
 from torchturbo.parallel import FSDPPlanSpec
 from torchturbo.runtime.cpu import CpuRuntime
@@ -202,7 +203,10 @@ def test_fsdp_mixed_precision_keeps_regular_input_casting(cpu_mesh):
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
-def test_z_loss_recompute_uses_each_forwards_supervised_count(cpu_mesh, cpu_ops, use_reentrant):
+def test_z_loss_recompute_uses_each_forwards_supervised_count(
+    cpu_mesh, cpu_ops, use_reentrant, monkeypatch
+):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "z_loss_token_scale", None)
     torch.manual_seed(127)
     layer = MoELayer(
         MoEConfig(
@@ -224,19 +228,19 @@ def test_z_loss_recompute_uses_each_forwards_supervised_count(cpu_mesh, cpu_ops,
 
     outputs = []
     for count in (2, 7):
-        inputs = MoERuntimeInputs()
-        inputs.set_z_loss_scale(torch.tensor(count), sp_size=1)
-        layer.set_runtime_inputs(inputs)
+        MoEAuxLossAutoScaler.set_z_loss_scale(1.0 / torch.tensor(count))
+        layer.set_runtime_inputs(MoERuntimeInputs())
         x = torch.randn(1, 3, 4, requires_grad=True)
         outputs.append(layer(x)[0])
         logits = x.detach() @ reference.T
         (0.1 * logits.logsumexp(-1).square().sum() / count).backward()
 
     # A later forward can switch back to the default before these graphs replay.
+    MoEAuxLossAutoScaler.set_z_loss_scale()
     layer.set_runtime_inputs(MoERuntimeInputs())
     sum(output.sum() * 0 for output in outputs).backward()
     torch.testing.assert_close(layer.router.weight.grad.to_local(), reference.grad)
-    assert layer.router.z_loss_scale is None
+    assert MoEAuxLossAutoScaler.get_z_loss_scale() is None
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
