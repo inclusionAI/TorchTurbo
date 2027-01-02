@@ -1866,8 +1866,8 @@ class FSDP2Backend(BaseBackend):
             ).detach()
         return (total_loss, outputs) if return_outputs else total_loss
 
+    @staticmethod
     def _prepare_loss_labels(
-        self,
         predictions: list[torch.Tensor],
         labels: torch.Tensor,
         *,
@@ -1918,11 +1918,11 @@ class FSDP2Backend(BaseBackend):
         shifted_loss_scale: list[torch.Tensor] | None = (
             [] if loss_scale is not None else None
         )
-        for shift, prediction in enumerate(predictions, start=self.label_offset):
+        for shift_extra, prediction in enumerate(predictions):
+            shift = 1 + shift_extra
             labels_i = shift_targets(labels, shift, ignore_index)
             if sequence_ends is not None:
-                # Pre-shifted labels can supervise EOS at the last logit.
-                # Only mask reads that leave the current sample's label range.
+                # Every prediction stream must target a token in its own sample.
                 crosses_boundary = token_positions + shift >= sequence_ends
                 labels_i.masked_fill_(crosses_boundary, ignore_index)
             # Count before SP slicing because the denominator covers the full
@@ -2026,7 +2026,7 @@ class FSDP2Backend(BaseBackend):
 
         if collect_loss_stats:
             # The count uses the exact targets supplied to CE, including packed
-            # boundaries and any pre-shifted labels. Piggyback on the SP sum.
+            # boundaries. Piggyback on the SP sum.
             num_tokens = (shifted_labels[0] != -100).sum().to(component_losses.dtype)
             component_losses = torch.cat((component_losses, num_tokens.reshape(1)))
 

@@ -50,7 +50,6 @@ def setup_trainer(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_registry, "get_engine_or_none", lambda: engine)
     monkeypatch.setattr(engine_registry, "get_engine", lambda: engine)
     plugin = Mock(spec=DatasetPlugin)
-    plugin.get_dataloader.return_value.labels_shifted = True
     args = SimpleNamespace(
         world_size=4, n_gpu=0, average_tokens_across_devices=True, save_only_model=False,
         max_steps=2, gradient_accumulation_steps=1, output_dir=str(tmp_path / "run"),

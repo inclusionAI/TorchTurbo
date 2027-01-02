@@ -155,10 +155,6 @@ class TurboTrainerMixin:
             training_args = kwargs['args']
             self._plugin_dataloader = self._dataset_plugin.get_dataloader(dataset)
             if self._uses_plugin_stream:
-                if not getattr(self._plugin_dataloader, "labels_shifted", False):
-                    raise ValueError(
-                        "A Swift plugin-owned loader must yield labels aligned with logits"
-                    )
                 if training_args.max_steps <= 0:
                     raise ValueError("Set a positive --max_steps for a stateful data stream")
                 if template.packing:
@@ -171,11 +167,6 @@ class TurboTrainerMixin:
                 training_args.ignore_data_skip = True
             elif isinstance(dataset[0], list):
                 template.packing = template.padding_free = True
-            if not self._uses_plugin_stream and self._plugin_collator is not None:
-                if not getattr(self._dataset_plugin, "labels_shifted", False):
-                    raise ValueError(
-                        "A Swift plugin collator must yield labels aligned with logits"
-                    )
         super().__init__(*args, **kwargs)
         engine = engine_registry.get_engine_or_none()
         if engine is None:

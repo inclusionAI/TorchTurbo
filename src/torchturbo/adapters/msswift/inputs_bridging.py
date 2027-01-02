@@ -56,32 +56,7 @@ class SwiftInputCollator:
             inputs,
             sequence_lengths=sequence_lengths,
             padding_side=padding_side,
-            align_labels=True,
         )
-
-
-def align_labels_with_logits(
-    values: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    *,
-    padding_value: int | float,
-) -> torch.Tensor:
-    """Align one native Swift token field with the logits at the same index.
-
-    Swift emits causal-LM labels in the usual input-token layout.  TorchTurbo's
-    loss consumes a target for every logit position, so each packed segment is
-    shifted left independently.  The final logit of every segment has no next
-    token and is padded.  Keeping this operation in the data bridge preserves
-    EOS targets and prevents a packed row from borrowing a target from the
-    following row.
-    """
-    if values.dim() < 2 or values.size(-1) < int(cu_seqlens[-1]):
-        raise ValueError("Token fields must contain the packed sequence length")
-    aligned = torch.full_like(values, padding_value)
-    for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist()):
-        if end - start > 1:
-            aligned[..., start : end - 1] = values[..., start + 1 : end]
-    return aligned
 
 
 def bridge_packed_inputs(
@@ -89,16 +64,12 @@ def bridge_packed_inputs(
     *,
     sequence_lengths: list[int],
     padding_side: str = "right",
-    align_labels: bool = False,
 ) -> dict[str, Any]:
     """Express native Swift packing with cu/max and preserve RoPE coordinates.
 
     Original sample lengths distinguish actual tokens from optional LongLoRA
     padding, whose zero position IDs otherwise resemble one-token samples.
     Physical padding is retained at the tail for the engine to mask.
-    ``align_labels`` is used by SFT so labels already target the same logit
-    position. DPO keeps the native layout because its preference loss performs
-    its own shift.
     """
     input_ids = inputs["input_ids"]
     if input_ids.device.type != "cpu":
@@ -145,28 +116,16 @@ def bridge_packed_inputs(
                 raise ValueError("Packed Swift maximum lengths must be normalized on CPU.")
             value = int(value)
         inputs[key] = value
-
-    if align_labels and inputs.get("labels") is not None:
-        inputs["labels"] = align_labels_with_logits(
-            inputs["labels"], expected_cu, padding_value=_IGNORE_INDEX
-        )
-        if inputs.get("loss_scale") is not None:
-            inputs["loss_scale"] = align_labels_with_logits(
-                inputs["loss_scale"], expected_cu, padding_value=0
-            )
     if inputs.get("labels") is not None:
-        if not align_labels:
-            # Native labels are shifted by the backend. Sample starts have no
-            # preceding prediction within their own sample.
-            inputs["labels"][0, expected_cu[:-1]] = _IGNORE_INDEX
+        # Trainer counts supervision before the backend shifts labels. Sample
+        # starts have no preceding prediction within their own sample.
+        inputs["labels"][0, expected_cu[:-1]] = _IGNORE_INDEX
     inputs.pop("attention_mask", None)
     assert_packed_inputs(inputs)
     return inputs
 
 
-def bridge_unpacked_inputs(
-    inputs: dict[str, Any], *, align_labels: bool = False
-) -> dict[str, Any]:
+def bridge_unpacked_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     """Flatten a padded Swift batch into one row with cu/max metadata.
 
     Swift without ``--packing`` collates padded [batch, seq] rows with a
@@ -218,18 +177,9 @@ def bridge_unpacked_inputs(
             inputs[key] = value.flatten(0, 1).index_select(0, valid_indices).unsqueeze(0)
 
     if inputs.get("labels") is not None:
-        if not align_labels:
-            # Native labels are shifted by the backend. A row's first token
-            # has no preceding prediction within its row.
-            inputs["labels"][0, cu_seqlens[:-1]] = _IGNORE_INDEX
-        else:
-            inputs["labels"] = align_labels_with_logits(
-                inputs["labels"], cu_seqlens, padding_value=_IGNORE_INDEX
-            )
-            if inputs.get("loss_scale") is not None:
-                inputs["loss_scale"] = align_labels_with_logits(
-                    inputs["loss_scale"], cu_seqlens, padding_value=0
-                )
+        # Trainer counts supervision before the backend shifts labels. A
+        # row's first token has no preceding prediction within its row.
+        inputs["labels"][0, cu_seqlens[:-1]] = _IGNORE_INDEX
 
     inputs["cu_seq_lens_q"] = cu_seqlens
     inputs["cu_seq_lens_k"] = cu_seqlens
@@ -244,7 +194,6 @@ def bridge_swift_inputs(
     *,
     sequence_lengths: list[int] | None = None,
     padding_side: str = "right",
-    align_labels: bool = False,
 ) -> dict[str, Any]:
     """Normalize Swift batches while preserving per-token loss weights."""
     if sequence_lengths is not None:
@@ -252,8 +201,7 @@ def bridge_swift_inputs(
             inputs,
             sequence_lengths=sequence_lengths,
             padding_side=padding_side,
-            align_labels=align_labels,
         )
     else:
-        inputs = bridge_unpacked_inputs(inputs, align_labels=align_labels)
+        inputs = bridge_unpacked_inputs(inputs)
     return inputs

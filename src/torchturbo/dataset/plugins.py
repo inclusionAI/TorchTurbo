@@ -28,13 +28,10 @@ class DatasetPlugin(Plugin):
     A plugin either builds the complete dataset (``provides_dataset(name)`` is
     ``True``) or supplies raw rows via :meth:`samples`. Provided datasets are
     pack-grouped (default collator) or one packed row per item; the latter
-    override :meth:`get_collate_fn`. Plugins that own sampling and committed
-    read positions supply :meth:`get_dataloader` and the state hooks.
+    override :meth:`get_collate_fn`. Labels use the input-token layout; the
+    backend applies causal and MTP shifts. Plugins that own sampling and
+    committed read positions supply :meth:`get_dataloader` and the state hooks.
     """
-
-    # Custom loaders/collators declare when labels already target the logits
-    # at the same token index. This is a stream contract, not a batch field.
-    labels_shifted: bool = False
 
     def validate_training_config(
         self, config: Any, *, micro_batch_size: int, max_length: int
@@ -46,8 +43,7 @@ class DatasetPlugin(Plugin):
         """Return a plugin-owned loader, or ``None`` for the framework loader.
 
         Construction must not consume records or start producers. The engine
-        restores checkpoint state before the first read. Swift loaders declare
-        ``labels_shifted=True`` when labels are already aligned with logits.
+        restores checkpoint state before the first read.
         """
         return None
 

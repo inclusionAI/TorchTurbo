@@ -164,12 +164,14 @@ def _check_sp_loss_statistics(rank, device, sp_group):
     hidden = torch.randn(1, 8, 3, generator=generator).to(device)
     weight = torch.randn(5, 3, generator=generator).to(device)
     labels = torch.tensor([[-100, 1, 2, 3, -100, -100, 4, 1]], device=device)
-    expected_sum = F.cross_entropy(F.linear(hidden, weight).flatten(0, 1), labels.flatten(), reduction="sum")
-    pack_tokens = labels.ne(-100).sum()
+    expected_labels = torch.tensor([[1, 2, 3, -100, -100, 4, 1, -100]], device=device)
+    expected_sum = F.cross_entropy(
+        F.linear(hidden, weight).flatten(0, 1), expected_labels.flatten(), reduction="sum"
+    )
+    pack_tokens = expected_labels.ne(-100).sum()
     global_tokens = pack_tokens.clone()
     dist.all_reduce(global_tokens)
     backend = FSDP2Backend.__new__(FSDP2Backend)
-    backend.label_offset = 0
     backend.config = SimpleNamespace(
         mtp=SimpleNamespace(enabled=True, detach_heads=False),
         loss_chunk=SimpleNamespace(chunk_size=2),

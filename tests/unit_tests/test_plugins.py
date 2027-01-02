@@ -342,4 +342,3 @@ def test_dataset_plugin_stateful_stream_defaults(module):
     with pytest.raises(NotImplementedError):
         plugin.load_state(dataset, "/checkpoint-1")
     assert plugin.close(dataset) is None
-    assert plugin.labels_shifted is False

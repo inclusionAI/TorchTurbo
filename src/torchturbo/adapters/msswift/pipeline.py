@@ -56,10 +56,6 @@ class TurboEnginePipelineMixin:
 
         config = build_config_from_swift_args(self.args)
         engine = TorchTurboEngine(config)
-        # Swift bridges align labels with their corresponding logits at the
-        # data boundary; the backend must not apply the causal shift again.
-        engine.backend.label_offset = 0
-
         from .plugins import DatasetPluginBridge
 
         self._dataset_bridge = DatasetPluginBridge(engine.plugin_manager.get_plugins(DatasetPlugin))

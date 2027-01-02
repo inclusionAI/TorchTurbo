@@ -123,9 +123,8 @@ class _ContractModel(TurboModel, nn.Module):
 
 
 @pytest.mark.parametrize("chunked", (False, True))
-@pytest.mark.parametrize("shifted", (False, True))
 @pytest.mark.parametrize("weighted", (False, True))
-def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, chunked, shifted, weighted):
+def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, chunked, weighted):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
     baseline = _ContractModel(mtp=True)
     measured = copy.deepcopy(baseline)
@@ -139,8 +138,6 @@ def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, 
         if weighted:
             inputs["loss_scale"] = weights.clone()
         backend = _backend(enabled=chunked, mtp=True)
-        if shifted:
-            backend.label_offset = 0
         return backend.compute_loss(
             model, inputs,
             return_outputs=True, num_items_in_batch=19, collect_loss_stats=collect,
@@ -155,15 +152,15 @@ def test_loss_statistics_use_ce_targets_without_changing_gradients(monkeypatch, 
         torch.testing.assert_close(measured_param.grad, reference_param.grad, rtol=0, atol=0)
 
     # Independently enumerate the targets that remain inside each packed sample.
-    expected_labels = labels if shifted else torch.tensor([[2, -100, 4, -100]])
+    expected_labels = torch.tensor([[2, -100, 4, -100]])
     logits = F.linear(measured.hidden.detach(), measured.lm_head.weight.detach())
     token_ce = F.cross_entropy(logits.flatten(0, 1), expected_labels.flatten(), reduction="none")
     if weighted:
-        target_weights = weights if shifted else F.pad(weights[..., 1:], (0, 1))
+        target_weights = F.pad(weights[..., 1:], (0, 1))
         token_ce = token_ce * target_weights.flatten()
     expected_sum = token_ce.sum()
     torch.testing.assert_close(outputs.loss_stats[0], expected_sum)
-    assert outputs.loss_stats[1].item() == (3 if shifted else 2)
+    assert outputs.loss_stats[1].item() == 2
     assert not outputs.loss_stats.requires_grad
 
 
@@ -467,11 +464,8 @@ def test_flattened_mtp_loss_matches_independent_rows(
 
 
 @pytest.mark.parametrize("sp_size", [1, 2, 3])
-@pytest.mark.parametrize("label_offset", [1, 0])
-def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, sp_size, label_offset):
+def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, sp_size):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: sp_size)
-    backend = _backend(mtp=True)
-    backend.label_offset = label_offset
     rows = [torch.tensor([10, 11, 12]), torch.tensor([20]), torch.tensor([30, 31, -100, 33, 34])]
     # Non-ignored tail labels exercise masking from cu, independently of the adapter.
     labels = torch.cat([*rows, torch.tensor([90, 91, 92])]).unsqueeze(0)
@@ -481,7 +475,7 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
 
     loss_scale = torch.arange(1, 1 + labels.shape[-1], dtype=torch.float32).unsqueeze(0)
     for rank in range(sp_size):
-        shifted_labels, normalizers, shifted_loss_scale = backend._prepare_loss_labels(
+        shifted_labels, normalizers, shifted_loss_scale = FSDP2Backend._prepare_loss_labels(
             predictions,
             labels,
             sp_size=sp_size,
@@ -492,7 +486,7 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
             loss_scale=loss_scale,
         )
         for shift, (actual, normalizer, weights) in enumerate(
-                zip(shifted_labels, normalizers, shifted_loss_scale), label_offset):
+                zip(shifted_labels, normalizers, shifted_loss_scale), 1):
             expected = torch.full_like(labels, -100)
             expected_weights = torch.zeros_like(loss_scale)
             offset = 0
@@ -515,31 +509,34 @@ def test_packed_mtp_targets_respect_short_sequences_and_sp_shards(monkeypatch, s
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_pre_shifted_eos_matches_token_count_loss_and_gradient(monkeypatch, chunked):
+def test_native_eos_matches_token_count_loss_and_gradient(monkeypatch, chunked):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
     model = _ContractModel(mtp=True)
+    model.hidden = torch.nn.Parameter(torch.randn(1, 6, 3))
     reference = copy.deepcopy(model)
-    # Both samples supervise EOS at their final logit. MTP must never
-    # borrow the second sample's first target for the first sample.
-    labels = torch.tensor([[-100, 6, 4, 6]])
-    num_items = labels.ne(-100).sum()
-    inputs = {"input_ids": torch.tensor([[1, 2, 3, 4]]), "labels": labels,
-              "cu_seq_lens_q": torch.tensor([0, 2, 4], dtype=torch.int32)}
+    # Sample starts are unsupervised; final tokens remain valid EOS targets.
+    labels = torch.tensor([[-100, 5, 6, -100, 4, 5]])
+    main_labels = torch.tensor([[5, 6, -100, 4, 5, -100]])
+    mtp_labels = torch.tensor([[6, -100, -100, 5, -100, -100]])
+    num_items = main_labels.ne(-100).sum()
+    inputs = {"input_ids": torch.tensor([[1, 2, 3, 4, 5, 6]]), "labels": labels,
+              "cu_seq_lens_q": torch.tensor([0, 3, 6], dtype=torch.int32)}
     backend = _backend(enabled=chunked, mtp=True)
-    backend.label_offset = 0
     loss, outputs = backend.compute_loss(
         model, inputs, num_items_in_batch=num_items, return_outputs=True, collect_loss_stats=True,
     )
-    main = F.cross_entropy(reference.lm_head(reference.hidden).flatten(0, 1), labels.flatten())
+    main = F.cross_entropy(
+        reference.lm_head(reference.hidden).flatten(0, 1), main_labels.flatten()
+    )
     mtp = F.cross_entropy(
         reference.lm_head(reference.hidden * 0.5).flatten(0, 1),
-        torch.tensor([6, -100, 6, -100]), reduction="sum",
+        mtp_labels.flatten(), reduction="sum",
     ) / num_items
     expected = main + 0.2 * mtp
     loss.backward()
     expected.backward()
     loss_sum, token_count = outputs.loss_stats
-    assert token_count.item() == num_items.item() == 3
+    assert token_count.item() == num_items.item() == 4
     torch.testing.assert_close(loss_sum / token_count, outputs.main_loss)
     torch.testing.assert_close(outputs.main_loss, main)
     torch.testing.assert_close(outputs.mtp_loss[0], mtp)

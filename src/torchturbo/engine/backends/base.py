@@ -106,8 +106,6 @@ class BaseBackend(ABC):
     """
 
     name: str = ""
-    # Index of the label predicted by the first main-model logit.
-    label_offset: int = 1
 
     def __init__(self, config: EngineConfig, device_runtime: DeviceRuntime) -> None:
         self.config = config
